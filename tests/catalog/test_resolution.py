@@ -125,6 +125,7 @@ def test_homoglyph_and_system_tables_never_resolve() -> None:
         ("snow", ["OTHER", "PUBLIC", "ORDERS"], "snowflake", None),
         ("marketing", ["other", "main", "campaigns"], "duckdb", None),
         ("shop", ["Customers"], "mysql", None),  # case-sensitive dialect
+        ("shop", ["Customers"], "bigquery", None),  # case-sensitive table names
         ("shop", ["customers"], "no-such-dialect", "customers"),
         ("shop", ["Customers"], "no-such-dialect", None),
         ("shop", ["a", "b", "c", "d"], "sqlite", None),

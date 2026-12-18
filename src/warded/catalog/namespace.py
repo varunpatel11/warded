@@ -69,16 +69,13 @@ def _folding(dialect: str) -> tuple[_Fold, _Fold] | None:
 
     Case-insensitive dialects compare both sides lower-cased. Postgres and Snowflake fold
     the written (unquoted) name only, so ``ORDERS`` finds ``orders`` on Postgres but never
-    a mixed-case ``"Orders"`` table.
+    a mixed-case ``"Orders"`` table. BigQuery (case-sensitive table names) matches exactly.
     """
     try:
         strategy = Dialect.get_or_raise(dialect).NORMALIZATION_STRATEGY
     except ValueError:
         return None
-    if strategy in (
-        NormalizationStrategy.CASE_INSENSITIVE,
-        NormalizationStrategy.CASE_INSENSITIVE_EXCEPT_TABLES,
-    ):
+    if strategy is NormalizationStrategy.CASE_INSENSITIVE:
         return str.lower, str.lower
     if strategy is NormalizationStrategy.LOWERCASE:
         return str.lower, _same

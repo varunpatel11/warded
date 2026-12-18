@@ -18,8 +18,9 @@ First release, not yet tagged.
   (SQLite authorizer and read-only mode; DuckDB with external access off and its
   configuration locked); Postgres and MySQL through SQLAlchemy; Snowflake, BigQuery and
   Databricks as extras. Statement timeouts with cancellation, bounded fetches.
-- **SQL toolkit**: a guard (one read-only statement, allow-listed functions, literal
-  limits, bounded value sizes, reserved names), a scope-aware binder that turns every
+- **SQL toolkit**: a guard (one read-only statement, a default-deny function allow-list
+  per dialect, literal limits, caps on CTEs, set operations and query blocks, bounded
+  value sizes, reserved names), a scope-aware binder that turns every
   table into a scan reference, qualification against the governed schema, column
   lineage, and rendering per dialect with SQLGlot.
 - **Semantic layer**: YAML models shaped like Apache Ossie (datasets, fields,
@@ -33,6 +34,9 @@ First release, not yet tagged.
 - **Planning and execution**: single-source push-down, cross-source plans federated in
   an in-memory DuckDB with fragment caps, an optional TTL cache keyed on governed SQL,
   result shaping with annotations, and HMAC-signed stateless cursors.
+- **Containment**: the query tools run in sandbox worker processes, forked from a
+  preloaded helper; the server stops a worker above `limits.max_memory_mb` (default
+  1,024 MB, Linux) or past the call's deadline, and the next call gets a fresh one.
 - **Service and surfaces**: the `Warded` service (identity, one active role, limits,
   concurrency budgets, audit on every call); MCP over stdio and stateless Streamable
   HTTP with nine read-only tools; a REST API; a CLI (`warded check`, `ls`, `describe`,
@@ -40,7 +44,7 @@ First release, not yet tagged.
   `eval`).
 - **Demo**: a synthetic SQLite shop and DuckDB marketing database, two models, four
   personas and 20 semantic cases with exact expected rows.
-- **Evals**: the semantic runner (20/20), a 225-case guardrail attack corpus with a
+- **Evals**: the semantic runner (20/20), a 236-case guardrail attack corpus with a
   validator, side-effect checks and a per-role policy oracle (0 leaks, 0 over-blocks),
   and an optional BIRD mini-dev runner that measures execution accuracy and guard
   compatibility.
@@ -49,8 +53,8 @@ First release, not yet tagged.
 
 ### Security
 
-Fixed before release, after two independent reviews (details in
-[docs/DECISIONS.md](docs/DECISIONS.md) sections 4 and 5):
+Fixed before release, after three independent reviews (details in
+[docs/DECISIONS.md](docs/DECISIONS.md) sections 4, 5 and 6):
 
 - Critical: a self-reference inside `WITH RECURSIVE` could reach DuckDB as an unbound
   table and be read ungoverned. CTEs are now bound by the strictest recursion rule and
@@ -75,3 +79,23 @@ Fixed before release, after two independent reviews (details in
 - `search_glossary` marked denied fields queryable; DuckDB-only constructs on SQLite
   ended in SOURCE_ERROR and now run in the federation engine; backend error text reached
   the default log and is now logged only with `warded --debug`.
+- Queries could still exhaust memory or CPU past the static checks (a probe reached
+  12 GB), and analysing a 45,000-item IN list took 113 s. Query tools now run in sandbox
+  workers that the server stops above `max_memory_mb` (RESULT_TOO_LARGE) or past the
+  deadline (TIMEOUT); the static checks are defence in depth. Audit redaction of
+  literals, the cause of the slow IN list, is linear.
+- Typed functions were allowed unless denied, so `approx_quantiles(x, n)` (rendered as
+  n + 1 literals) and `zipf` (rendered as a `RANGE` row generator) ran. Functions are
+  now default-deny per dialect, and rendered SQL is checked again for row generators.
+- The size model kept an aggregate's per-row copy count, so aggregates of aggregates
+  were unbounded; printf widths behind positional arguments or the `,` and `!` flags
+  were missed; unknown functions were guessed. Aggregates now multiply by their group
+  size, format strings are parsed completely, and unmodelled functions are refused.
+- Semantic results, explain output, warnings and errors named sources the caller could
+  not discover; they now say `semantic`. Columns hidden by restricted tags showed in
+  search and describe and could be told apart from missing fields; they are now left
+  out everywhere and fail like missing fields.
+- A 3,000-CTE chain ended in INTERNAL_ERROR; CTEs, set operations and query blocks are
+  capped (LIMIT_EXCEEDED). `COLUMNS(...)` returned wrong columns in the federation engine
+  and is refused (UNSUPPORTED_SQL). A short cursor key was stretched or accepted; keys
+  under 32 bytes are now a configuration error.

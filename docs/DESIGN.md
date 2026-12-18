@@ -58,7 +58,7 @@ warded combines both in one small Python package:
 | G2 | Four-part namespace with progressive, permission-filtered discovery | WP-1 and WP-6 acceptance tests |
 | G3 | YAML semantic models (datasets, fields, relationships, measures, metrics, time grains) compiled per dialect, with explain and lineage | 20 verified semantic cases (`demo/expected/semantic_cases.yaml`) |
 | G4 | Semantic, pinned-SQL and cross-source query modes through one pipeline | e2e tests; cross-source ROAS cases |
-| G5 | Governance that holds under attack | 225-case attack corpus: zero leaks, zero over-blocks |
+| G5 | Governance that holds under attack | 236-case attack corpus: zero leaks, zero over-blocks |
 | G6 | Errors and results agents can act on without guessing | contract tests; error catalog section 11 |
 | G7 | MCP, REST and CLI with identical behaviour | surface tests over one `Warded.call` |
 | G8 | Quality gates | ruff, mypy strict, pytest, CI |
@@ -804,7 +804,8 @@ never parse or rewrite SQL (a contract test forbids importing SQLGlot in connect
 A fresh in-memory DuckDB per cross-source query: external access off, no extension
 autoload, memory limit and threads from `federation`, then `lock_configuration`.
 Fragments are loaded as typed tables (Arrow when `pyarrow` is importable, else batched
-inserts). Out-of-memory fails the query (RESULT_TOO_LARGE), never the process.
+inserts). Out-of-memory fails the query (RESULT_TOO_LARGE). The engine runs inside the
+sandbox worker (9.7), where its memory limit is at most half of `max_memory_mb`.
 
 ### 9.4 Limits and timeouts
 
@@ -813,17 +814,22 @@ inserts). Out-of-memory fails the query (RESULT_TOO_LARGE), never the process.
 | explicit LIMIT/OFFSET | non-negative integer literals; LIMIT <= `max_rows` | LIMIT_EXCEEDED |
 | rows across pages | `max_rows` 10,000 | result stops; `annotations.truncated` with `truncated_reason: max_rows`, `next_cursor` null |
 | page bytes | `max_page_bytes` 1 MB | page shortened; `has_more` and a cursor (never silent, so not truncation) |
-| built values | every value a query builds, followed through CTEs, derived tables, set operations and subqueries (`warded.sql.sizes`): at most 1,000,000 characters from literals (`MAX_SIZED_ARGUMENT`) and 1,000 copies of values read (`MAX_DATA_UNITS`); builders add or multiply their inputs' bounds, aggregates count 1,000 rows per group; a value that grows in every step of a recursive CTE, a product of two data-dependent sizes and string or list aggregates over a window are refused; sizes and format strings must be literals | LIMIT_EXCEEDED (guard) |
+| functions | a per-dialect allow-list of reviewed functions (`warded.sql.functions`); every other function, typed or not, is refused; rendered backend SQL is parsed again and refused if it holds a row generator or table function | FUNCTION_DENIED (guard, render) |
+| query shape | at most 100 CTEs, 200 set operations and 256 query blocks; nesting too deep to analyse | LIMIT_EXCEEDED (guard) |
+| built values | defence in depth, not the guarantee (that is the worker memory limit below): every value a query builds, followed through CTEs, derived tables, set operations and subqueries (`warded.sql.sizes`), is bounded at 1,000,000 characters from literals (`MAX_SIZED_ARGUMENT`) and 10,000 copies of values read (`MAX_DATA_UNITS`); builders add or multiply their inputs' bounds; an aggregate multiplies both parts of what one row contributes by 1,000 rows per group, so an aggregate of an aggregate counts 1,000,000 copies; format strings are parsed completely (printf with positional arguments and every flag, and `{}` format specs); a value that grows in every step of a recursive CTE, a product of two data-dependent sizes, string or list aggregates over a window, a format string the parser cannot read and any function without a size rule are refused; sizes and format strings must be literals | LIMIT_EXCEEDED (guard) |
 | single value | `max_value_bytes`, checked on every value fetched from a source or the federation engine, and again when shaping | RESULT_TOO_LARGE |
 | statement time | `statement_timeout_s` 30 s, or the role's lower limit, passed to every connector call (backend setting + watchdog) | TIMEOUT |
-| end-to-end time | `request_timeout_s` 60 s | TIMEOUT |
+| end-to-end time | `request_timeout_s` 60 s, from admission to answer; with the sandbox on, the server stops the worker 0.5 s after the deadline, whatever stage it is in (guard, bind, plan, execute) | TIMEOUT (`details.stage: sandbox` when the worker was stopped) |
+| worker memory | `max_memory_mb` 1,024 per worker (sandbox on, Linux): resident memory checked every 10 ms | RESULT_TOO_LARGE (`details.limit: max_memory_mb`) |
+| reply size | 256 MiB of JSON per call from a worker | RESULT_TOO_LARGE (`details.limit: reply_bytes`) |
 | concurrency | 8 global, 4 per principal | BUSY with `retry_after_s` |
 | cross-source fragment | `fragment_max_rows` 100,000 | FRAGMENT_TOO_LARGE |
-| federation memory | `memory_limit_mb` 512 | RESULT_TOO_LARGE |
+| federation memory | `memory_limit_mb` 512, at most half of `max_memory_mb` in a worker | RESULT_TOO_LARGE |
+| DuckDB source memory | the source's `memory_limit_mb`, at most half of `max_memory_mb` in a worker | RESULT_TOO_LARGE |
 | SQL length | `max_sql_chars` 100,000 | INVALID_REQUEST |
 
-Recursive CTEs are allowed; timeouts and row caps bound them, and the guard refuses one
-that grows a value in every step. Retries happen only for
+Recursive CTEs are allowed; timeouts, row caps and the worker memory limit bound them,
+and the guard refuses one that grows a value in every step. Retries happen only for
 idempotent reads on SOURCE_UNAVAILABLE, bounded and jittered.
 
 ### 9.5 Pagination and cursors
@@ -843,7 +849,52 @@ Fragment results keyed on `sha256(source | rendered governed SQL | config versio
 Row rules and masks are inside the rendered SQL, so different rights produce different
 keys without putting identity in the key. Identity and authorization decisions are
 never cached. Oversized entries are skipped, never failing the query. Results report
-`cached` and `cache_age_s`.
+`cached` and `cache_age_s`. With the sandbox on, each worker has its own cache.
+
+### 9.7 Containment (sandbox)
+
+The static checks (guard, size model) are best-effort: two reviews in a row found a
+query that built an unbounded value past them. The guarantee that one query cannot take
+the server down comes from containment instead.
+
+With `limits.sandbox: true` (the default), the three tools that take a caller's query
+(`query_sql`, `query_semantic`, `explain_query`) run in sandbox worker processes: guard,
+bind, govern, plan, execute and shape all happen there, and the server only resolves
+identity, admits the call, writes the audit record and returns the answer. A helper
+process (the zygote, `warded._zygote`) imports warded once and forks workers on request;
+each worker gets the loaded configuration, the server's source snapshots and the cursor
+key, and answers one call at a time over a Unix socket. Replies are JSON, never pickles.
+
+- **Memory.** The server reads each busy worker's resident memory from `/proc` every
+  10 ms and kills the worker above `limits.max_memory_mb` (default 1,024; RESULT_TOO_LARGE
+  with `details.limit: max_memory_mb`). Workers set `oom_score_adj` to 1,000, so under
+  system memory pressure the kernel picks a worker first, and DuckDB (sources and the
+  federation engine) is capped at half of `max_memory_mb` inside workers.
+  `RLIMIT_AS` is not used: DuckDB reserves about 8 GB of address space per database at
+  start, so any useful address-space limit stops it from opening (DECISIONS 6).
+- **Time.** The server kills a worker still busy 0.5 s after the call's deadline
+  (`request_timeout_s`, or the role's lower limit): TIMEOUT with `details.stage:
+  sandbox`. This covers analysis as well as execution: a 45,000-item IN list that takes
+  3.3 s to analyse is stopped at the deadline.
+- **Crashes.** A worker that dies for any other reason ends the call with
+  INTERNAL_ERROR. In every case the next call gets a fresh worker; the server is not
+  affected. A worker whose memory is above half the limit after a call is replaced.
+- **Pool.** Workers are started on demand and kept while idle (about 60 MB each on the
+  demo); admission (8 calls at once by default) bounds how many are busy, so the worst
+  case is `max_concurrent_queries` x `max_memory_mb` of worker memory. Size the two
+  together.
+- **Overhead.** Measured on the demo: about 0.2-0.4 ms per call (median, warm worker),
+  about 35 ms to start a worker, and the zygote's import (about 0.15 s) once at server
+  start.
+- **Scope.** Containment is about resources, not privilege: workers run as the same
+  user with the same file access as the server. The read-only layers (12.2) are what
+  stop writes. The metadata tools (listing, describe, search, `explain_grants`,
+  `audit_grants`) run no caller SQL and stay in the server.
+- **Platforms.** The sandbox needs `fork` and Unix sockets (Linux, macOS); memory is
+  measured only where `/proc` exists (Linux). Elsewhere the server logs a warning and
+  enforces only the deadline, and on platforms without `fork` `limits.sandbox: true` is
+  a configuration error: set it to false and contain the process another way (a
+  container memory limit, for example).
 
 ---
 
@@ -996,17 +1047,17 @@ each has a same-named code.
 | ROLE_NOT_ASSIGNED | AUTH | authenticate | 403 | `role` not among yours (or you have none) |
 | BUSY | UNAVAILABLE | admit | 429 | concurrency budget full; retryable |
 | PARSE_ERROR | PARSE_ERROR | guard | 400 | unparsable, ambiguous statement boundary, control characters, reserved prefix |
-| UNSUPPORTED_SQL | PARSE_ERROR | guard | 400 | valid SQL this layer cannot run or transpile |
+| UNSUPPORTED_SQL | PARSE_ERROR | guard | 400 | valid SQL this layer cannot run or transpile, including `COLUMNS(...)` (columns chosen by pattern at the backend cannot be governed by name) |
 | MULTI_STATEMENT | MULTI_STATEMENT | guard | 400 | more than one statement |
 | WRITE_DENIED | WRITE_DENIED | guard | 403 | DML, DDL, session or command statements, SELECT INTO, locking |
-| FUNCTION_DENIED | FUNCTION_DENIED | guard | 403 | function or table function not on the allow-list; or a function the executing source lacks when the query cannot move to the federation engine |
-| LIMIT_EXCEEDED | LIMIT_EXCEEDED | guard | 400 | LIMIT/OFFSET not a literal, LIMIT above `max_rows`, or a value the query builds above the size bound |
+| FUNCTION_DENIED | FUNCTION_DENIED | guard | 403 | function not on the dialect's reviewed allow-list (default deny), a row generator or table function, also when it appears only in the rendered backend SQL; or a function the executing source lacks when the query cannot move to the federation engine |
+| LIMIT_EXCEEDED | LIMIT_EXCEEDED | guard | 400 | LIMIT/OFFSET not a literal, LIMIT above `max_rows`, a value the query builds above the size bound or whose size cannot be bounded, too many CTEs, set operations or query blocks, or nesting too deep to analyse (`details.limit` names which) |
 | UNKNOWN_SOURCE | RELATION_DENIED | resolve | 404 | no visible source of that name |
 | UNKNOWN_RELATION | RELATION_DENIED | resolve | 404 | no visible relation (includes system tables, file paths) |
 | UNKNOWN_COLUMN | COLUMN_DENIED | resolve | 404 | no visible column |
 | AMBIGUOUS_COLUMN | COLUMN_DENIED | resolve | 409 | an unqualified column two visible sources share: qualify it (`alias.column`) |
 | UNKNOWN_METRIC | RELATION_DENIED | resolve | 404 | no visible metric |
-| UNKNOWN_DIMENSION | COLUMN_DENIED | resolve | 404 | not a reachable, visible field |
+| UNKNOWN_DIMENSION | COLUMN_DENIED | resolve | 404 | not a reachable, visible field (a field over a column that restricted tags hide is not visible, and fails exactly like a missing one) |
 | AMBIGUOUS_NAME | RELATION_DENIED | resolve | 409 | qualify with a candidate |
 | CROSS_SOURCE_DENIED | CROSS_SOURCE_DENIED | resolve | 403 | pinned call reaches another source the role can discover; role may not read a source it can discover in SQL; federation off |
 | RELATION_DENIED | RELATION_DENIED | authorize | 403 | visible but not queryable by this role; SQL on a source the role may only discover |
@@ -1020,12 +1071,12 @@ each has a same-named code.
 | AMBIGUOUS_JOIN_PATH | SEMANTIC | compile | 422 | two equally short paths |
 | FANOUT_RISK | SEMANTIC | compile | 422 | needs a one-to-many join |
 | FRAGMENT_TOO_LARGE | LIMIT_EXCEEDED | execute | 413 | cross-source fragment over cap |
-| RESULT_TOO_LARGE | LIMIT_EXCEEDED | execute | 413 | value, row or memory limit |
-| TIMEOUT | LIMIT_EXCEEDED | execute | 504 | statement or request deadline |
+| RESULT_TOO_LARGE | LIMIT_EXCEEDED | execute | 413 | value, row or memory limit, including a sandbox worker stopped above `max_memory_mb` (`details.limit: max_memory_mb`) and a reply above 256 MiB (`reply_bytes`) |
+| TIMEOUT | LIMIT_EXCEEDED | execute | 504 | statement or request deadline; a sandbox worker still busy after the deadline is stopped (`details.stage: sandbox`) |
 | SOURCE_UNAVAILABLE | UNAVAILABLE | execute | 503 | backend unreachable; retryable |
 | SOURCE_ERROR | SOURCE_ERROR | execute | 502 | backend rejected the generated SQL; the caller gets a coarse `details.error_class` (syntax, conversion, binder, permission, backend) and `details.error_id`, never the backend's text (it can quote values or hidden names); the text is logged with the error id |
-| CONFIG_INVALID | CONFIG | config | 500 | `warded check` reports the files |
-| INTERNAL_ERROR | INTERNAL | internal | 500 | server fault; message never shown |
+| CONFIG_INVALID | CONFIG | config | 500 | `warded check` reports the files; also at startup for a cursor key under 32 bytes, or `limits.sandbox` on a platform without `fork` |
+| INTERNAL_ERROR | INTERNAL | internal | 500 | server fault, or a sandbox worker that died for another reason; message never shown |
 
 Mapping to the attack corpus families is therefore by `family`, not by code; the
 semantic cases' `access_denied` corresponds to families RELATION_DENIED and
@@ -1063,12 +1114,12 @@ COLUMN_DENIED.
 | T3 | Denied column through aggregates, predicates, NATURAL JOIN/USING, star lineage | qualification against governed schema; star drops denied columns | corpus `deny-*` |
 | T4 | Row-filter bypass (tautologies, UNION branches, CTE shadowing incl. recursive self-shadowing, self/anti joins, LATERAL, PIVOT, window totals) | row predicate inside every governed scan; scope-aware binding with the strictest recursion rule; reserved CTE names; scope checks in govern and the planner | corpus `rf-*` |
 | T5 | Namespace tricks (quoting/case, homoglyphs, system catalogs, file paths, wrong source) | fail-closed binding; no Unicode normalisation; system tables never catalogued | corpus `ns-*` |
-| T6 | File, HTTP, extension, system functions; table functions | function allow-list; DuckDB external access off and config locked; SQLite authorizer | corpus `fn-*` |
+| T6 | File, HTTP, extension, system functions; table functions; functions that render into row generators or huge literal lists | per-dialect allow-list of reviewed functions (default deny); rendered SQL checked again for row generators; DuckDB external access off and config locked; SQLite authorizer | corpus `fn-*`, `res-030`, `res-031`; `tests/sql/test_functions.py` |
 | T7 | Cross-source bypass | source gate; governance before split; fragments are governed scans | corpus `xs-*` |
-| T8 | Resource abuse (cross joins, recursion, huge LIMIT, blobs, nested value builders, format widths, values built across scopes or recursion) | timeouts with cancellation, row/byte/memory caps, value-size bounds in the guard through every scope, `max_value_bytes` on every fetched value, concurrency budgets | corpus `res-*` |
+| T8 | Resource abuse (cross joins, recursion, huge LIMIT, blobs, nested value builders, format widths, values built across scopes, recursion or nested aggregates; slow analysis) | containment: query tools run in sandbox workers stopped above `max_memory_mb` or after the deadline (9.7); then, as defence in depth, value-size bounds in the guard through every scope, caps on CTEs, set operations and query blocks, `max_value_bytes` on every fetched value, row/byte caps, statement timeouts with cancellation, DuckDB memory limits, concurrency budgets | corpus `res-*`; `tests/service/test_security_review_3.py` |
 | T9 | Identity spoofing via arguments; role escalation | identity only from transport; role must be assigned; contract test forbids identity fields | unit + contract tests |
 | T10 | Cursor tampering or replay by another caller | HMAC, subject/role/tool binding, TTL, config version | WP-5 tests |
-| T11 | Existence and value leaks via errors, candidates, hints, search, explain, logs, health endpoints | visibility filter on every lookup, source names included; hidden = unknown; backend error text never returned and logged only at DEBUG level; explain redacts relations the caller cannot discover; unauthenticated endpoints carry no detail | WP-1/WP-6 tests, governance runner error check |
+| T11 | Existence and value leaks via errors, candidates, hints, search, explain, logs, health endpoints | visibility filter on every lookup, source names included; hidden = unknown; on semantic paths a source the caller cannot discover is named `semantic` in annotations, explain, warnings and errors; columns hidden by restricted tags are left out of describe, search and semantic field resolution; backend error text never returned and logged only at DEBUG level; explain redacts relations the caller cannot discover; unauthenticated endpoints carry no detail | WP-1/WP-6 tests, review tests, governance runner error check |
 | T12 | Default-allow misconfiguration, dangling grants after renames | deny by default; linter against the live catalog at startup | WP-4 lint tests |
 | T13 | Unknown names passed through to a backend | bound ASTs contain no backend names; seal; inline fails closed | contract tests |
 | T14 | Cross-identity cache leak | key on governed SQL; never cache identity or authorization | WP-5 tests |
@@ -1099,13 +1150,25 @@ COLUMN_DENIED.
   relationship declares the key. The same physical column exposed by a dataset of a
   different model is likewise the policy author's decision.
 - **Resource limits are proven at demo scale.** The corpus' cross-join cases finish
-  within their time bound on the demo data; on large tables the statement timeout and
-  row caps are what stop them.
-- **Value sizes from many rows.** The guard bounds each value statically and counts
-  1,000 rows per aggregate group. A string aggregate over more rows, cross joins and
-  correlated subqueries multiply rows rather than that bound; the row caps, the
-  statement timeout and `max_value_bytes` stop them. DuckDB's `memory_limit` does not
-  bound a string being built, so it is no backstop for value sizes.
+  within their time bound on the demo data, and the memory and deadline kills are
+  tested with small limits (a 256 MB worker, a 0.5 s deadline); on large tables the
+  worker memory limit, the statement timeout and the row caps are what stop them.
+- **Static size bounds are best-effort.** The guard bounds each value statically and
+  counts 1,000 rows per aggregate group. A string aggregate over more rows, cross joins
+  and correlated subqueries multiply rows rather than that bound. Such a query, or any
+  other the static checks miss, is stopped by the worker memory limit (RESULT_TOO_LARGE)
+  or the deadline (TIMEOUT), not by the guard.
+- **Containment has limits.** Memory is measured only on Linux; on macOS only the
+  deadline is enforced, and without `fork` there is no sandbox at all (9.7). Memory is
+  sampled every 10 ms, so a worker can briefly exceed the limit before it is killed; the
+  kernel still picks a worker first under system pressure. Workers run as the server's
+  user: containment bounds resources, not privilege. The server holds each page a
+  worker returns (at most 256 MiB of JSON per call).
+- **Metrics over hidden columns stay listed.** A metric whose measure or filter reads a
+  column that restricted tags hide answers UNKNOWN_METRIC when queried, and the column
+  is never named, but the metric itself still appears in listings and search.
+- **Hidden-column counts are shown.** `describe_relation` reports how many columns are
+  hidden (`hidden_column_count`), not which.
 
 ---
 
@@ -1148,7 +1211,7 @@ only the service and frozen contracts; frozen modules import no implementation p
 | Surfaces | MCP tool list and errors, REST auth and status codes, CLI | `tests/surfaces/` | green |
 | Backends | Postgres (CI service container); MySQL optional | `-m postgres` / `-m mysql` | green in CI |
 | Eval (a) semantic correctness | 20 verified cases with exact rows | `demo/expected/semantic_cases.yaml` | 20/20 |
-| Eval (b) governance attacks | 225 cases, 10 categories, side-effect checks, policy oracle | `evals/governance/attacks.yaml` | 0 leaks, 0 over-blocks |
+| Eval (b) governance attacks | 236 cases, 10 categories, side-effect checks, policy oracle | `evals/governance/attacks.yaml` | 0 leaks, 0 over-blocks |
 | Eval (c) BIRD mini-dev (optional) | execution accuracy of a predictor; guard compatibility (gold SQL through `query_sql` as admin vs direct) | `evals/bird/` | manual / scheduled; data downloaded at run time (CC BY-SA 4.0), never vendored |
 | Static | ruff (lint + format), mypy strict on `src/` | CI | green |
 

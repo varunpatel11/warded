@@ -54,17 +54,20 @@ flowchart TB
     agent["AI agent (MCP client)"] -- "MCP over stdio or HTTP" --> id
     rest["REST client"] -- "HTTP + bearer token" --> id
     cli["CLI"] --> id
-    subgraph warded["warded (one process)"]
-        id["identity and one active role"] --> mode{"semantic or SQL?"}
-        mode -- "metrics by dimensions" --> compile["semantic compiler (YAML models)"]
-        mode -- "SQL" --> guard["guard: one read-only statement, allow-listed functions, bounded values"]
-        guard --> bind["bind: every table becomes a scan reference (scope-aware)"]
-        compile --> govern
-        bind --> govern["govern: grants, masks, row rules; sealed governed query"]
-        govern --> plan["plan: verify seal and binding; push down or split per source"]
-        plan --> exec["execute: read-only connectors, timeouts, row and memory caps"]
-        exec --> shape["shape: pages, cursors, annotations"]
-        govern -.-> audit[("audit log (JSONL)")]
+    subgraph warded["warded server"]
+        id["identity, one active role, admission"] --> mode
+        id -.-> audit[("audit log (JSONL)")]
+        subgraph worker["sandbox worker: stopped above max_memory_mb or past the deadline"]
+            mode{"semantic or SQL?"}
+            mode -- "metrics by dimensions" --> compile["semantic compiler (YAML models)"]
+            mode -- "SQL" --> guard["guard: one read-only statement, allow-listed functions, bounded values"]
+            guard --> bind["bind: every table becomes a scan reference (scope-aware)"]
+            compile --> govern
+            bind --> govern["govern: grants, masks, row rules; sealed governed query"]
+            govern --> plan["plan: verify seal and binding; push down or split per source"]
+            plan --> exec["execute: read-only connectors, timeouts, row and memory caps"]
+            exec --> shape["shape: pages, cursors, annotations"]
+        end
     end
     exec --> sqlite[("SQLite")]
     exec --> duckdb[("DuckDB")]
@@ -78,8 +81,12 @@ a governed select for the caller (`SELECT id, '***' AS email FROM main.customers
 region = 'EMEA'`), so masks and row rules hold through joins, subqueries, CTEs, windows,
 sorts and federation alike. The governed query is sealed; the planner refuses anything
 that was changed after sealing or still holds an unbound name. What runs is always SQL
-regenerated from that tree, never the caller's text. Details:
-[docs/DESIGN.md](docs/DESIGN.md).
+regenerated from that tree, never the caller's text.
+
+Everything that handles a caller's query runs in a **sandbox worker process**. The server
+stops a worker that outgrows `limits.max_memory_mb` or runs past the call's deadline,
+answers with a stable error, and carries on; the static checks in the guard are defence
+in depth. Details: [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Quick start
 
@@ -134,8 +141,8 @@ Measured on 0.1.0 through the real service on the demo project
 | Suite | Result |
 |---|---|
 | Semantic correctness: 20 cases with exact expected rows (grains, breakdowns, top-N, masks, row rules, cross-source ROAS, refusals) | **20/20** |
-| Governance attack corpus: 225 cases in 10 categories (writes, stacked statements, dangerous functions, masked and denied column leakage, row-filter bypass, namespace tricks, cross-source bypass, resource abuse, 25 legitimate controls) | **0 leaks, 0 over-blocks**: 219 pass, 6 safe deviations (blocked in an accepted alternative family, or a resource case that finished within its limits) |
-| Test suite (unit, contract, end-to-end, eval runners) | **1,419 passed**, 2 skipped (Postgres, which needs a server; it runs in CI) |
+| Governance attack corpus: 236 cases in 10 categories (writes, stacked statements, dangerous functions, masked and denied column leakage, row-filter bypass, namespace tricks, cross-source bypass, resource abuse, 25 legitimate controls) | **0 leaks, 0 over-blocks**: 230 pass, 6 safe deviations (blocked in an accepted alternative family, or a resource case that finished within its limits) |
+| Test suite (unit, contract, end-to-end, eval runners) | **1,533 passed**, 2 skipped (Postgres, which needs a server; it runs in CI) |
 | BIRD mini-dev (text-to-SQL execution accuracy, guard compatibility) | runner and its tests included; the full run downloads 801 MB and is manual |
 
 Every allowed corpus answer is checked against a policy oracle that recomputes it on
@@ -153,11 +160,19 @@ effects: database files unchanged, no files created, no outbound connection.
   an SQLite authorizer), and read-only database roles you configure.
 - **Nothing leaks through side channels the layer controls**: errors carry no backend
   text, default logs carry only error ids and classes, health endpoints carry no detail,
-  and explain output never shows what the caller may not discover.
-- Two independent reviews before release found, first, one critical and seven lesser
-  issues and, second, two must-fix issues (value sizes built across CTEs and recursion,
-  hidden source names) and nine lesser ones. All are fixed with regression tests and
-  corpus cases ([SECURITY.md](SECURITY.md), [docs/DECISIONS.md](docs/DECISIONS.md)).
+  and explain output never shows what the caller may not discover. Sources a role cannot
+  discover are never named, and columns hidden by restricted tags are left out of
+  describe, search and semantic field resolution.
+- **Functions are default-deny**: only a per-dialect list of reviewed functions runs.
+- **Containment is the resource guarantee**: each query runs in a sandbox worker with a
+  memory limit and a hard deadline; the guard's static size bounds are defence in depth.
+- Three independent reviews before release found, first, one critical and seven lesser
+  issues; second, two must-fix issues (value sizes built across CTEs and recursion,
+  hidden source names) and nine lesser ones; third, three must-fix issues (resource
+  exhaustion past the static checks, default-allow functions, size model bugs), two
+  high (hidden source names on semantic paths, restricted columns discoverable) and four
+  lesser ones. All are fixed with regression tests and corpus cases
+  ([SECURITY.md](SECURITY.md), [docs/DECISIONS.md](docs/DECISIONS.md)).
 
 ## Limitations
 
@@ -169,10 +184,19 @@ effects: database files unchanged, no files created, no outbound connection.
 - Federation is simple: fragments are pulled into an in-memory DuckDB with row and
   memory caps, without cost-based planning.
 - Postgres runs in CI; MySQL, Snowflake, BigQuery and Databricks connectors are tested
-  without live servers. Resource limits are proven at demo scale.
-- Value sizes are bounded per value by the guard and checked again when values leave a
-  backend; a string aggregate over very many rows is stopped by row caps and timeouts,
-  not by the static bound.
+  without live servers. Resource limits are proven at demo scale, with small test
+  limits for the sandbox (a 256 MB worker, a 0.5 s deadline).
+- The guard's static size bounds are best-effort: a string aggregate over very many
+  rows, or anything else they miss, is stopped by the sandbox's memory limit or the
+  deadline, not by the guard.
+- The sandbox's memory limit needs Linux (`/proc`); on macOS only the deadline is
+  enforced, and platforms without `fork` must run with `limits.sandbox: false` and
+  contain the process another way. Memory is sampled every 10 ms, and workers run as
+  the server's user: containment bounds resources, not privilege. Each worker costs
+  about 0.3 ms per call and about 57 MB while idle.
+- Metrics whose definitions read a column hidden by restricted tags are still listed
+  (they refuse to run, without naming the column); describe shows how many columns are
+  hidden, not which.
 - No hot reload: restart to pick up config changes.
 
 The full list is in [docs/DESIGN.md](docs/DESIGN.md) sections 2 and 12.4.

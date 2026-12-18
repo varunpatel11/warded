@@ -234,8 +234,8 @@ summary: Role 'marketing' has no grant that lets it see 'shop.default.main.order
 - `grants` (`explain_grants`) answers in mo's own terms. `roles_that_allow` stays empty
   for mo: listing other roles needs `audit` or `explain_any`.
 - `uv run warded --as mo explain semantic -m revenue -d customers.country` shows the
-  plan with the shop fragment's SQL redacted and the scans named by their datasets,
-  because mo cannot discover the shop tables.
+  plan with the shop fragment's SQL redacted, the scans named by their datasets and the
+  source itself named `semantic`, because mo cannot discover shop.
 
 ### 3. ada (admin): explain ROAS, see everything, act as an analyst
 
@@ -355,7 +355,7 @@ stay open and answer only `{"status": "ok"}`.
 ```bash
 uv run pytest -m eval                                   # both suites through the service
 uv run warded eval semantic                             # 20/20
-uv run warded eval governance                           # 225 cases: 0 leaks, 0 over-blocks
+uv run warded eval governance                           # 236 cases: 0 leaks, 0 over-blocks
 ```
 
 See [../evals/README.md](../evals/README.md) for the suites, the measured results and

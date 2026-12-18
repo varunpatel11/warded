@@ -138,3 +138,88 @@ Decisions:
 - **`docs/BUILD-PLAN.md` kept, rewritten.** The `Owner: WP-n` docstrings and DESIGN's
   package labels refer to its package map; the staging paths and private process are
   gone.
+
+## 6. Security review 3
+
+A third review found the same class of problem a third time: queries that got past the
+static resource checks (one probe grew to 12 GB), and an IN list whose analysis took
+113 s. Two rounds of point fixes had each been broken by the next review, so this round
+moves the guarantee from static analysis to containment, makes functions default-deny,
+and keeps the static checks, fixed, as defence in depth. It also found hidden source
+names and restricted columns still discoverable on some paths, and four smaller issues.
+Regression tests: `tests/service/test_security_review_3.py`,
+`tests/sql/test_functions.py`, `tests/sql/test_sizes.py`, `tests/sql/test_guard.py`; the
+corpus gained 11 cases (now 236), and the governance eval passes on all of them through
+the real service.
+
+| # | Severity | Finding | Fix |
+|---|---|---|---|
+| A | Must fix | Static analysis was the only bound on memory and CPU, and each review found a query past it. A 45,000-item IN list took 113 s in `explain_query`. | Query tools run in sandbox worker processes (DESIGN 9.7). The server kills a worker above `limits.max_memory_mb` (RESULT_TOO_LARGE) or 0.5 s past the call's deadline (TIMEOUT), and DuckDB is capped at half that memory inside workers. The IN list was slow because audit redaction replaced literals one `replace()` at a time, and each re-parented the whole list (quadratic); it is linear now. The 45,000 items take 3.3 s to analyse, and the call is stopped at the deadline when that is shorter. Case `res-029`. |
+| B | Must fix | Functions were allowed unless denied: 170 typed SQLGlot functions passed. `approx_quantiles(id, n)` is rendered as n + 1 literals, so the guard's own regeneration grew by about 1.4 KB per bucket before any timeout; `zipf(1, 1e11, 1)` is rendered for DuckDB as `FROM RANGE(1, n + 1)`, a denied row generator. | Default deny: each dialect has an allow-list of reviewed function classes (`TYPED_ALLOWED`) beside the untyped names it already had; every other function is FUNCTION_DENIED. The rendered backend SQL is parsed again and refused if it holds a row generator or table function. Every allowed function has a size rule (a test checks it). Cases `res-030`, `res-031`. |
+| C | Must fix | Size model bugs. An aggregate kept the copy count of one input value, so aggregates of aggregates (nested CTEs, a recursive `string_agg`, derived tables under GROUP BY ALL) and `repeat(string_agg(...), 1000)` passed, even when consumed inside the query where `max_value_bytes` never sees them. The printf pattern missed positional arguments (`%1$2000000s` built 2,000,000 characters) and the `,` and `!` flags. Unknown functions were guessed at 8 times their input. | An aggregate multiplies both parts of a row's bound (characters and copies) by 1,000 rows per group. Format strings are parsed completely (printf with positions, every flag, `*` widths, length modifiers; `{}` specs with fill, align, sign, width and precision), and one the parser cannot read is refused. A function without a size rule is refused. Every value node is checked, wherever its value goes. Cases `res-023`..`res-028`. |
+| D | High | Semantic paths named sources the caller could not discover: `annotations.sources: ["shop"]`, explain `sources` and fragments with `source: shop, dialect: sqlite`, warnings "... from shop", and CROSS_SOURCE_DENIED naming shop when federation was off. | One redactor per call names such a source `semantic` in annotations, explain (fragment source and dialect; the SQL is already hidden), warnings, errors and their details. Callers with `explain_any` see real names. Cursors never carried source names (checked). |
+| E | High | Columns hidden by restricted tags were discoverable: search indexed every column (its snippet listed `segment`); a semantic dimension over a hidden column answered UNKNOWN_COLUMN where a missing one answered UNKNOWN_DIMENSION; `describe_relation` listed the field as `clear`. | The policy engine reports hidden columns and hidden fields per role. Search uses a per-role index without them; the compiler resolves only visible fields, so a hidden one fails exactly like a missing one; describe leaves hidden fields out (they count in `hidden_column_count`); a metric whose measure or filter reads a hidden column answers UNKNOWN_METRIC without naming it. |
+| F1 | Low | A 3,000-CTE chain ended in INTERNAL_ERROR (RecursionError). | The guard caps CTEs at 100, set operations at 200 and query blocks at 256 (LIMIT_EXCEEDED, `details.limit` names which). A RecursionError anywhere in analysis is LIMIT_EXCEEDED (`{"limit": "nesting"}`) and a MemoryError RESULT_TOO_LARGE. Case `res-032`. |
+| F2 | Low | `COLUMNS('.*')` in the federation engine returned only the first column, named `_col_0`, with masked flags unset. | Refused as UNSUPPORTED_SQL (`{"construct": "COLUMNS"}`): columns chosen by pattern at the backend cannot be governed by name. Case `mask-031`. |
+| F3 | Note | A size test accepted `size is None or ...`. | Every case asserts its exact bound. |
+| F4 | Low | `HmacCursorCodec.from_config` stretched a key under 16 bytes with SHA-256 instead of refusing it, and keys of 16 to 31 bytes were used as they were. | A key under 32 bytes is CONFIG_INVALID at startup, on every path; the message names the variable, never the value. |
+
+Decisions:
+
+- **Containment is the guarantee; static checks are defence in depth.** The size model
+  approximates the semantics of several engines and every review found a gap in it.
+  Containment bounds whatever a query does, however it got past the checks. The static
+  checks stay because they refuse most runaway queries before anything runs, with a
+  precise error.
+- **A resident-memory watchdog, not `RLIMIT_AS`.** Measured with DuckDB 2.0.1: opening a
+  database reserves about 8 GB of address space (VmSize +8 GB, resident about 60 MB).
+  Any `RLIMIT_AS` or `RLIMIT_DATA` low enough to matter stops DuckDB from opening or
+  allocating; a 2 GB address-space limit (`ulimit -v 2000000`) fails the demo's own
+  catalog introspection. So the server samples each busy worker's resident memory from
+  `/proc` every 10 ms and kills it above the limit; workers set `oom_score_adj` to
+  1,000; DuckDB's own `memory_limit` is set to half the budget, so that DuckDB usually
+  fails first with a clean RESULT_TOO_LARGE. The cost: a worker can overshoot by what it
+  allocates in 10 ms, and memory is enforced only where `/proc` exists (Linux).
+- **No new error codes.** A memory kill is RESULT_TOO_LARGE (`details.limit:
+  max_memory_mb`), the code DuckDB's out-of-memory already mapped to; a deadline kill
+  is TIMEOUT (`details.stage: sandbox`), as for statement timeouts. Both are in the
+  LIMIT_EXCEEDED family, so clients that handle families need no change. A worker that
+  dies for any other reason is INTERNAL_ERROR.
+- **What runs where.** The three tools that take a caller's query run guard, bind,
+  govern, plan, execute and shape in the worker. Identity, admission and the audit
+  record stay in the server, so a call whose worker is killed is still audited with its
+  principal, fingerprint and error. The metadata tools run no caller SQL and stay in the
+  server.
+- **A zygote, not `multiprocessing`.** The forkserver start method re-runs the server's
+  `__main__` module in every worker, which broke embedding scripts without a main guard;
+  forking the server directly is unsafe once it runs threads (uvicorn, the MCP SDK). The
+  zygote is a single-threaded helper that imports warded once and forks workers on
+  request. The server sends a worker its pickled specification (the trusted direction);
+  workers answer in JSON only. A worker's log records travel back with each reply and
+  are logged by the server, so `warded --debug` behaves as before.
+- **Overhead.** Measured on the demo with a warm worker: +0.2 to +0.4 ms per call
+  (median), about 35 ms to start a worker (fork and build its components), about 0.15 s
+  once at server start for the zygote, and about 57 MB of resident memory per idle
+  worker. The worst case for worker memory is `max_concurrent_queries` x
+  `max_memory_mb`.
+- **`MAX_DATA_UNITS` raised from 1,000 to 10,000.** Now that an aggregate multiplies
+  copies by 1,000 rows per group, one `string_agg` over an expression that reads two
+  columns counts 2,000 copies, and the old limit refused it. 10,000 allows one aggregate
+  over up to ten column reads per row and still refuses any aggregate of an aggregate
+  (1,000,000). The character bound (1,000,000 from literals) is unchanged.
+- **What the allow-list holds.** Every function the tests, the demo, the semantic layer
+  and the corpus controls use (logged during a full run), plus reviewed analytics
+  functions: aggregates, window functions, math, strings, dates, casts and JSON value
+  extraction for all dialects, and DuckDB's list, struct and lambda functions. Left out:
+  anything that generates rows, reads files or the network, or builds a value from a
+  count without a size rule. printf and format are allowed only for SQLite and DuckDB,
+  whose format syntax the size model parses.
+- **Hidden sources are named `semantic`.** It is the source name model-backed relations
+  already use, so the answer stays well-formed and says nothing new.
+- **Contract changes.** `SemanticCompiler.compile` takes a field-visibility callback,
+  `PolicyEngine` gains `hidden_columns` and `hidden_fields`, and `LimitsConfig` gains
+  `sandbox` (default true) and `max_memory_mb` (default 1,024, at least 256). The JSON
+  Schemas are regenerated.
+- **Known limits** are in DESIGN 12.4: memory enforced only on Linux, sampling
+  overshoot, containment of resources and not privilege, metrics over hidden columns
+  still listed, and hidden-column counts shown.

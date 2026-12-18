@@ -27,15 +27,20 @@ server down:
   the server.
 
 Workers are forked by a zygote (``warded._zygote``): one helper process per server,
-started with the first sandbox, that has imported warded and forks a worker on request.
+started with the first sandbox (which waits until it has imported warded, so no call
+pays for that), that forks a worker on request.
 A new worker therefore costs a fork and building the components from the server's
 configuration (the server's source snapshots are reused: workers never introspect). A
 worker serves one call at a time and is reused until it is killed, its call ran out of
 memory, or it holds more than half of ``max_memory_mb`` after a call. Messages from a
 worker are JSON, never pickles: the server does not deserialise code from a process
-that ran untrusted SQL. The sandbox needs ``fork`` and Unix sockets (Linux, macOS);
-memory is measured where ``/proc`` exists (Linux), elsewhere only the deadline applies
-(``memory_enforced`` is false).
+that ran untrusted SQL. Each reply also carries the worker's ``warded`` log records,
+which the server logs through its own handlers and levels (so ``warded --debug`` works
+as without a sandbox), and a reply larger than ``_MAX_REPLY_BYTES`` (256 MiB) becomes
+RESULT_TOO_LARGE in the worker, so the server never holds more than that for one call.
+The sandbox needs ``fork`` and Unix sockets (Linux, macOS); memory is measured where
+``/proc`` exists (Linux), elsewhere only the deadline applies (``memory_enforced`` is
+false).
 """
 
 from __future__ import annotations

@@ -1,0 +1,457 @@
+{
+  "$defs": {
+    "ColumnDescription": {
+      "properties": {
+        "access": {
+          "description": "'denied' columns are listed so you know not to ask for them; they are left out of SELECT * for you.",
+          "enum": [
+            "clear",
+            "masked",
+            "denied"
+          ],
+          "title": "Access",
+          "type": "string"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        },
+        "is_time": {
+          "default": false,
+          "title": "Is Time",
+          "type": "boolean"
+        },
+        "mask": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MaskKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "native_type": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Native Type"
+        },
+        "nullable": {
+          "default": true,
+          "title": "Nullable",
+          "type": "boolean"
+        },
+        "tags": {
+          "description": "Detailed view only.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Tags",
+          "type": "array"
+        },
+        "time_grains": {
+          "items": {
+            "$ref": "#/$defs/TimeGrain"
+          },
+          "title": "Time Grains",
+          "type": "array"
+        },
+        "type": {
+          "$ref": "#/$defs/DataType"
+        }
+      },
+      "required": [
+        "name",
+        "type",
+        "access"
+      ],
+      "title": "ColumnDescription",
+      "type": "object"
+    },
+    "DataType": {
+      "description": "Logical column types. Values match Apache Ossie ``datatype`` names.",
+      "enum": [
+        "String",
+        "Integer",
+        "Decimal",
+        "Float",
+        "Boolean",
+        "Date",
+        "Time",
+        "DateTime",
+        "DateTimeTz",
+        "Opaque"
+      ],
+      "title": "DataType",
+      "type": "string"
+    },
+    "JsonValue": {},
+    "MaskKind": {
+      "description": "Column mask strategies, applied at the scan so every later operator sees masked values.",
+      "enum": [
+        "null",
+        "redact",
+        "hash",
+        "partial",
+        "band",
+        "expression"
+      ],
+      "title": "MaskKind",
+      "type": "string"
+    },
+    "MeasureDescription": {
+      "properties": {
+        "additive": {
+          "title": "Additive",
+          "type": "boolean"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        },
+        "expression": {
+          "title": "Expression",
+          "type": "string"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "expression",
+        "additive"
+      ],
+      "title": "MeasureDescription",
+      "type": "object"
+    },
+    "MetricDescription": {
+      "properties": {
+        "datasets": {
+          "description": "Datasets the metric aggregates.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Datasets",
+          "type": "array"
+        },
+        "dimensions": {
+          "description": "Dimensions you may group or filter this metric by, as 'dataset.field'.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Dimensions",
+          "type": "array"
+        },
+        "expression": {
+          "description": "Human-readable definition.",
+          "title": "Expression",
+          "type": "string"
+        },
+        "inputs": {
+          "description": "Metrics a ratio/derived metric uses.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Inputs",
+          "type": "array"
+        },
+        "time_dimensions": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Time Dimensions",
+          "type": "array"
+        },
+        "time_grains": {
+          "items": {
+            "$ref": "#/$defs/TimeGrain"
+          },
+          "title": "Time Grains",
+          "type": "array"
+        },
+        "type": {
+          "enum": [
+            "simple",
+            "ratio",
+            "derived"
+          ],
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "expression",
+        "datasets",
+        "dimensions"
+      ],
+      "title": "MetricDescription",
+      "type": "object"
+    },
+    "NextStep": {
+      "description": "A server-generated suggestion for the next call. Never suggests a call your role\nwould be refused.",
+      "properties": {
+        "arguments": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "Arguments",
+          "type": "object"
+        },
+        "tool": {
+          "title": "Tool",
+          "type": "string"
+        },
+        "why": {
+          "title": "Why",
+          "type": "string"
+        }
+      },
+      "required": [
+        "tool",
+        "arguments",
+        "why"
+      ],
+      "title": "NextStep",
+      "type": "object"
+    },
+    "RelationKind": {
+      "description": "Kind tag of a leaf in the namespace. One list and one describe call cover all kinds.",
+      "enum": [
+        "table",
+        "view",
+        "model",
+        "metric"
+      ],
+      "title": "RelationKind",
+      "type": "string"
+    },
+    "RelationshipDescription": {
+      "properties": {
+        "cardinality": {
+          "title": "Cardinality",
+          "type": "string"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "on": {
+          "description": "Join condition, e.g. 'orders.customer_id = customers.id'.",
+          "title": "On",
+          "type": "string"
+        },
+        "to": {
+          "title": "To",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "to",
+        "cardinality",
+        "on"
+      ],
+      "title": "RelationshipDescription",
+      "type": "object"
+    },
+    "SourceType": {
+      "description": "Backends supported by the connector layer.",
+      "enum": [
+        "sqlite",
+        "duckdb",
+        "postgres",
+        "mysql",
+        "snowflake",
+        "bigquery",
+        "databricks"
+      ],
+      "title": "SourceType",
+      "type": "string"
+    },
+    "TimeGrain": {
+      "description": "Time grains a semantic query can truncate to. Weeks start on Monday.",
+      "enum": [
+        "day",
+        "week",
+        "month",
+        "quarter",
+        "year"
+      ],
+      "title": "TimeGrain",
+      "type": "string"
+    }
+  },
+  "properties": {
+    "address": {
+      "title": "Address",
+      "type": "string"
+    },
+    "columns": {
+      "description": "Columns, or a dataset's fields. Empty for metrics.",
+      "items": {
+        "$ref": "#/$defs/ColumnDescription"
+      },
+      "title": "Columns",
+      "type": "array"
+    },
+    "description": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Description"
+    },
+    "hidden_column_count": {
+      "default": 0,
+      "description": "Columns that exist but are hidden from you by policy.",
+      "title": "Hidden Column Count",
+      "type": "integer"
+    },
+    "instructions": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Model author's guidance for agents.",
+      "title": "Instructions"
+    },
+    "kind": {
+      "$ref": "#/$defs/RelationKind"
+    },
+    "measures": {
+      "items": {
+        "$ref": "#/$defs/MeasureDescription"
+      },
+      "title": "Measures",
+      "type": "array"
+    },
+    "metric": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/MetricDescription"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "next_steps": {
+      "items": {
+        "$ref": "#/$defs/NextStep"
+      },
+      "title": "Next Steps",
+      "type": "array"
+    },
+    "owner": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Owner"
+    },
+    "primary_key": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Primary Key",
+      "type": "array"
+    },
+    "queryable": {
+      "title": "Queryable",
+      "type": "boolean"
+    },
+    "relationships": {
+      "items": {
+        "$ref": "#/$defs/RelationshipDescription"
+      },
+      "title": "Relationships",
+      "type": "array"
+    },
+    "row_filtered": {
+      "default": false,
+      "description": "A row rule restricts which rows you see here.",
+      "title": "Row Filtered",
+      "type": "boolean"
+    },
+    "row_rules": {
+      "description": "Detailed view only.",
+      "items": {
+        "type": "string"
+      },
+      "title": "Row Rules",
+      "type": "array"
+    },
+    "source_type": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SourceType"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "synonyms": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Synonyms",
+      "type": "array"
+    }
+  },
+  "required": [
+    "address",
+    "kind",
+    "queryable"
+  ],
+  "title": "RelationDescription",
+  "type": "object"
+}

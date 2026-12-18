@@ -1,0 +1,296 @@
+{
+  "$defs": {
+    "Annotations": {
+      "description": "Facts about how the answer was produced. Absent facts are false or empty.",
+      "properties": {
+        "cache_age_s": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cache Age S"
+        },
+        "cached": {
+          "default": false,
+          "title": "Cached",
+          "type": "boolean"
+        },
+        "federated": {
+          "default": false,
+          "description": "Rows were joined across sources.",
+          "title": "Federated",
+          "type": "boolean"
+        },
+        "filtered": {
+          "default": false,
+          "description": "A row rule restricted the rows you can see.",
+          "title": "Filtered",
+          "type": "boolean"
+        },
+        "masked_columns": {
+          "description": "Output columns derived from masked inputs.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Masked Columns",
+          "type": "array"
+        },
+        "max_rows": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Rows"
+        },
+        "row_rules_applied": {
+          "description": "Names of the row rules that filtered this result.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Row Rules Applied",
+          "type": "array"
+        },
+        "sources": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Sources",
+          "type": "array"
+        },
+        "truncated": {
+          "default": false,
+          "description": "The result hit max_rows; rows beyond it were not returned.",
+          "title": "Truncated",
+          "type": "boolean"
+        },
+        "truncated_reason": {
+          "anyOf": [
+            {
+              "enum": [
+                "max_rows",
+                "max_page_bytes"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Truncated Reason"
+        },
+        "unordered_pagination": {
+          "default": false,
+          "description": "The query has no ORDER BY, so pages may overlap or skip rows.",
+          "title": "Unordered Pagination",
+          "type": "boolean"
+        },
+        "warnings": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Warnings",
+          "type": "array"
+        }
+      },
+      "title": "Annotations",
+      "type": "object"
+    },
+    "DataType": {
+      "description": "Logical column types. Values match Apache Ossie ``datatype`` names.",
+      "enum": [
+        "String",
+        "Integer",
+        "Decimal",
+        "Float",
+        "Boolean",
+        "Date",
+        "Time",
+        "DateTime",
+        "DateTimeTz",
+        "Opaque"
+      ],
+      "title": "DataType",
+      "type": "string"
+    },
+    "JsonValue": {},
+    "NextStep": {
+      "description": "A server-generated suggestion for the next call. Never suggests a call your role\nwould be refused.",
+      "properties": {
+        "arguments": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "Arguments",
+          "type": "object"
+        },
+        "tool": {
+          "title": "Tool",
+          "type": "string"
+        },
+        "why": {
+          "title": "Why",
+          "type": "string"
+        }
+      },
+      "required": [
+        "tool",
+        "arguments",
+        "why"
+      ],
+      "title": "NextStep",
+      "type": "object"
+    },
+    "PageInfo": {
+      "description": "Where this page sits in the full result.",
+      "properties": {
+        "has_more": {
+          "description": "More rows are available within max_rows.",
+          "title": "Has More",
+          "type": "boolean"
+        },
+        "next_cursor": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Pass back as 'cursor' to get the next page. Null at the end.",
+          "title": "Next Cursor"
+        },
+        "offset": {
+          "minimum": 0,
+          "title": "Offset",
+          "type": "integer"
+        },
+        "page_size": {
+          "minimum": 1,
+          "title": "Page Size",
+          "type": "integer"
+        },
+        "returned": {
+          "minimum": 0,
+          "title": "Returned",
+          "type": "integer"
+        },
+        "total_rows": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Known only when the last page has been reached.",
+          "title": "Total Rows"
+        }
+      },
+      "required": [
+        "offset",
+        "page_size",
+        "returned",
+        "has_more"
+      ],
+      "title": "PageInfo",
+      "type": "object"
+    },
+    "ResultColumn": {
+      "description": "One output column.",
+      "properties": {
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        },
+        "masked": {
+          "default": false,
+          "description": "True when any input this column derives from was masked for your role.",
+          "title": "Masked",
+          "type": "boolean"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "type": {
+          "$ref": "#/$defs/DataType"
+        }
+      },
+      "required": [
+        "name",
+        "type"
+      ],
+      "title": "ResultColumn",
+      "type": "object"
+    }
+  },
+  "description": "Rows plus everything needed to interpret them.",
+  "properties": {
+    "annotations": {
+      "$ref": "#/$defs/Annotations"
+    },
+    "columns": {
+      "items": {
+        "$ref": "#/$defs/ResultColumn"
+      },
+      "title": "Columns",
+      "type": "array"
+    },
+    "next_steps": {
+      "items": {
+        "$ref": "#/$defs/NextStep"
+      },
+      "title": "Next Steps",
+      "type": "array"
+    },
+    "page": {
+      "$ref": "#/$defs/PageInfo"
+    },
+    "query_id": {
+      "title": "Query Id",
+      "type": "string"
+    },
+    "rows": {
+      "description": "Row-major values. Dates and timestamps are ISO-8601 strings; decimals are numbers; binary is 'base64:<data>'.",
+      "items": {
+        "items": {
+          "$ref": "#/$defs/JsonValue"
+        },
+        "type": "array"
+      },
+      "title": "Rows",
+      "type": "array"
+    }
+  },
+  "required": [
+    "query_id",
+    "columns",
+    "rows",
+    "page"
+  ],
+  "title": "QueryResult",
+  "type": "object"
+}

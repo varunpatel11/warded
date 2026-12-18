@@ -1,0 +1,92 @@
+{
+  "$defs": {
+    "RelationKind": {
+      "description": "Kind tag of a leaf in the namespace. One list and one describe call cover all kinds.",
+      "enum": [
+        "table",
+        "view",
+        "model",
+        "metric"
+      ],
+      "title": "RelationKind",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "description": "List the children of a namespace node: sources, then catalogs, schemas, relations.",
+  "properties": {
+    "cursor": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Cursor"
+    },
+    "kind": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RelationKind"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "At relation level, keep only this kind."
+    },
+    "page_size": {
+      "anyOf": [
+        {
+          "maximum": 500,
+          "minimum": 1,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Page Size"
+    },
+    "path": {
+      "default": "",
+      "description": "'' for sources; 'shop' for its catalogs; 'shop.default' for schemas; 'shop.default.main' for relations. Curated models and metrics live under 'semantic'.",
+      "title": "Path",
+      "type": "string"
+    },
+    "role": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Act as this one of your assigned roles for this call. Omit to use your default role. whoami lists your roles.",
+      "title": "Role"
+    },
+    "search": {
+      "anyOf": [
+        {
+          "maxLength": 200,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Case-insensitive substring filter on child names and descriptions.",
+      "title": "Search"
+    }
+  },
+  "title": "ListNamespaceRequest",
+  "type": "object"
+}

@@ -1,0 +1,158 @@
+{
+  "$defs": {
+    "AccessEntry": {
+      "properties": {
+        "columns_excluded": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Columns Excluded",
+          "type": "array"
+        },
+        "columns_masked": {
+          "additionalProperties": {
+            "$ref": "#/$defs/MaskKind"
+          },
+          "title": "Columns Masked",
+          "type": "object"
+        },
+        "flags": {
+          "items": {
+            "enum": [
+              "wildcard_grant",
+              "allow_all_rows",
+              "unmasked_tagged_column",
+              "restricted_tag_allowed",
+              "no_row_rule",
+              "view_exposed"
+            ],
+            "type": "string"
+          },
+          "title": "Flags",
+          "type": "array"
+        },
+        "path": {
+          "title": "Path",
+          "type": "string"
+        },
+        "principals": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Principals",
+          "type": "array"
+        },
+        "privileges": {
+          "items": {
+            "$ref": "#/$defs/Privilege"
+          },
+          "title": "Privileges",
+          "type": "array"
+        },
+        "role": {
+          "title": "Role",
+          "type": "string"
+        },
+        "row_rules": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Row Rules",
+          "type": "array"
+        }
+      },
+      "required": [
+        "role",
+        "path",
+        "privileges"
+      ],
+      "title": "AccessEntry",
+      "type": "object"
+    },
+    "LintFinding": {
+      "properties": {
+        "code": {
+          "description": "Stable lint code, e.g. 'POLICY_DANGLING_GRANT'.",
+          "title": "Code",
+          "type": "string"
+        },
+        "message": {
+          "title": "Message",
+          "type": "string"
+        },
+        "severity": {
+          "enum": [
+            "error",
+            "warning",
+            "info"
+          ],
+          "title": "Severity",
+          "type": "string"
+        },
+        "where": {
+          "description": "File and key path, e.g. 'policies.yaml: roles.analyst.grants[2]'.",
+          "title": "Where",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "severity",
+        "message",
+        "where"
+      ],
+      "title": "LintFinding",
+      "type": "object"
+    },
+    "MaskKind": {
+      "description": "Column mask strategies, applied at the scan so every later operator sees masked values.",
+      "enum": [
+        "null",
+        "redact",
+        "hash",
+        "partial",
+        "band",
+        "expression"
+      ],
+      "title": "MaskKind",
+      "type": "string"
+    },
+    "Privilege": {
+      "description": "Privileges a role grant can hold. ``query`` implies ``discover``.",
+      "enum": [
+        "discover",
+        "query",
+        "explain_any",
+        "audit"
+      ],
+      "title": "Privilege",
+      "type": "string"
+    }
+  },
+  "properties": {
+    "entries": {
+      "items": {
+        "$ref": "#/$defs/AccessEntry"
+      },
+      "title": "Entries",
+      "type": "array"
+    },
+    "findings": {
+      "items": {
+        "$ref": "#/$defs/LintFinding"
+      },
+      "title": "Findings",
+      "type": "array"
+    },
+    "path": {
+      "title": "Path",
+      "type": "string"
+    }
+  },
+  "required": [
+    "path",
+    "entries"
+  ],
+  "title": "AuditGrantsResponse",
+  "type": "object"
+}

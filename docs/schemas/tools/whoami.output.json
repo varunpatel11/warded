@@ -1,0 +1,114 @@
+{
+  "$defs": {
+    "AuthMethod": {
+      "description": "How the caller's identity was established. Recorded in every audit event.",
+      "enum": [
+        "static_token",
+        "trusted_header",
+        "local"
+      ],
+      "title": "AuthMethod",
+      "type": "string"
+    },
+    "JsonValue": {},
+    "NextStep": {
+      "description": "A server-generated suggestion for the next call. Never suggests a call your role\nwould be refused.",
+      "properties": {
+        "arguments": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "Arguments",
+          "type": "object"
+        },
+        "tool": {
+          "title": "Tool",
+          "type": "string"
+        },
+        "why": {
+          "title": "Why",
+          "type": "string"
+        }
+      },
+      "required": [
+        "tool",
+        "arguments",
+        "why"
+      ],
+      "title": "NextStep",
+      "type": "object"
+    }
+  },
+  "properties": {
+    "active_role": {
+      "title": "Active Role",
+      "type": "string"
+    },
+    "attributes": {
+      "additionalProperties": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        ]
+      },
+      "description": "Your identity attributes; row rules filter on these.",
+      "title": "Attributes",
+      "type": "object"
+    },
+    "auth_method": {
+      "$ref": "#/$defs/AuthMethod"
+    },
+    "display_name": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Display Name"
+    },
+    "groups": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Groups",
+      "type": "array"
+    },
+    "next_steps": {
+      "items": {
+        "$ref": "#/$defs/NextStep"
+      },
+      "title": "Next Steps",
+      "type": "array"
+    },
+    "roles": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Roles",
+      "type": "array"
+    },
+    "subject": {
+      "title": "Subject",
+      "type": "string"
+    }
+  },
+  "required": [
+    "subject",
+    "roles",
+    "active_role",
+    "auth_method"
+  ],
+  "title": "WhoAmIResponse",
+  "type": "object"
+}

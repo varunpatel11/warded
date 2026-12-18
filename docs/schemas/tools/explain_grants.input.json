@@ -1,0 +1,47 @@
+{
+  "additionalProperties": false,
+  "description": "Explain why you can or cannot see an object, in your own terms.",
+  "properties": {
+    "object": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Address or short name. Omit for a summary of your access.",
+      "title": "Object"
+    },
+    "principal": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Explain for another subject instead. Needs the explain_any privilege; always audited.",
+      "title": "Principal"
+    },
+    "role": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Act as this one of your assigned roles for this call. Omit to use your default role. whoami lists your roles.",
+      "title": "Role"
+    }
+  },
+  "title": "ExplainGrantsRequest",
+  "type": "object"
+}

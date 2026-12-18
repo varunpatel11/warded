@@ -1,0 +1,921 @@
+{
+  "$defs": {
+    "BigQuerySource": {
+      "additionalProperties": false,
+      "properties": {
+        "credentials_path_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Credentials Path Env"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        },
+        "expose": {
+          "$ref": "#/$defs/ExposeConfig"
+        },
+        "federation": {
+          "default": true,
+          "description": "May join with other sources.",
+          "title": "Federation",
+          "type": "boolean"
+        },
+        "location": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Location"
+        },
+        "max_bytes_billed": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Bytes Billed"
+        },
+        "name": {
+          "pattern": "^[a-z][a-z0-9_]{0,62}$",
+          "title": "Name",
+          "type": "string"
+        },
+        "pool_size": {
+          "default": 4,
+          "maximum": 64,
+          "minimum": 1,
+          "title": "Pool Size",
+          "type": "integer"
+        },
+        "project": {
+          "title": "Project",
+          "type": "string"
+        },
+        "row_security": {
+          "$ref": "#/$defs/RowSecurity",
+          "default": "optional",
+          "description": "Default stance for this source's relations."
+        },
+        "statement_timeout_s": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Statement Timeout S"
+        },
+        "type": {
+          "const": "bigquery",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "type",
+        "project"
+      ],
+      "title": "BigQuerySource",
+      "type": "object"
+    },
+    "DatabricksSource": {
+      "additionalProperties": false,
+      "properties": {
+        "access_token_env": {
+          "title": "Access Token Env",
+          "type": "string"
+        },
+        "catalog": {
+          "title": "Catalog",
+          "type": "string"
+        },
+        "default_schema": {
+          "default": "default",
+          "title": "Default Schema",
+          "type": "string"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        },
+        "expose": {
+          "$ref": "#/$defs/ExposeConfig"
+        },
+        "federation": {
+          "default": true,
+          "description": "May join with other sources.",
+          "title": "Federation",
+          "type": "boolean"
+        },
+        "http_path": {
+          "title": "Http Path",
+          "type": "string"
+        },
+        "name": {
+          "pattern": "^[a-z][a-z0-9_]{0,62}$",
+          "title": "Name",
+          "type": "string"
+        },
+        "pool_size": {
+          "default": 4,
+          "maximum": 64,
+          "minimum": 1,
+          "title": "Pool Size",
+          "type": "integer"
+        },
+        "row_security": {
+          "$ref": "#/$defs/RowSecurity",
+          "default": "optional",
+          "description": "Default stance for this source's relations."
+        },
+        "server_hostname": {
+          "title": "Server Hostname",
+          "type": "string"
+        },
+        "statement_timeout_s": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Statement Timeout S"
+        },
+        "type": {
+          "const": "databricks",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "type",
+        "server_hostname",
+        "http_path",
+        "access_token_env",
+        "catalog"
+      ],
+      "title": "DatabricksSource",
+      "type": "object"
+    },
+    "DuckDBSource": {
+      "additionalProperties": false,
+      "properties": {
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        },
+        "expose": {
+          "$ref": "#/$defs/ExposeConfig"
+        },
+        "federation": {
+          "default": true,
+          "description": "May join with other sources.",
+          "title": "Federation",
+          "type": "boolean"
+        },
+        "memory_limit_mb": {
+          "default": 1024,
+          "minimum": 64,
+          "title": "Memory Limit Mb",
+          "type": "integer"
+        },
+        "name": {
+          "pattern": "^[a-z][a-z0-9_]{0,62}$",
+          "title": "Name",
+          "type": "string"
+        },
+        "path": {
+          "description": "Database file, relative to warded.yaml. Opened read-only.",
+          "title": "Path",
+          "type": "string"
+        },
+        "pool_size": {
+          "default": 4,
+          "maximum": 64,
+          "minimum": 1,
+          "title": "Pool Size",
+          "type": "integer"
+        },
+        "row_security": {
+          "$ref": "#/$defs/RowSecurity",
+          "default": "optional",
+          "description": "Default stance for this source's relations."
+        },
+        "statement_timeout_s": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Statement Timeout S"
+        },
+        "threads": {
+          "default": 2,
+          "minimum": 1,
+          "title": "Threads",
+          "type": "integer"
+        },
+        "type": {
+          "const": "duckdb",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "type",
+        "path"
+      ],
+      "title": "DuckDBSource",
+      "type": "object"
+    },
+    "ExposeConfig": {
+      "additionalProperties": false,
+      "description": "Which backend objects become relations. Unexposed objects do not exist for callers.",
+      "properties": {
+        "exclude": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Exclude",
+          "type": "array"
+        },
+        "include": {
+          "description": "Globs on 'schema.name'.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Include",
+          "type": "array"
+        },
+        "max_relations": {
+          "default": 5000,
+          "minimum": 1,
+          "title": "Max Relations",
+          "type": "integer"
+        },
+        "schemas": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "None: every non-system schema.",
+          "title": "Schemas"
+        },
+        "views": {
+          "default": false,
+          "description": "Expose backend views. Views are opaque: policies attach to the view itself.",
+          "title": "Views",
+          "type": "boolean"
+        }
+      },
+      "title": "ExposeConfig",
+      "type": "object"
+    },
+    "MySQLSource": {
+      "additionalProperties": false,
+      "properties": {
+        "database": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Database"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        },
+        "expose": {
+          "$ref": "#/$defs/ExposeConfig"
+        },
+        "federation": {
+          "default": true,
+          "description": "May join with other sources.",
+          "title": "Federation",
+          "type": "boolean"
+        },
+        "host": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Host"
+        },
+        "name": {
+          "pattern": "^[a-z][a-z0-9_]{0,62}$",
+          "title": "Name",
+          "type": "string"
+        },
+        "options": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Extra driver options.",
+          "title": "Options",
+          "type": "object"
+        },
+        "password_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Password Env"
+        },
+        "pool_size": {
+          "default": 4,
+          "maximum": 64,
+          "minimum": 1,
+          "title": "Pool Size",
+          "type": "integer"
+        },
+        "port": {
+          "anyOf": [
+            {
+              "maximum": 65535,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Port"
+        },
+        "row_security": {
+          "$ref": "#/$defs/RowSecurity",
+          "default": "optional",
+          "description": "Default stance for this source's relations."
+        },
+        "statement_timeout_s": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Statement Timeout S"
+        },
+        "type": {
+          "const": "mysql",
+          "title": "Type",
+          "type": "string"
+        },
+        "url_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Env var with a full SQLAlchemy URL (overrides the parts).",
+          "title": "Url Env"
+        },
+        "user": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "User"
+        }
+      },
+      "required": [
+        "name",
+        "type"
+      ],
+      "title": "MySQLSource",
+      "type": "object"
+    },
+    "PostgresSource": {
+      "additionalProperties": false,
+      "properties": {
+        "database": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Database"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        },
+        "expose": {
+          "$ref": "#/$defs/ExposeConfig"
+        },
+        "federation": {
+          "default": true,
+          "description": "May join with other sources.",
+          "title": "Federation",
+          "type": "boolean"
+        },
+        "host": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Host"
+        },
+        "name": {
+          "pattern": "^[a-z][a-z0-9_]{0,62}$",
+          "title": "Name",
+          "type": "string"
+        },
+        "options": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Extra driver options.",
+          "title": "Options",
+          "type": "object"
+        },
+        "password_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Password Env"
+        },
+        "pool_size": {
+          "default": 4,
+          "maximum": 64,
+          "minimum": 1,
+          "title": "Pool Size",
+          "type": "integer"
+        },
+        "port": {
+          "anyOf": [
+            {
+              "maximum": 65535,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Port"
+        },
+        "row_security": {
+          "$ref": "#/$defs/RowSecurity",
+          "default": "optional",
+          "description": "Default stance for this source's relations."
+        },
+        "sslmode": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Sslmode"
+        },
+        "statement_timeout_s": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Statement Timeout S"
+        },
+        "type": {
+          "const": "postgres",
+          "title": "Type",
+          "type": "string"
+        },
+        "url_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Env var with a full SQLAlchemy URL (overrides the parts).",
+          "title": "Url Env"
+        },
+        "user": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "User"
+        }
+      },
+      "required": [
+        "name",
+        "type"
+      ],
+      "title": "PostgresSource",
+      "type": "object"
+    },
+    "RowSecurity": {
+      "description": "Row-security stance of a relation.\n\n``required``: every role reading it must have a row rule (``allow_all`` counts), else deny.\n``optional``: no rule means all rows.\n``none_by_design``: an explicit decision that no row rule is needed (lint stays quiet).",
+      "enum": [
+        "required",
+        "optional",
+        "none_by_design"
+      ],
+      "title": "RowSecurity",
+      "type": "string"
+    },
+    "SnowflakeSource": {
+      "additionalProperties": false,
+      "properties": {
+        "account": {
+          "title": "Account",
+          "type": "string"
+        },
+        "database": {
+          "title": "Database",
+          "type": "string"
+        },
+        "default_schema": {
+          "default": "PUBLIC",
+          "title": "Default Schema",
+          "type": "string"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        },
+        "expose": {
+          "$ref": "#/$defs/ExposeConfig"
+        },
+        "federation": {
+          "default": true,
+          "description": "May join with other sources.",
+          "title": "Federation",
+          "type": "boolean"
+        },
+        "name": {
+          "pattern": "^[a-z][a-z0-9_]{0,62}$",
+          "title": "Name",
+          "type": "string"
+        },
+        "password_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Password Env"
+        },
+        "pool_size": {
+          "default": 4,
+          "maximum": 64,
+          "minimum": 1,
+          "title": "Pool Size",
+          "type": "integer"
+        },
+        "private_key_path_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Private Key Path Env"
+        },
+        "role": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Role"
+        },
+        "row_security": {
+          "$ref": "#/$defs/RowSecurity",
+          "default": "optional",
+          "description": "Default stance for this source's relations."
+        },
+        "statement_timeout_s": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Statement Timeout S"
+        },
+        "type": {
+          "const": "snowflake",
+          "title": "Type",
+          "type": "string"
+        },
+        "user": {
+          "title": "User",
+          "type": "string"
+        },
+        "warehouse": {
+          "title": "Warehouse",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "type",
+        "account",
+        "user",
+        "warehouse",
+        "database"
+      ],
+      "title": "SnowflakeSource",
+      "type": "object"
+    },
+    "SqliteSource": {
+      "additionalProperties": false,
+      "properties": {
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        },
+        "expose": {
+          "$ref": "#/$defs/ExposeConfig"
+        },
+        "federation": {
+          "default": true,
+          "description": "May join with other sources.",
+          "title": "Federation",
+          "type": "boolean"
+        },
+        "name": {
+          "pattern": "^[a-z][a-z0-9_]{0,62}$",
+          "title": "Name",
+          "type": "string"
+        },
+        "path": {
+          "description": "Database file, relative to warded.yaml. Opened read-only.",
+          "title": "Path",
+          "type": "string"
+        },
+        "pool_size": {
+          "default": 4,
+          "maximum": 64,
+          "minimum": 1,
+          "title": "Pool Size",
+          "type": "integer"
+        },
+        "row_security": {
+          "$ref": "#/$defs/RowSecurity",
+          "default": "optional",
+          "description": "Default stance for this source's relations."
+        },
+        "statement_timeout_s": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Statement Timeout S"
+        },
+        "type": {
+          "const": "sqlite",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "type",
+        "path"
+      ],
+      "title": "SqliteSource",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "sources": {
+      "items": {
+        "discriminator": {
+          "mapping": {
+            "bigquery": "#/$defs/BigQuerySource",
+            "databricks": "#/$defs/DatabricksSource",
+            "duckdb": "#/$defs/DuckDBSource",
+            "mysql": "#/$defs/MySQLSource",
+            "postgres": "#/$defs/PostgresSource",
+            "snowflake": "#/$defs/SnowflakeSource",
+            "sqlite": "#/$defs/SqliteSource"
+          },
+          "propertyName": "type"
+        },
+        "oneOf": [
+          {
+            "$ref": "#/$defs/SqliteSource"
+          },
+          {
+            "$ref": "#/$defs/DuckDBSource"
+          },
+          {
+            "$ref": "#/$defs/PostgresSource"
+          },
+          {
+            "$ref": "#/$defs/MySQLSource"
+          },
+          {
+            "$ref": "#/$defs/SnowflakeSource"
+          },
+          {
+            "$ref": "#/$defs/BigQuerySource"
+          },
+          {
+            "$ref": "#/$defs/DatabricksSource"
+          }
+        ]
+      },
+      "minItems": 1,
+      "title": "Sources",
+      "type": "array"
+    },
+    "version": {
+      "const": 1,
+      "default": 1,
+      "title": "Version",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "sources"
+  ],
+  "title": "SourcesFile",
+  "type": "object"
+}

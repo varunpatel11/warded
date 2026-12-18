@@ -1,0 +1,197 @@
+{
+  "$defs": {
+    "JsonValue": {},
+    "NamespaceEntry": {
+      "properties": {
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        },
+        "kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RelationKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Set for relations."
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "node_type": {
+          "$ref": "#/$defs/NodeType"
+        },
+        "path": {
+          "description": "Full dotted path; pass it to list_namespace or describe_relation.",
+          "title": "Path",
+          "type": "string"
+        },
+        "queryable": {
+          "description": "False when you can see the object but not query it.",
+          "title": "Queryable",
+          "type": "boolean"
+        },
+        "source_type": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SourceType"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Set for sources."
+        },
+        "status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SourceStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Set for sources."
+        }
+      },
+      "required": [
+        "name",
+        "path",
+        "node_type",
+        "queryable"
+      ],
+      "title": "NamespaceEntry",
+      "type": "object"
+    },
+    "NextStep": {
+      "description": "A server-generated suggestion for the next call. Never suggests a call your role\nwould be refused.",
+      "properties": {
+        "arguments": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "Arguments",
+          "type": "object"
+        },
+        "tool": {
+          "title": "Tool",
+          "type": "string"
+        },
+        "why": {
+          "title": "Why",
+          "type": "string"
+        }
+      },
+      "required": [
+        "tool",
+        "arguments",
+        "why"
+      ],
+      "title": "NextStep",
+      "type": "object"
+    },
+    "NodeType": {
+      "description": "Level of a namespace node.",
+      "enum": [
+        "source",
+        "catalog",
+        "schema",
+        "relation"
+      ],
+      "title": "NodeType",
+      "type": "string"
+    },
+    "RelationKind": {
+      "description": "Kind tag of a leaf in the namespace. One list and one describe call cover all kinds.",
+      "enum": [
+        "table",
+        "view",
+        "model",
+        "metric"
+      ],
+      "title": "RelationKind",
+      "type": "string"
+    },
+    "SourceStatus": {
+      "enum": [
+        "ok",
+        "unavailable"
+      ],
+      "title": "SourceStatus",
+      "type": "string"
+    },
+    "SourceType": {
+      "description": "Backends supported by the connector layer.",
+      "enum": [
+        "sqlite",
+        "duckdb",
+        "postgres",
+        "mysql",
+        "snowflake",
+        "bigquery",
+        "databricks"
+      ],
+      "title": "SourceType",
+      "type": "string"
+    }
+  },
+  "properties": {
+    "entries": {
+      "items": {
+        "$ref": "#/$defs/NamespaceEntry"
+      },
+      "title": "Entries",
+      "type": "array"
+    },
+    "next_cursor": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Next Cursor"
+    },
+    "next_steps": {
+      "items": {
+        "$ref": "#/$defs/NextStep"
+      },
+      "title": "Next Steps",
+      "type": "array"
+    },
+    "path": {
+      "title": "Path",
+      "type": "string"
+    },
+    "total": {
+      "description": "Children visible to you at this path, after filters.",
+      "title": "Total",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "path",
+    "entries",
+    "total"
+  ],
+  "title": "ListNamespaceResponse",
+  "type": "object"
+}

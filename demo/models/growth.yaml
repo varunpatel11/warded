@@ -1,0 +1,100 @@
+# Growth: ad spend, click-through and cross-source return on ad spend.
+# attributed_revenue joins DuckDB attribution to SQLite orders: a cross-source metric.
+version: 1
+name: growth
+domain: default
+owner: marketing-analytics@example.com
+description: Campaign spend and performance, with revenue attributed to campaigns.
+ai_context:
+  instructions: >-
+    ROAS = attributed revenue / spend. Attribution is one touch per order.
+    Slice by campaigns.channel, campaigns.region or campaigns.name.
+
+datasets:
+  - name: campaigns
+    source: marketing.default.main.campaigns
+    primary_key: [id]
+    fields:
+      - {name: id, datatype: Integer}
+      - {name: name, datatype: String}
+      - {name: channel, datatype: String, description: "search, social, display, email or video."}
+      - {name: region, datatype: String}
+      - {name: start_date, datatype: Date, dimension: {is_time: true}}
+      - {name: end_date, datatype: Date, dimension: {is_time: true}}
+
+  - name: ad_spend_daily
+    source: marketing.default.main.ad_spend_daily
+    primary_key: [campaign_id, date]
+    default_time_dimension: date
+    fields:
+      - {name: campaign_id, datatype: Integer}
+      - {name: date, datatype: Date, dimension: {is_time: true}}
+      - {name: impressions, datatype: Integer}
+      - {name: clicks, datatype: Integer}
+      - {name: spend_usd, datatype: Decimal}
+    measures:
+      - {name: spend_total, expression: SUM(spend_usd)}
+      - {name: clicks_total, expression: SUM(clicks)}
+      - {name: impressions_total, expression: SUM(impressions)}
+
+  - name: attributed_orders
+    source: marketing.default.main.attributed_orders
+    primary_key: [order_id]
+    fields:
+      - {name: order_id, datatype: Integer}
+      - {name: campaign_id, datatype: Integer}
+      - {name: touch_ts, datatype: DateTime, dimension: {is_time: true}}
+
+  - name: orders
+    source: shop.default.main.orders
+    primary_key: [id]
+    fields:
+      - {name: id, datatype: Integer}
+      - {name: order_date, datatype: Date, dimension: {is_time: true}}
+      - {name: status, datatype: String}
+
+  - name: order_items
+    source: shop.default.main.order_items
+    primary_key: [order_id, product_id]
+    fields:
+      - {name: order_id, datatype: Integer}
+      - {name: quantity, datatype: Integer}
+      - {name: unit_price, datatype: Decimal}
+      - {name: discount, datatype: Decimal}
+    measures:
+      - {name: line_revenue, expression: SUM(quantity * unit_price * (1 - discount))}
+
+relationships:
+  - {name: spend_campaign, from: ad_spend_daily, to: campaigns, from_columns: [campaign_id], to_columns: [id]}
+  - {name: touch_campaign, from: attributed_orders, to: campaigns, from_columns: [campaign_id], to_columns: [id]}
+  - {name: item_order, from: order_items, to: orders, from_columns: [order_id], to_columns: [id]}
+  - name: order_touch        # cross-source: shop.orders -> marketing.attributed_orders
+    from: orders
+    to: attributed_orders
+    from_columns: [id]
+    to_columns: [order_id]
+    cardinality: OneToOne
+
+metrics:
+  - name: spend
+    measure: ad_spend_daily.spend_total
+    description: Ad spend in USD.
+  - name: clicks
+    measure: ad_spend_daily.clicks_total
+  - name: impressions
+    measure: ad_spend_daily.impressions_total
+  - name: ctr
+    type: ratio
+    numerator: clicks
+    denominator: impressions
+    description: Click-through rate, clicks / impressions.
+  - name: attributed_revenue
+    measure: order_items.line_revenue
+    filter: "orders.status IN ('completed', 'shipped') AND attributed_orders.order_id IS NOT NULL"
+    description: Revenue of completed and shipped orders attributed to a campaign.
+  - name: roas
+    type: ratio
+    numerator: attributed_revenue
+    denominator: spend
+    description: Return on ad spend.
+    ai_context: {synonyms: [return on ad spend]}

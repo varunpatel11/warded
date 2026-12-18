@@ -1,0 +1,272 @@
+{
+  "$defs": {
+    "ColumnAccessView": {
+      "properties": {
+        "access": {
+          "enum": [
+            "clear",
+            "masked",
+            "denied"
+          ],
+          "title": "Access",
+          "type": "string"
+        },
+        "mask": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MaskKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "rule": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Grant or mask rule that decided it.",
+          "title": "Rule"
+        }
+      },
+      "required": [
+        "name",
+        "access"
+      ],
+      "title": "ColumnAccessView",
+      "type": "object"
+    },
+    "GrantRef": {
+      "properties": {
+        "path": {
+          "title": "Path",
+          "type": "string"
+        },
+        "privileges": {
+          "items": {
+            "$ref": "#/$defs/Privilege"
+          },
+          "title": "Privileges",
+          "type": "array"
+        },
+        "role": {
+          "title": "Role",
+          "type": "string"
+        }
+      },
+      "required": [
+        "role",
+        "path",
+        "privileges"
+      ],
+      "title": "GrantRef",
+      "type": "object"
+    },
+    "JsonValue": {},
+    "MaskKind": {
+      "description": "Column mask strategies, applied at the scan so every later operator sees masked values.",
+      "enum": [
+        "null",
+        "redact",
+        "hash",
+        "partial",
+        "band",
+        "expression"
+      ],
+      "title": "MaskKind",
+      "type": "string"
+    },
+    "NextStep": {
+      "description": "A server-generated suggestion for the next call. Never suggests a call your role\nwould be refused.",
+      "properties": {
+        "arguments": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "Arguments",
+          "type": "object"
+        },
+        "tool": {
+          "title": "Tool",
+          "type": "string"
+        },
+        "why": {
+          "title": "Why",
+          "type": "string"
+        }
+      },
+      "required": [
+        "tool",
+        "arguments",
+        "why"
+      ],
+      "title": "NextStep",
+      "type": "object"
+    },
+    "Privilege": {
+      "description": "Privileges a role grant can hold. ``query`` implies ``discover``.",
+      "enum": [
+        "discover",
+        "query",
+        "explain_any",
+        "audit"
+      ],
+      "title": "Privilege",
+      "type": "string"
+    },
+    "RowRuleView": {
+      "properties": {
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "predicate": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "SQL the rule adds for you.",
+          "title": "Predicate"
+        },
+        "result": {
+          "enum": [
+            "filter",
+            "all_rows",
+            "no_rows",
+            "denied"
+          ],
+          "title": "Result",
+          "type": "string"
+        },
+        "tree": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "description": "The rule as a tree, each leaf with its value for you.",
+          "title": "Tree",
+          "type": "object"
+        }
+      },
+      "required": [
+        "name",
+        "result"
+      ],
+      "title": "RowRuleView",
+      "type": "object"
+    }
+  },
+  "properties": {
+    "columns": {
+      "items": {
+        "$ref": "#/$defs/ColumnAccessView"
+      },
+      "title": "Columns",
+      "type": "array"
+    },
+    "hidden_column_count": {
+      "default": 0,
+      "title": "Hidden Column Count",
+      "type": "integer"
+    },
+    "matched_grant": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/GrantRef"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "next_steps": {
+      "items": {
+        "$ref": "#/$defs/NextStep"
+      },
+      "title": "Next Steps",
+      "type": "array"
+    },
+    "object": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Object"
+    },
+    "privilege_checked": {
+      "$ref": "#/$defs/Privilege",
+      "default": "query"
+    },
+    "role": {
+      "title": "Role",
+      "type": "string"
+    },
+    "roles_that_allow": {
+      "description": "Roles that could query the object. Shown only to callers with audit or explain_any.",
+      "items": {
+        "type": "string"
+      },
+      "title": "Roles That Allow",
+      "type": "array"
+    },
+    "row_rules": {
+      "items": {
+        "$ref": "#/$defs/RowRuleView"
+      },
+      "title": "Row Rules",
+      "type": "array"
+    },
+    "subject": {
+      "title": "Subject",
+      "type": "string"
+    },
+    "summary": {
+      "description": "One sentence, in the caller's terms.",
+      "title": "Summary",
+      "type": "string"
+    },
+    "verdict": {
+      "enum": [
+        "allowed",
+        "allowed_filtered",
+        "no_rows",
+        "discover_only",
+        "denied",
+        "not_configured",
+        "row_rule_missing",
+        "attribute_missing"
+      ],
+      "title": "Verdict",
+      "type": "string"
+    }
+  },
+  "required": [
+    "subject",
+    "role",
+    "verdict",
+    "summary"
+  ],
+  "title": "GrantExplanation",
+  "type": "object"
+}

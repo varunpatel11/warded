@@ -1,0 +1,27 @@
+{
+  "additionalProperties": false,
+  "description": "Who can see what under a namespace path, with risk flags. Needs the audit privilege.",
+  "properties": {
+    "path": {
+      "default": "",
+      "description": "Namespace prefix; '' for everything.",
+      "title": "Path",
+      "type": "string"
+    },
+    "role": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Act as this one of your assigned roles for this call. Omit to use your default role. whoami lists your roles.",
+      "title": "Role"
+    }
+  },
+  "title": "AuditGrantsRequest",
+  "type": "object"
+}

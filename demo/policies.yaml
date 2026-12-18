@@ -1,0 +1,113 @@
+# Demo governance. Deny by default: a role sees only what a grant gives it.
+# Exactly one role is active per call; grants, masks and row rules never merge across roles.
+version: 1
+
+defaults:
+  row_security: optional
+  restricted_tags: [secret]        # hidden unless a grant unhides the tag
+
+column_tags:                        # governance tags for physical columns
+  "shop.default.main.customers.email": [pii]
+
+relation_security:                  # "no row rule" must be a decision here
+  "shop.default.main.customers": required
+
+row_rules:
+  principal_region:
+    attribute_equals: {column: region, attribute: region}
+
+roles:
+  analyst:
+    description: >-
+      Sales analysts. Every shop table and region; customer emails fully redacted;
+      product unit cost hidden from raw SQL (margin metrics still work). No marketing data.
+    grants:
+      - path: shop
+        privileges: [discover, query]
+      - path: shop.default.main.products
+        privileges: [discover, query]
+        columns: {exclude: [unit_cost]}
+      - path: semantic.default.commerce
+        privileges: [discover, query]
+    masks:
+      - name: pii_redacted
+        tags: [pii]
+        mask: {kind: redact}       # '***': no prefix, suffix or domain kept
+    row_filters:
+      - name: analyst_all_regions   # an explicit decision for the 'required' relation
+        relation: "shop.*.*.*"
+        rule: {allow_all: true}
+
+  marketing:
+    description: >-
+      Marketing, scoped to the principal's region. All marketing tables; shop data only
+      through aggregated revenue metrics, never raw SQL or customer-level fields.
+    grants:
+      - path: marketing
+        privileges: [discover, query]
+      - path: semantic.default.growth
+        privileges: [discover, query]
+      - path: semantic.default.commerce
+        privileges: [discover, query]
+      - path: semantic.default.commerce.customers
+        privileges: [discover, query]
+        columns: {exclude: [id, name, email]}
+      - path: semantic.default.commerce.cost_of_goods
+        privileges: []
+      - path: semantic.default.commerce.gross_margin
+        privileges: []
+    masks:
+      - name: pii_redacted
+        tags: [pii]
+        mask: {kind: redact}
+    row_filters:
+      - name: region_customers
+        relation: shop.default.main.customers
+        rule: {use: principal_region}
+      - name: region_orders
+        relation: shop.default.main.orders
+        rule: {via: {column: customer_id, parent: shop.default.main.customers, parent_column: id}}
+      - name: region_order_items
+        relation: shop.default.main.order_items
+        rule: {via: {column: order_id, parent: shop.default.main.orders, parent_column: id}}
+      - name: region_campaigns
+        relation: marketing.default.main.campaigns
+        rule: {use: principal_region}
+      - name: region_ad_spend
+        relation: marketing.default.main.ad_spend_daily
+        rule: {via: {column: campaign_id, parent: marketing.default.main.campaigns, parent_column: id}}
+      - name: region_attribution
+        relation: marketing.default.main.attributed_orders
+        rule: {via: {column: campaign_id, parent: marketing.default.main.campaigns, parent_column: id}}
+
+  admin:
+    description: Everything, unmasked and unfiltered, through an explicit rule (not a code bypass).
+    grants:
+      - path: "*"
+        privileges: [discover, query, explain_any, audit]
+        columns: {allow_restricted_tags: [secret]}
+    row_filters:
+      - name: admin_all_rows
+        relation: "*"
+        rule: {allow_all: true}
+
+  guest:
+    description: May browse curated commerce metrics but not query them.
+    grants:
+      - path: semantic.default.commerce
+        privileges: [discover]
+
+principals:
+  - subject: ana
+    display_name: Ana (analyst)
+    roles: [analyst]
+  - subject: mo
+    display_name: Mo (marketing, EMEA)
+    roles: [marketing]
+    attributes: {region: EMEA}
+  - subject: ada
+    display_name: Ada (admin)
+    roles: [admin, analyst]         # default admin; can act as analyst to check a view
+  - subject: gus
+    display_name: Gus (guest)
+    roles: [guest]

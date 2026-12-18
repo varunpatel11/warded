@@ -1,0 +1,196 @@
+{
+  "$defs": {
+    "Filter": {
+      "additionalProperties": false,
+      "description": "One condition on a dimension. Conditions are AND-ed. Your role's row rules always\napply as well, so a filter can only narrow what you see.",
+      "properties": {
+        "field": {
+          "description": "Dimension as 'dataset.field', e.g. 'orders.order_date'.",
+          "title": "Field",
+          "type": "string"
+        },
+        "op": {
+          "$ref": "#/$defs/FilterOp"
+        },
+        "value": {
+          "$ref": "#/$defs/JsonValue",
+          "default": null,
+          "description": "Scalar for comparisons and like; [low, high] for between (inclusive); a non-empty list for in/not_in; omit for is_null/is_not_null."
+        }
+      },
+      "required": [
+        "field",
+        "op"
+      ],
+      "title": "Filter",
+      "type": "object"
+    },
+    "FilterOp": {
+      "description": "Operators allowed in structured semantic filters.",
+      "enum": [
+        "=",
+        "!=",
+        "<",
+        "<=",
+        ">",
+        ">=",
+        "in",
+        "not_in",
+        "between",
+        "like",
+        "not_like",
+        "is_null",
+        "is_not_null"
+      ],
+      "title": "FilterOp",
+      "type": "string"
+    },
+    "JsonValue": {},
+    "OrderBy": {
+      "additionalProperties": false,
+      "properties": {
+        "direction": {
+          "$ref": "#/$defs/SortDirection",
+          "default": "asc"
+        },
+        "field": {
+          "description": "A requested metric name or dimension, as written in the request.",
+          "title": "Field",
+          "type": "string"
+        }
+      },
+      "required": [
+        "field"
+      ],
+      "title": "OrderBy",
+      "type": "object"
+    },
+    "SortDirection": {
+      "enum": [
+        "asc",
+        "desc"
+      ],
+      "title": "SortDirection",
+      "type": "string"
+    },
+    "TimeGrain": {
+      "description": "Time grains a semantic query can truncate to. Weeks start on Monday.",
+      "enum": [
+        "day",
+        "week",
+        "month",
+        "quarter",
+        "year"
+      ],
+      "title": "TimeGrain",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "description": "Run a semantic query. Prefer this over query_sql when a metric exists.",
+  "properties": {
+    "cursor": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "next_cursor from a previous page of this same call. When set, the other query arguments may be omitted; if given they must match the original call.",
+      "title": "Cursor"
+    },
+    "dimensions": {
+      "description": "Group-by fields as 'dataset.field', e.g. ['customers.region']. A time field here is truncated to time_grain.",
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 20,
+      "title": "Dimensions",
+      "type": "array"
+    },
+    "filters": {
+      "items": {
+        "$ref": "#/$defs/Filter"
+      },
+      "maxItems": 50,
+      "title": "Filters",
+      "type": "array"
+    },
+    "limit": {
+      "anyOf": [
+        {
+          "minimum": 1,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Top-N rows of the answer (not the page size).",
+      "title": "Limit"
+    },
+    "metrics": {
+      "description": "Metric names, e.g. ['revenue', 'order_count']. Required unless 'cursor' is set.",
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 20,
+      "title": "Metrics",
+      "type": "array"
+    },
+    "order_by": {
+      "items": {
+        "$ref": "#/$defs/OrderBy"
+      },
+      "maxItems": 20,
+      "title": "Order By",
+      "type": "array"
+    },
+    "page_size": {
+      "anyOf": [
+        {
+          "maximum": 1000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Rows per page. Omit for the server default (usually 100).",
+      "title": "Page Size"
+    },
+    "role": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Act as this one of your assigned roles for this call. Omit to use your default role. whoami lists your roles.",
+      "title": "Role"
+    },
+    "time_grain": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TimeGrain"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Truncate every time dimension to this grain (weeks start Monday)."
+    }
+  },
+  "title": "QuerySemanticRequest",
+  "type": "object"
+}

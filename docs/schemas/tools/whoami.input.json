@@ -1,0 +1,21 @@
+{
+  "additionalProperties": false,
+  "description": "Show who you are, your roles and the attributes row rules use.",
+  "properties": {
+    "role": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Act as this one of your assigned roles for this call. Omit to use your default role. whoami lists your roles.",
+      "title": "Role"
+    }
+  },
+  "title": "WhoAmIRequest",
+  "type": "object"
+}

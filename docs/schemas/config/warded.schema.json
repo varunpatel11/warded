@@ -1,0 +1,379 @@
+{
+  "$defs": {
+    "AuditConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "include_sql": {
+          "default": true,
+          "title": "Include Sql",
+          "type": "boolean"
+        },
+        "path": {
+          "default": ".warded/audit.jsonl",
+          "title": "Path",
+          "type": "string"
+        },
+        "redact_literals": {
+          "default": true,
+          "title": "Redact Literals",
+          "type": "boolean"
+        },
+        "required": {
+          "default": true,
+          "description": "Fail the call when its audit record cannot be written.",
+          "title": "Required",
+          "type": "boolean"
+        },
+        "sink": {
+          "default": "jsonl",
+          "enum": [
+            "jsonl",
+            "stdout",
+            "none"
+          ],
+          "title": "Sink",
+          "type": "string"
+        }
+      },
+      "title": "AuditConfig",
+      "type": "object"
+    },
+    "CursorConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "secret_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Env var holding the cursor signing key. Unset: a random key per process, so cursors stop working after a restart.",
+          "title": "Secret Env"
+        },
+        "ttl_s": {
+          "default": 3600.0,
+          "exclusiveMinimum": 0,
+          "title": "Ttl S",
+          "type": "number"
+        }
+      },
+      "title": "CursorConfig",
+      "type": "object"
+    },
+    "FederationConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "default": true,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "memory_limit_mb": {
+          "default": 512,
+          "minimum": 64,
+          "title": "Memory Limit Mb",
+          "type": "integer"
+        },
+        "threads": {
+          "default": 2,
+          "minimum": 1,
+          "title": "Threads",
+          "type": "integer"
+        }
+      },
+      "title": "FederationConfig",
+      "type": "object"
+    },
+    "IdentityConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "allow_local": {
+          "default": false,
+          "description": "Allow CLI --as and MCP stdio --as. Development only; audited as 'local'.",
+          "title": "Allow Local",
+          "type": "boolean"
+        },
+        "tokens": {
+          "items": {
+            "$ref": "#/$defs/StaticToken"
+          },
+          "title": "Tokens",
+          "type": "array"
+        },
+        "trusted_header": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TrustedHeaderConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "title": "IdentityConfig",
+      "type": "object"
+    },
+    "LimitsConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "cache_max_entry_bytes": {
+          "default": 5000000,
+          "minimum": 0,
+          "title": "Cache Max Entry Bytes",
+          "type": "integer"
+        },
+        "cache_ttl_s": {
+          "default": 0.0,
+          "description": "0 disables the fragment cache.",
+          "minimum": 0,
+          "title": "Cache Ttl S",
+          "type": "number"
+        },
+        "default_page_size": {
+          "default": 100,
+          "maximum": 1000,
+          "minimum": 1,
+          "title": "Default Page Size",
+          "type": "integer"
+        },
+        "fragment_max_rows": {
+          "default": 100000,
+          "minimum": 1,
+          "title": "Fragment Max Rows",
+          "type": "integer"
+        },
+        "max_concurrent_per_principal": {
+          "default": 4,
+          "minimum": 1,
+          "title": "Max Concurrent Per Principal",
+          "type": "integer"
+        },
+        "max_concurrent_queries": {
+          "default": 8,
+          "minimum": 1,
+          "title": "Max Concurrent Queries",
+          "type": "integer"
+        },
+        "max_page_bytes": {
+          "default": 1000000,
+          "minimum": 10000,
+          "title": "Max Page Bytes",
+          "type": "integer"
+        },
+        "max_page_size": {
+          "default": 1000,
+          "maximum": 1000,
+          "minimum": 1,
+          "title": "Max Page Size",
+          "type": "integer"
+        },
+        "max_rows": {
+          "default": 10000,
+          "description": "Hard cap on rows across all pages.",
+          "minimum": 1,
+          "title": "Max Rows",
+          "type": "integer"
+        },
+        "max_sql_chars": {
+          "default": 100000,
+          "minimum": 100,
+          "title": "Max Sql Chars",
+          "type": "integer"
+        },
+        "max_value_bytes": {
+          "default": 1000000,
+          "description": "Largest single cell.",
+          "minimum": 1000,
+          "title": "Max Value Bytes",
+          "type": "integer"
+        },
+        "request_timeout_s": {
+          "default": 60.0,
+          "exclusiveMinimum": 0,
+          "title": "Request Timeout S",
+          "type": "number"
+        },
+        "statement_timeout_s": {
+          "default": 30.0,
+          "exclusiveMinimum": 0,
+          "title": "Statement Timeout S",
+          "type": "number"
+        }
+      },
+      "title": "LimitsConfig",
+      "type": "object"
+    },
+    "SearchConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "default": true,
+          "title": "Enabled",
+          "type": "boolean"
+        }
+      },
+      "title": "SearchConfig",
+      "type": "object"
+    },
+    "ServerConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "host": {
+          "default": "127.0.0.1",
+          "title": "Host",
+          "type": "string"
+        },
+        "mcp_path": {
+          "default": "/mcp",
+          "title": "Mcp Path",
+          "type": "string"
+        },
+        "port": {
+          "default": 8790,
+          "maximum": 65535,
+          "minimum": 1,
+          "title": "Port",
+          "type": "integer"
+        },
+        "rest_prefix": {
+          "default": "/v1",
+          "title": "Rest Prefix",
+          "type": "string"
+        }
+      },
+      "title": "ServerConfig",
+      "type": "object"
+    },
+    "StaticToken": {
+      "additionalProperties": false,
+      "description": "A bearer token mapped to a subject. Store the SHA-256 hex of the token, or name an\nenvironment variable that holds the token.",
+      "properties": {
+        "subject": {
+          "minLength": 1,
+          "title": "Subject",
+          "type": "string"
+        },
+        "token_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Token Env"
+        },
+        "token_sha256": {
+          "anyOf": [
+            {
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Token Sha256"
+        }
+      },
+      "required": [
+        "subject"
+      ],
+      "title": "StaticToken",
+      "type": "object"
+    },
+    "TrustedHeaderConfig": {
+      "additionalProperties": false,
+      "description": "Identity from a header set by an authenticating reverse proxy. The proxy must also\nsend ``X-Warded-Proxy-Secret`` equal to the value of ``shared_secret_env``.",
+      "properties": {
+        "enabled": {
+          "default": false,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "shared_secret_env": {
+          "title": "Shared Secret Env",
+          "type": "string"
+        },
+        "subject_header": {
+          "default": "X-Forwarded-User",
+          "title": "Subject Header",
+          "type": "string"
+        }
+      },
+      "required": [
+        "shared_secret_env"
+      ],
+      "title": "TrustedHeaderConfig",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "warded.yaml: the project entry point. Paths are relative to this file.",
+  "properties": {
+    "audit": {
+      "$ref": "#/$defs/AuditConfig"
+    },
+    "cursor": {
+      "$ref": "#/$defs/CursorConfig"
+    },
+    "federation": {
+      "$ref": "#/$defs/FederationConfig"
+    },
+    "identity": {
+      "$ref": "#/$defs/IdentityConfig"
+    },
+    "limits": {
+      "$ref": "#/$defs/LimitsConfig"
+    },
+    "models": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Models",
+      "type": "array"
+    },
+    "name": {
+      "pattern": "^[a-z][a-z0-9_]{0,62}$",
+      "title": "Name",
+      "type": "string"
+    },
+    "policies": {
+      "default": "policies.yaml",
+      "title": "Policies",
+      "type": "string"
+    },
+    "search": {
+      "$ref": "#/$defs/SearchConfig"
+    },
+    "server": {
+      "$ref": "#/$defs/ServerConfig"
+    },
+    "sources": {
+      "default": "sources.yaml",
+      "title": "Sources",
+      "type": "string"
+    },
+    "version": {
+      "const": 1,
+      "default": 1,
+      "title": "Version",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "name"
+  ],
+  "title": "ProjectConfig",
+  "type": "object"
+}

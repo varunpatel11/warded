@@ -1,0 +1,331 @@
+{
+  "$defs": {
+    "DataType": {
+      "description": "Logical column types. Values match Apache Ossie ``datatype`` names.",
+      "enum": [
+        "String",
+        "Integer",
+        "Decimal",
+        "Float",
+        "Boolean",
+        "Date",
+        "Time",
+        "DateTime",
+        "DateTimeTz",
+        "Opaque"
+      ],
+      "title": "DataType",
+      "type": "string"
+    },
+    "FragmentView": {
+      "properties": {
+        "dialect": {
+          "title": "Dialect",
+          "type": "string"
+        },
+        "id": {
+          "title": "Id",
+          "type": "string"
+        },
+        "row_cap": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Rows pulled at most (cross-source only).",
+          "title": "Row Cap"
+        },
+        "source": {
+          "title": "Source",
+          "type": "string"
+        },
+        "sql": {
+          "title": "Sql",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "source",
+        "dialect",
+        "sql"
+      ],
+      "title": "FragmentView",
+      "type": "object"
+    },
+    "JsonValue": {},
+    "LineageView": {
+      "properties": {
+        "inputs": {
+          "description": "Source columns as 'source.catalog.schema.relation.column'.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Inputs",
+          "type": "array"
+        },
+        "masked": {
+          "default": false,
+          "title": "Masked",
+          "type": "boolean"
+        },
+        "output": {
+          "title": "Output",
+          "type": "string"
+        },
+        "transform": {
+          "enum": [
+            "direct",
+            "expression",
+            "aggregate",
+            "window"
+          ],
+          "title": "Transform",
+          "type": "string"
+        }
+      },
+      "required": [
+        "output",
+        "inputs",
+        "transform"
+      ],
+      "title": "LineageView",
+      "type": "object"
+    },
+    "MaskKind": {
+      "description": "Column mask strategies, applied at the scan so every later operator sees masked values.",
+      "enum": [
+        "null",
+        "redact",
+        "hash",
+        "partial",
+        "band",
+        "expression"
+      ],
+      "title": "MaskKind",
+      "type": "string"
+    },
+    "NextStep": {
+      "description": "A server-generated suggestion for the next call. Never suggests a call your role\nwould be refused.",
+      "properties": {
+        "arguments": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "Arguments",
+          "type": "object"
+        },
+        "tool": {
+          "title": "Tool",
+          "type": "string"
+        },
+        "why": {
+          "title": "Why",
+          "type": "string"
+        }
+      },
+      "required": [
+        "tool",
+        "arguments",
+        "why"
+      ],
+      "title": "NextStep",
+      "type": "object"
+    },
+    "QueryMode": {
+      "description": "How a request entered the pipeline.",
+      "enum": [
+        "semantic",
+        "sql"
+      ],
+      "title": "QueryMode",
+      "type": "string"
+    },
+    "ResultColumn": {
+      "description": "One output column.",
+      "properties": {
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        },
+        "masked": {
+          "default": false,
+          "description": "True when any input this column derives from was masked for your role.",
+          "title": "Masked",
+          "type": "boolean"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "type": {
+          "$ref": "#/$defs/DataType"
+        }
+      },
+      "required": [
+        "name",
+        "type"
+      ],
+      "title": "ResultColumn",
+      "type": "object"
+    },
+    "ScanPolicyView": {
+      "properties": {
+        "hidden_column_count": {
+          "default": 0,
+          "title": "Hidden Column Count",
+          "type": "integer"
+        },
+        "masked_columns": {
+          "additionalProperties": {
+            "$ref": "#/$defs/MaskKind"
+          },
+          "title": "Masked Columns",
+          "type": "object"
+        },
+        "relation": {
+          "title": "Relation",
+          "type": "string"
+        },
+        "row_predicate": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The predicate that fires for you.",
+          "title": "Row Predicate"
+        },
+        "row_rules": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Row Rules",
+          "type": "array"
+        }
+      },
+      "required": [
+        "relation"
+      ],
+      "title": "ScanPolicyView",
+      "type": "object"
+    }
+  },
+  "properties": {
+    "federated": {
+      "title": "Federated",
+      "type": "boolean"
+    },
+    "fragments": {
+      "items": {
+        "$ref": "#/$defs/FragmentView"
+      },
+      "title": "Fragments",
+      "type": "array"
+    },
+    "input_sql": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Your SQL as the layer understood it (regenerated from the parse).",
+      "title": "Input Sql"
+    },
+    "lineage": {
+      "items": {
+        "$ref": "#/$defs/LineageView"
+      },
+      "title": "Lineage",
+      "type": "array"
+    },
+    "mode": {
+      "$ref": "#/$defs/QueryMode"
+    },
+    "next_steps": {
+      "items": {
+        "$ref": "#/$defs/NextStep"
+      },
+      "title": "Next Steps",
+      "type": "array"
+    },
+    "output_columns": {
+      "items": {
+        "$ref": "#/$defs/ResultColumn"
+      },
+      "title": "Output Columns",
+      "type": "array"
+    },
+    "policies": {
+      "items": {
+        "$ref": "#/$defs/ScanPolicyView"
+      },
+      "title": "Policies",
+      "type": "array"
+    },
+    "query_id": {
+      "title": "Query Id",
+      "type": "string"
+    },
+    "remainder_sql": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "DuckDB SQL that joins fragments, for cross-source plans.",
+      "title": "Remainder Sql"
+    },
+    "sources": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Sources",
+      "type": "array"
+    },
+    "warnings": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Warnings",
+      "type": "array"
+    }
+  },
+  "required": [
+    "query_id",
+    "mode",
+    "sources",
+    "federated",
+    "fragments",
+    "policies",
+    "lineage",
+    "output_columns"
+  ],
+  "title": "ExplainQueryResponse",
+  "type": "object"
+}

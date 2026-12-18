@@ -1,0 +1,74 @@
+{
+  "$defs": {
+    "RelationKind": {
+      "description": "Kind tag of a leaf in the namespace. One list and one describe call cover all kinds.",
+      "enum": [
+        "table",
+        "view",
+        "model",
+        "metric"
+      ],
+      "title": "RelationKind",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "description": "Rank models, metrics, tables and fields by relevance to a phrase (BM25).",
+  "properties": {
+    "kinds": {
+      "anyOf": [
+        {
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RelationKind"
+              },
+              {
+                "const": "field",
+                "type": "string"
+              }
+            ]
+          },
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Restrict to these kinds; 'field' means model fields.",
+      "title": "Kinds"
+    },
+    "limit": {
+      "default": 10,
+      "maximum": 50,
+      "minimum": 1,
+      "title": "Limit",
+      "type": "integer"
+    },
+    "query": {
+      "maxLength": 500,
+      "minLength": 1,
+      "title": "Query",
+      "type": "string"
+    },
+    "role": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Act as this one of your assigned roles for this call. Omit to use your default role. whoami lists your roles.",
+      "title": "Role"
+    }
+  },
+  "required": [
+    "query"
+  ],
+  "title": "SearchGlossaryRequest",
+  "type": "object"
+}

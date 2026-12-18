@@ -1,0 +1,916 @@
+{
+  "$defs": {
+    "AIContext": {
+      "additionalProperties": false,
+      "description": "Ossie ai_context. A plain string is shorthand for ``{instructions: <string>}``.",
+      "properties": {
+        "examples": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Examples",
+          "type": "array"
+        },
+        "instructions": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Instructions"
+        },
+        "synonyms": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Synonyms",
+          "type": "array"
+        }
+      },
+      "title": "AIContext",
+      "type": "object"
+    },
+    "Cardinality": {
+      "description": "Relationship cardinality. Values match Apache Ossie.",
+      "enum": [
+        "ManyToOne",
+        "OneToMany",
+        "OneToOne"
+      ],
+      "title": "Cardinality",
+      "type": "string"
+    },
+    "DataType": {
+      "description": "Logical column types. Values match Apache Ossie ``datatype`` names.",
+      "enum": [
+        "String",
+        "Integer",
+        "Decimal",
+        "Float",
+        "Boolean",
+        "Date",
+        "Time",
+        "DateTime",
+        "DateTimeTz",
+        "Opaque"
+      ],
+      "title": "DataType",
+      "type": "string"
+    },
+    "DatasetDef": {
+      "additionalProperties": false,
+      "properties": {
+        "ai_context": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AIContext"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "default_time_dimension": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Default Time Dimension"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        },
+        "fields": {
+          "items": {
+            "$ref": "#/$defs/FieldDef"
+          },
+          "title": "Fields",
+          "type": "array"
+        },
+        "measures": {
+          "items": {
+            "$ref": "#/$defs/MeasureDef"
+          },
+          "title": "Measures",
+          "type": "array"
+        },
+        "metrics": {
+          "description": "Ossie dataset-scoped metrics; treated exactly like measures.",
+          "items": {
+            "$ref": "#/$defs/MeasureDef"
+          },
+          "title": "Metrics",
+          "type": "array"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "nonportable_extensions": {
+          "items": {
+            "$ref": "#/$defs/NonportableExtension"
+          },
+          "title": "Nonportable Extensions",
+          "type": "array"
+        },
+        "primary_key": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Primary Key",
+          "type": "array"
+        },
+        "source": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "$ref": "#/$defs/OssieSourceRef"
+            }
+          ],
+          "description": "Physical relation address 'source.catalog.schema.relation', or the Ossie object form with a four-part identifier.",
+          "title": "Source"
+        },
+        "unique_keys": {
+          "items": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "title": "Unique Keys",
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "source"
+      ],
+      "title": "DatasetDef",
+      "type": "object"
+    },
+    "DialectExpression": {
+      "additionalProperties": false,
+      "properties": {
+        "dialect": {
+          "description": "SQLGlot dialect name, e.g. 'sqlite', 'snowflake'.",
+          "title": "Dialect",
+          "type": "string"
+        },
+        "expression": {
+          "title": "Expression",
+          "type": "string"
+        }
+      },
+      "required": [
+        "dialect",
+        "expression"
+      ],
+      "title": "DialectExpression",
+      "type": "object"
+    },
+    "DimensionSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "is_time": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Ossie: defaults to true for Date/Time/DateTime(Tz) fields.",
+          "title": "Is Time"
+        },
+        "time_grains": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/TimeGrain"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Extension. Grains allowed for this time field; default: all.",
+          "title": "Time Grains"
+        }
+      },
+      "title": "DimensionSpec",
+      "type": "object"
+    },
+    "Expression": {
+      "additionalProperties": false,
+      "description": "Ossie expression. A plain string is shorthand for ``{sql: <string>}``.",
+      "properties": {
+        "nonportable_dialects": {
+          "items": {
+            "$ref": "#/$defs/DialectExpression"
+          },
+          "title": "Nonportable Dialects",
+          "type": "array"
+        },
+        "sql": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Portable SQL, canonical (DuckDB) dialect.",
+          "title": "Sql"
+        }
+      },
+      "title": "Expression",
+      "type": "object"
+    },
+    "ExtendedMetadata": {
+      "additionalProperties": false,
+      "description": "Ossie extended_metadata (does not change results).",
+      "properties": {
+        "default_aggregation": {
+          "anyOf": [
+            {
+              "enum": [
+                "sum",
+                "avg",
+                "min",
+                "max",
+                "count",
+                "count_distinct",
+                "median",
+                "stddev",
+                "variance",
+                "none"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Default Aggregation"
+        },
+        "default_time_granularity": {
+          "anyOf": [
+            {
+              "enum": [
+                "day",
+                "week",
+                "month",
+                "quarter",
+                "year",
+                "auto"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Default Time Granularity"
+        },
+        "desired_direction": {
+          "anyOf": [
+            {
+              "enum": [
+                "higher_is_better",
+                "lower_is_better",
+                "neutral"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Desired Direction"
+        },
+        "group_labels": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Group Labels",
+          "type": "array"
+        },
+        "hidden": {
+          "default": false,
+          "title": "Hidden",
+          "type": "boolean"
+        }
+      },
+      "title": "ExtendedMetadata",
+      "type": "object"
+    },
+    "FieldDef": {
+      "additionalProperties": false,
+      "properties": {
+        "ai_context": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AIContext"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "datatype": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DataType"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Defaults to the column's type."
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        },
+        "dimension": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DimensionSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "display_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Display Name"
+        },
+        "expression": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expression"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Defaults to the physical column with the field's name."
+        },
+        "extended_metadata": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExtendedMetadata"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "label": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Label"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "nonportable_extensions": {
+          "items": {
+            "$ref": "#/$defs/NonportableExtension"
+          },
+          "title": "Nonportable Extensions",
+          "type": "array"
+        },
+        "tags": {
+          "description": "Extension, descriptive only. Governance tags live in policies.yaml.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Tags",
+          "type": "array"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "FieldDef",
+      "type": "object"
+    },
+    "JsonValue": {},
+    "MeasureDef": {
+      "additionalProperties": false,
+      "description": "Extension: a named aggregate over one dataset (exported as an Ossie dataset-scoped\nmetric). May reference fields of datasets reachable many-to-one as ``dataset.field``.",
+      "properties": {
+        "additive": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Inferred: SUM and COUNT (not DISTINCT) are additive.",
+          "title": "Additive"
+        },
+        "ai_context": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AIContext"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        },
+        "display_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Display Name"
+        },
+        "expression": {
+          "$ref": "#/$defs/Expression",
+          "description": "Aggregate SQL, e.g. 'SUM(quantity * unit_price)'."
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "expression"
+      ],
+      "title": "MeasureDef",
+      "type": "object"
+    },
+    "MetricDef": {
+      "additionalProperties": false,
+      "description": "Model-scoped metric. ``type`` is inferred when omitted: ``measure`` -> simple,\n``numerator``/``denominator`` -> ratio, ``expression`` -> derived.",
+      "properties": {
+        "ai_context": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AIContext"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "datatype": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DataType"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "denominator": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "ratio: a metric name.",
+          "title": "Denominator"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        },
+        "display_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Display Name"
+        },
+        "expression": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expression"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "derived: arithmetic over other metric names."
+        },
+        "extended_metadata": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExtendedMetadata"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "filter": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "simple: SQL predicate over 'dataset.field' names, canonical dialect.",
+          "title": "Filter"
+        },
+        "measure": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "simple: 'dataset.measure'.",
+          "title": "Measure"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "nonportable_extensions": {
+          "items": {
+            "$ref": "#/$defs/NonportableExtension"
+          },
+          "title": "Nonportable Extensions",
+          "type": "array"
+        },
+        "numerator": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "ratio: a metric name.",
+          "title": "Numerator"
+        },
+        "time_dimension": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "'dataset.field'; defaults to the dataset's default_time_dimension.",
+          "title": "Time Dimension"
+        },
+        "type": {
+          "anyOf": [
+            {
+              "enum": [
+                "simple",
+                "ratio",
+                "derived"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Type"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "MetricDef",
+      "type": "object"
+    },
+    "NonportableExtension": {
+      "additionalProperties": false,
+      "properties": {
+        "data": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "Data",
+          "type": "object"
+        },
+        "vendor_name": {
+          "title": "Vendor Name",
+          "type": "string"
+        }
+      },
+      "required": [
+        "vendor_name"
+      ],
+      "title": "NonportableExtension",
+      "type": "object"
+    },
+    "OssieSourceRef": {
+      "additionalProperties": false,
+      "properties": {
+        "identifier": {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Identifier",
+          "type": "array"
+        },
+        "kind": {
+          "const": "table",
+          "title": "Kind",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "identifier"
+      ],
+      "title": "OssieSourceRef",
+      "type": "object"
+    },
+    "RelationshipDef": {
+      "additionalProperties": false,
+      "properties": {
+        "ai_context": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AIContext"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "cardinality": {
+          "$ref": "#/$defs/Cardinality",
+          "default": "ManyToOne"
+        },
+        "from": {
+          "description": "Dataset name on the many side for ManyToOne.",
+          "title": "From",
+          "type": "string"
+        },
+        "from_columns": {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "From Columns",
+          "type": "array"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "nonportable_extensions": {
+          "items": {
+            "$ref": "#/$defs/NonportableExtension"
+          },
+          "title": "Nonportable Extensions",
+          "type": "array"
+        },
+        "to": {
+          "title": "To",
+          "type": "string"
+        },
+        "to_columns": {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "To Columns",
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "from",
+        "to",
+        "from_columns",
+        "to_columns"
+      ],
+      "title": "RelationshipDef",
+      "type": "object"
+    },
+    "TimeGrain": {
+      "description": "Time grains a semantic query can truncate to. Weeks start on Monday.",
+      "enum": [
+        "day",
+        "week",
+        "month",
+        "quarter",
+        "year"
+      ],
+      "title": "TimeGrain",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "One semantic model (one data product) per file.",
+  "properties": {
+    "ai_context": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AIContext"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "datasets": {
+      "items": {
+        "$ref": "#/$defs/DatasetDef"
+      },
+      "minItems": 1,
+      "title": "Datasets",
+      "type": "array"
+    },
+    "description": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Description"
+    },
+    "domain": {
+      "default": "default",
+      "pattern": "^[a-z][a-z0-9_]{0,62}$",
+      "title": "Domain",
+      "type": "string"
+    },
+    "metrics": {
+      "items": {
+        "$ref": "#/$defs/MetricDef"
+      },
+      "title": "Metrics",
+      "type": "array"
+    },
+    "name": {
+      "pattern": "^[a-z][a-z0-9_]{0,62}$",
+      "title": "Name",
+      "type": "string"
+    },
+    "nonportable_extensions": {
+      "items": {
+        "$ref": "#/$defs/NonportableExtension"
+      },
+      "title": "Nonportable Extensions",
+      "type": "array"
+    },
+    "owner": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Owner"
+    },
+    "relationships": {
+      "items": {
+        "$ref": "#/$defs/RelationshipDef"
+      },
+      "title": "Relationships",
+      "type": "array"
+    },
+    "version": {
+      "const": 1,
+      "default": 1,
+      "title": "Version",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "name",
+    "datasets"
+  ],
+  "title": "SemanticModelFile",
+  "type": "object"
+}

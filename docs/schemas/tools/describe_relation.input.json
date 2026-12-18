@@ -1,0 +1,41 @@
+{
+  "additionalProperties": false,
+  "description": "Describe one table, view, model or metric: columns, types, your access, how to query it.",
+  "properties": {
+    "detail": {
+      "default": "concise",
+      "description": "'detailed' adds tags, lineage hints and rule names.",
+      "enum": [
+        "concise",
+        "detailed"
+      ],
+      "title": "Detail",
+      "type": "string"
+    },
+    "name": {
+      "description": "Full address (e.g. 'shop.default.main.orders', 'semantic.default.retail.revenue') or a short name that matches exactly one visible object.",
+      "maxLength": 1000,
+      "minLength": 1,
+      "title": "Name",
+      "type": "string"
+    },
+    "role": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Act as this one of your assigned roles for this call. Omit to use your default role. whoami lists your roles.",
+      "title": "Role"
+    }
+  },
+  "required": [
+    "name"
+  ],
+  "title": "DescribeRelationRequest",
+  "type": "object"
+}

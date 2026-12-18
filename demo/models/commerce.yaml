@@ -1,0 +1,104 @@
+# Commerce: revenue, orders and margin from the shop database.
+# Shaped like an Apache Ossie 0.3 document; keys marked (ext) are warded extensions.
+version: 1
+name: commerce
+domain: default                     # (ext) namespace: semantic.default.commerce.*
+owner: sales-analytics@example.com  # (ext)
+description: Orders, order lines, products and customers of the online shop.
+ai_context:
+  instructions: >-
+    Revenue counts only completed and shipped orders. Use order_date for time.
+    Regions are EMEA, AMER and APAC.
+
+datasets:
+  - name: customers
+    source: shop.default.main.customers
+    primary_key: [id]
+    description: One row per customer.
+    fields:
+      - {name: id, datatype: Integer, description: Customer id.}
+      - {name: name, datatype: String, description: Person or company name.}
+      - {name: email, datatype: String, description: Contact email (personal data).}
+      - {name: country, datatype: String, description: ISO country code.}
+      - name: region
+        datatype: String
+        description: Sales region derived from country.
+        ai_context: {synonyms: [territory, market]}
+      - {name: segment, datatype: String, description: "Consumer, SMB or Enterprise."}
+      - name: signup_date
+        datatype: Date
+        dimension: {is_time: true}
+
+  - name: products
+    source: shop.default.main.products
+    primary_key: [id]
+    fields:
+      - {name: id, datatype: Integer}
+      - {name: sku, datatype: String}
+      - {name: name, datatype: String}
+      - {name: category, datatype: String, description: "Electronics, Home, Toys, Apparel or Outdoor."}
+      - name: unit_cost
+        datatype: Decimal
+        description: Unit cost. Used by margin measures only.
+        extended_metadata: {hidden: true}   # never a dimension
+
+  - name: orders
+    source: shop.default.main.orders
+    primary_key: [id]
+    default_time_dimension: order_date   # (ext)
+    fields:
+      - {name: id, datatype: Integer}
+      - {name: customer_id, datatype: Integer}
+      - name: order_date
+        datatype: Date
+        dimension: {is_time: true, time_grains: [day, week, month, quarter, year]}
+      - {name: status, datatype: String, description: "completed, shipped, cancelled, returned or pending."}
+
+  - name: order_items
+    source: shop.default.main.order_items
+    primary_key: [order_id, product_id]
+    default_time_dimension: orders.order_date   # (ext) reachable many-to-one
+    fields:
+      - {name: order_id, datatype: Integer}
+      - {name: product_id, datatype: Integer}
+      - {name: quantity, datatype: Integer}
+      - {name: unit_price, datatype: Decimal}
+      - {name: discount, datatype: Decimal, description: Fraction from 0 to 0.20.}
+    measures:                                     # (ext) exported as Ossie dataset metrics
+      - name: line_revenue
+        expression: SUM(quantity * unit_price * (1 - discount))
+      - name: line_cost
+        expression: SUM(quantity * products.unit_cost)
+      - name: distinct_orders
+        expression: COUNT(DISTINCT order_id)
+
+relationships:
+  - {name: item_order, from: order_items, to: orders, from_columns: [order_id], to_columns: [id], cardinality: ManyToOne}
+  - {name: item_product, from: order_items, to: products, from_columns: [product_id], to_columns: [id], cardinality: ManyToOne}
+  - {name: order_customer, from: orders, to: customers, from_columns: [customer_id], to_columns: [id], cardinality: ManyToOne}
+
+metrics:
+  - name: revenue
+    type: simple                                   # (ext)
+    measure: order_items.line_revenue              # (ext)
+    filter: "orders.status IN ('completed', 'shipped')"   # (ext)
+    description: Net revenue of completed and shipped orders.
+    ai_context: {synonyms: [sales, turnover, net sales]}
+  - name: order_count
+    measure: order_items.distinct_orders
+    filter: "orders.status IN ('completed', 'shipped')"
+    description: Number of completed and shipped orders.
+  - name: aov
+    type: ratio
+    numerator: revenue
+    denominator: order_count
+    description: Average order value.
+    ai_context: {synonyms: [average order value, basket size]}
+  - name: cost_of_goods
+    measure: order_items.line_cost
+    filter: "orders.status IN ('completed', 'shipped')"
+    description: Unit cost times quantity for completed and shipped order lines.
+  - name: gross_margin
+    type: derived
+    expression: revenue - cost_of_goods
+    description: Revenue minus cost of goods.

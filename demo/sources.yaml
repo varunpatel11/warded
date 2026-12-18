@@ -1,0 +1,11 @@
+version: 1
+sources:
+  - name: shop
+    type: sqlite
+    path: data/shop.sqlite
+    description: Online shop (SQLite). Customers, products, orders and order lines, 2025-01 to 2026-06.
+
+  - name: marketing
+    type: duckdb
+    path: data/marketing.duckdb
+    description: Marketing (DuckDB). Campaigns, daily ad spend and order attribution.

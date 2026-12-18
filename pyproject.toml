@@ -1,0 +1,140 @@
+[project]
+name = "warded"
+version = "0.1.0.dev0"
+description = "A governed semantic layer for AI agents: metrics, guarded SQL and explanations over your own databases, with role grants, column masks, row filters and an audit log."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "Varun Patel" }]
+requires-python = ">=3.12"
+keywords = ["semantic-layer", "mcp", "governance", "sql", "ai-agents", "sqlglot", "duckdb", "row-level-security"]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Database",
+    "Topic :: Security",
+    "Typing :: Typed",
+]
+dependencies = [
+    "pydantic>=2.11,<3",
+    "pyyaml>=6.0.2",
+    "sqlglot>=30.0,<31",
+    "duckdb>=1.2",
+    "sqlalchemy>=2.0.36,<3",
+    "typer>=0.15",
+    "fastapi>=0.115",
+    "uvicorn>=0.32",
+    "mcp>=2.0,<3",
+]
+
+[project.optional-dependencies]
+postgres = ["psycopg[binary]>=3.2"]
+mysql = ["pymysql>=1.1"]
+snowflake = ["snowflake-sqlalchemy>=1.7"]
+bigquery = ["sqlalchemy-bigquery>=1.12"]
+databricks = ["databricks-sqlalchemy>=2.0"]
+all = ["warded[postgres,mysql,snowflake,bigquery,databricks]"]
+
+[project.scripts]
+warded = "warded.surfaces.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/varunpatel11/warded"
+Documentation = "https://github.com/varunpatel11/warded/tree/main/docs"
+Issues = "https://github.com/varunpatel11/warded/issues"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "pytest-cov>=6.0",
+    "mypy>=1.15",
+    "ruff>=0.11",
+    "types-pyyaml>=6.0",
+    "httpx>=0.28",
+    "psycopg[binary]>=3.2",
+    "pymysql>=1.1",
+]
+
+[build-system]
+requires = ["uv_build>=0.11,<0.12"]
+build-backend = "uv_build"
+
+[tool.uv]
+default-groups = ["dev"]
+
+# ---------------------------------------------------------------- ruff
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E", "W", "F",  # pycodestyle, pyflakes
+    "I",            # isort
+    "B",            # bugbear
+    "UP",           # pyupgrade
+    "SIM",          # simplify
+    "RUF",          # ruff-specific
+    "C4",           # comprehensions
+    "PT",           # pytest style
+    "N",            # naming
+    "S",            # bandit (security)
+    "TID",          # tidy imports
+    "T20",          # no print() in library code
+]
+ignore = [
+    "S101",  # assert is fine in tests; library code raises WardedError instead
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S", "T20", "N802", "PT018", "E501", "RUF001"]
+"evals/**" = ["T20", "S"]
+"demo/**" = ["T20", "S"]
+"scripts/**" = ["T20"]
+
+[tool.ruff.lint.flake8-tidy-imports]
+ban-relative-imports = "all"
+
+[tool.ruff.format]
+quote-style = "double"
+
+# ---------------------------------------------------------------- mypy
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unreachable = true
+files = ["src"]
+plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+module = ["snowflake.*", "sqlalchemy_bigquery.*", "databricks.*", "pymysql.*"]
+ignore_missing_imports = true
+
+[tool.pydantic-mypy]
+init_forbid_extra = true
+init_typed = true
+warn_required_dynamic_aliases = true
+
+# ---------------------------------------------------------------- pytest
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+pythonpath = ["tests"]
+addopts = ["-ra", "--strict-markers", "--strict-config", "--import-mode=importlib"]
+xfail_strict = true
+markers = [
+    "pending(wp): acceptance test for a work package that is not built yet (xfail until it is)",
+    "postgres: needs a Postgres server; set WARDED_TEST_POSTGRES_URL",
+    "mysql: needs a MySQL server; set WARDED_TEST_MYSQL_URL",
+    "network: downloads data at test time; opt in with WARDED_NETWORK_TESTS=1",
+    "eval: evaluation suites over the demo project",
+]
+
+[tool.coverage.run]
+source = ["warded"]
+branch = true

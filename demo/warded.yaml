@@ -1,0 +1,45 @@
+# Demo project: an SQLite shop and a DuckDB marketing database.
+# Build the data first:  uv run demo/generate.py   (writes demo/data/*)
+# Then, for example:     uv run warded -c demo/warded.yaml --as ana ls semantic
+version: 1
+name: demo
+sources: sources.yaml
+models: ["models/*.yaml"]
+policies: policies.yaml
+
+identity:
+  # Demo only: lets the CLI and the MCP stdio server act as a named demo principal
+  # (warded --as ana ...). Never enable this on a shared server.
+  allow_local: true
+  # Bearer tokens for the HTTP walkthrough. Only SHA-256 hashes live here;
+  # the demo tokens themselves are printed in demo/README.md.
+  tokens:
+    - subject: ana
+      token_sha256: 09bac7f3219fd3cc3ab1d6efd42ec0266b72a0856fae8434b63b1c869db8b24f
+    - subject: mo
+      token_sha256: 7a7ec0c83624c9e65f4d4b8edb585e4848930560510b149eea12753ce96fb5cc
+    - subject: ada
+      token_sha256: 437c82884f149af0cfb7b4dca401793aae62470f833364e5de29e3827f01013c
+    - subject: gus
+      token_sha256: 04492a010687df1583fae7dbdd247e0cdc26fc4b8ed6187821a12a1a27a9a90b
+
+limits:
+  # Matches the assumptions of evals/governance/attacks.yaml.
+  default_page_size: 100
+  max_page_size: 1000
+  max_rows: 1000
+  statement_timeout_s: 10
+  request_timeout_s: 30
+  fragment_max_rows: 100000
+
+federation:
+  enabled: true
+
+audit:
+  sink: jsonl
+  path: .warded/audit.jsonl
+  redact_literals: true
+
+server:
+  host: 127.0.0.1
+  port: 8790

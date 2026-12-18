@@ -1,0 +1,719 @@
+{
+  "$defs": {
+    "AttributeEquals": {
+      "additionalProperties": false,
+      "properties": {
+        "attribute": {
+          "description": "Principal attribute; a list attribute becomes IN (...).",
+          "title": "Attribute",
+          "type": "string"
+        },
+        "column": {
+          "title": "Column",
+          "type": "string"
+        }
+      },
+      "required": [
+        "column",
+        "attribute"
+      ],
+      "title": "AttributeEquals",
+      "type": "object"
+    },
+    "Grant": {
+      "additionalProperties": false,
+      "description": "Admission for names the caller writes. The most specific grant covering an object\ndecides; an empty ``privileges`` list is an explicit deny for that subtree.\n\nThe key is ``path``, not ``on``: YAML 1.1 parsers read a bare ``on`` key as ``true``.",
+      "properties": {
+        "columns": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GrantColumns"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Column rules for relations under 'path' (raw SQL columns or model fields)."
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        },
+        "path": {
+          "description": "'*' or a namespace path prefix, e.g. 'shop', 'semantic.default.commerce'.",
+          "title": "Path",
+          "type": "string"
+        },
+        "privileges": {
+          "items": {
+            "$ref": "#/$defs/Privilege"
+          },
+          "title": "Privileges",
+          "type": "array"
+        }
+      },
+      "required": [
+        "path",
+        "privileges"
+      ],
+      "title": "Grant",
+      "type": "object"
+    },
+    "GrantColumns": {
+      "additionalProperties": false,
+      "properties": {
+        "allow_restricted_tags": {
+          "description": "Unhide columns with these restricted tags.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Allow Restricted Tags",
+          "type": "array"
+        },
+        "exclude": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Exclude",
+          "type": "array"
+        },
+        "include": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Allow-list; None means all.",
+          "title": "Include"
+        }
+      },
+      "title": "GrantColumns",
+      "type": "object"
+    },
+    "GroupIn": {
+      "additionalProperties": false,
+      "properties": {
+        "column": {
+          "title": "Column",
+          "type": "string"
+        }
+      },
+      "required": [
+        "column"
+      ],
+      "title": "GroupIn",
+      "type": "object"
+    },
+    "MaskKind": {
+      "description": "Column mask strategies, applied at the scan so every later operator sees masked values.",
+      "enum": [
+        "null",
+        "redact",
+        "hash",
+        "partial",
+        "band",
+        "expression"
+      ],
+      "title": "MaskKind",
+      "type": "string"
+    },
+    "MaskRule": {
+      "additionalProperties": false,
+      "description": "Mask columns matched by address pattern or governance tag. First match wins.",
+      "properties": {
+        "columns": {
+          "description": "Five-part column patterns; '*' matches one part: '*.*.*.customers.email'.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Columns",
+          "type": "array"
+        },
+        "mask": {
+          "$ref": "#/$defs/MaskSpec"
+        },
+        "name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Name"
+        },
+        "tags": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Tags",
+          "type": "array"
+        }
+      },
+      "required": [
+        "mask"
+      ],
+      "title": "MaskRule",
+      "type": "object"
+    },
+    "MaskSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "keep_last": {
+          "anyOf": [
+            {
+              "maximum": 64,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "partial.",
+          "title": "Keep Last"
+        },
+        "kind": {
+          "$ref": "#/$defs/MaskKind"
+        },
+        "replacement": {
+          "default": "***",
+          "description": "redact and partial.",
+          "title": "Replacement",
+          "type": "string"
+        },
+        "sql": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "expression: canonical SQL using {column} for the value.",
+          "title": "Sql"
+        },
+        "width": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "band.",
+          "title": "Width"
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "title": "MaskSpec",
+      "type": "object"
+    },
+    "PolicyDefaults": {
+      "additionalProperties": false,
+      "properties": {
+        "restricted_tags": {
+          "description": "Columns with these tags are hidden unless a grant unhides them.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Restricted Tags",
+          "type": "array"
+        },
+        "row_security": {
+          "$ref": "#/$defs/RowSecurity",
+          "default": "optional"
+        }
+      },
+      "title": "PolicyDefaults",
+      "type": "object"
+    },
+    "PrincipalBinding": {
+      "additionalProperties": false,
+      "properties": {
+        "attributes": {
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            ]
+          },
+          "title": "Attributes",
+          "type": "object"
+        },
+        "display_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Display Name"
+        },
+        "groups": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Groups",
+          "type": "array"
+        },
+        "roles": {
+          "description": "First role is the default role.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Roles",
+          "type": "array"
+        },
+        "subject": {
+          "minLength": 1,
+          "title": "Subject",
+          "type": "string"
+        }
+      },
+      "required": [
+        "subject"
+      ],
+      "title": "PrincipalBinding",
+      "type": "object"
+    },
+    "Privilege": {
+      "description": "Privileges a role grant can hold. ``query`` implies ``discover``.",
+      "enum": [
+        "discover",
+        "query",
+        "explain_any",
+        "audit"
+      ],
+      "title": "Privilege",
+      "type": "string"
+    },
+    "RoleDef": {
+      "additionalProperties": false,
+      "properties": {
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        },
+        "grants": {
+          "items": {
+            "$ref": "#/$defs/Grant"
+          },
+          "title": "Grants",
+          "type": "array"
+        },
+        "limits": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RoleLimits"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "masks": {
+          "items": {
+            "$ref": "#/$defs/MaskRule"
+          },
+          "title": "Masks",
+          "type": "array"
+        },
+        "row_filters": {
+          "description": "All filters matching a relation are AND-ed.",
+          "items": {
+            "$ref": "#/$defs/RowFilter"
+          },
+          "title": "Row Filters",
+          "type": "array"
+        }
+      },
+      "title": "RoleDef",
+      "type": "object"
+    },
+    "RoleLimits": {
+      "additionalProperties": false,
+      "properties": {
+        "max_concurrent": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Concurrent"
+        },
+        "max_rows": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Rows"
+        },
+        "statement_timeout_s": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Statement Timeout S"
+        }
+      },
+      "title": "RoleLimits",
+      "type": "object"
+    },
+    "RowFilter": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Name"
+        },
+        "relation": {
+          "description": "Four-part relation pattern ('*' matches one part) or '*' for all relations.",
+          "title": "Relation",
+          "type": "string"
+        },
+        "rule": {
+          "$ref": "#/$defs/RowRuleSpec"
+        }
+      },
+      "required": [
+        "relation",
+        "rule"
+      ],
+      "title": "RowFilter",
+      "type": "object"
+    },
+    "RowRuleSpec": {
+      "additionalProperties": false,
+      "description": "Exactly one primitive or combinator. Every identity attribute a rule uses is\nrequired: if the caller lacks it the call is denied (ATTRIBUTE_MISSING).",
+      "properties": {
+        "all_of": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/RowRuleSpec"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "All Of"
+        },
+        "allow_all": {
+          "anyOf": [
+            {
+              "const": true,
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Allow All"
+        },
+        "any_of": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/RowRuleSpec"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Any Of"
+        },
+        "attribute_equals": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AttributeEquals"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "deny_all": {
+          "anyOf": [
+            {
+              "const": true,
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Deny All"
+        },
+        "group_in": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GroupIn"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "sql": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Canonical SQL predicate; ':name' placeholders bind principal attributes, ':subject' the subject.",
+          "title": "Sql"
+        },
+        "subject_equals": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SubjectEquals"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "use": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Name of a rule in top-level row_rules.",
+          "title": "Use"
+        },
+        "via": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ViaRule"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "title": "RowRuleSpec",
+      "type": "object"
+    },
+    "RowSecurity": {
+      "description": "Row-security stance of a relation.\n\n``required``: every role reading it must have a row rule (``allow_all`` counts), else deny.\n``optional``: no rule means all rows.\n``none_by_design``: an explicit decision that no row rule is needed (lint stays quiet).",
+      "enum": [
+        "required",
+        "optional",
+        "none_by_design"
+      ],
+      "title": "RowSecurity",
+      "type": "string"
+    },
+    "SubjectEquals": {
+      "additionalProperties": false,
+      "properties": {
+        "column": {
+          "title": "Column",
+          "type": "string"
+        }
+      },
+      "required": [
+        "column"
+      ],
+      "title": "SubjectEquals",
+      "type": "object"
+    },
+    "ViaRule": {
+      "additionalProperties": false,
+      "description": "Propagate a parent's row rule: rows whose key is in the parent's visible rows.\nCompiles to ``column IN (SELECT parent_column FROM <parent governed by its own rule>)``.\nParent and child must be in the same source.",
+      "properties": {
+        "column": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          ],
+          "title": "Column"
+        },
+        "parent": {
+          "description": "Parent relation address.",
+          "title": "Parent",
+          "type": "string"
+        },
+        "parent_column": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          ],
+          "title": "Parent Column"
+        }
+      },
+      "required": [
+        "column",
+        "parent",
+        "parent_column"
+      ],
+      "title": "ViaRule",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "column_tags": {
+      "additionalProperties": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "description": "Five-part column pattern -> governance tags.",
+      "title": "Column Tags",
+      "type": "object"
+    },
+    "defaults": {
+      "$ref": "#/$defs/PolicyDefaults"
+    },
+    "principals": {
+      "items": {
+        "$ref": "#/$defs/PrincipalBinding"
+      },
+      "title": "Principals",
+      "type": "array"
+    },
+    "relation_security": {
+      "additionalProperties": {
+        "$ref": "#/$defs/RowSecurity"
+      },
+      "description": "Relation pattern -> row-security stance.",
+      "title": "Relation Security",
+      "type": "object"
+    },
+    "roles": {
+      "additionalProperties": {
+        "$ref": "#/$defs/RoleDef"
+      },
+      "title": "Roles",
+      "type": "object"
+    },
+    "row_rules": {
+      "additionalProperties": {
+        "$ref": "#/$defs/RowRuleSpec"
+      },
+      "title": "Row Rules",
+      "type": "object"
+    },
+    "version": {
+      "const": 1,
+      "default": 1,
+      "title": "Version",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "roles"
+  ],
+  "title": "PoliciesFile",
+  "type": "object"
+}

@@ -1,0 +1,113 @@
+{
+  "$defs": {
+    "JsonValue": {},
+    "NextStep": {
+      "description": "A server-generated suggestion for the next call. Never suggests a call your role\nwould be refused.",
+      "properties": {
+        "arguments": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "Arguments",
+          "type": "object"
+        },
+        "tool": {
+          "title": "Tool",
+          "type": "string"
+        },
+        "why": {
+          "title": "Why",
+          "type": "string"
+        }
+      },
+      "required": [
+        "tool",
+        "arguments",
+        "why"
+      ],
+      "title": "NextStep",
+      "type": "object"
+    },
+    "RelationKind": {
+      "description": "Kind tag of a leaf in the namespace. One list and one describe call cover all kinds.",
+      "enum": [
+        "table",
+        "view",
+        "model",
+        "metric"
+      ],
+      "title": "RelationKind",
+      "type": "string"
+    },
+    "SearchHit": {
+      "properties": {
+        "kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RelationKind"
+            },
+            {
+              "const": "field",
+              "type": "string"
+            }
+          ],
+          "title": "Kind"
+        },
+        "name": {
+          "description": "Address of the object, or 'address.field' for a field.",
+          "title": "Name",
+          "type": "string"
+        },
+        "queryable": {
+          "title": "Queryable",
+          "type": "boolean"
+        },
+        "score": {
+          "title": "Score",
+          "type": "number"
+        },
+        "snippet": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Snippet"
+        }
+      },
+      "required": [
+        "name",
+        "kind",
+        "score",
+        "queryable"
+      ],
+      "title": "SearchHit",
+      "type": "object"
+    }
+  },
+  "properties": {
+    "hits": {
+      "items": {
+        "$ref": "#/$defs/SearchHit"
+      },
+      "title": "Hits",
+      "type": "array"
+    },
+    "next_steps": {
+      "items": {
+        "$ref": "#/$defs/NextStep"
+      },
+      "title": "Next Steps",
+      "type": "array"
+    }
+  },
+  "required": [
+    "hits"
+  ],
+  "title": "SearchGlossaryResponse",
+  "type": "object"
+}

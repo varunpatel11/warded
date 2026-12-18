@@ -1,0 +1,76 @@
+{
+  "additionalProperties": false,
+  "description": "Run one read-only SELECT. With 'source', write that source's own SQL dialect and\nreach only its tables. Without it, write DuckDB SQL and name tables as 'source.table'\nor 'source.schema.table' to join across sources.",
+  "properties": {
+    "cursor": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "next_cursor from a previous page of this same call. When set, the other query arguments may be omitted; if given they must match the original call.",
+      "title": "Cursor"
+    },
+    "page_size": {
+      "anyOf": [
+        {
+          "maximum": 1000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Rows per page. Omit for the server default (usually 100).",
+      "title": "Page Size"
+    },
+    "role": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Act as this one of your assigned roles for this call. Omit to use your default role. whoami lists your roles.",
+      "title": "Role"
+    },
+    "source": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Pin the query to one source and its native dialect.",
+      "title": "Source"
+    },
+    "sql": {
+      "anyOf": [
+        {
+          "maxLength": 100000,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Exactly one SELECT (WITH ... SELECT is fine). Required unless 'cursor' is set.",
+      "title": "Sql"
+    }
+  },
+  "title": "QuerySqlRequest",
+  "type": "object"
+}

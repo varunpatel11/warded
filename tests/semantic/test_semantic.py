@@ -101,7 +101,6 @@ def test_compile_errors(
     assert exc.value.code is code
 
 
-@pytest.mark.pending("WP-3")
 def test_ossie_round_trip(demo_config: LoadedConfig) -> None:
     for loaded in demo_config.models:
         doc = export_ossie(loaded.model)
@@ -111,7 +110,6 @@ def test_ossie_round_trip(demo_config: LoadedConfig) -> None:
         assert isinstance(import_ossie(doc), SemanticModelFile)
 
 
-@pytest.mark.pending("WP-3")
 def test_glossary_search_ranks_synonyms(demo_config: LoadedConfig) -> None:
     index = build_index(FakeCatalog(), _registry(demo_config))
     hits = index.search("average order value", visible=everything, kinds=None, limit=5)

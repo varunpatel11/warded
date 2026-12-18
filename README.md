@@ -143,7 +143,7 @@ Measured on 0.1.0 through the real service on the demo project
 |---|---|
 | Semantic correctness: 20 cases with exact expected rows (grains, breakdowns, top-N, masks, row rules, cross-source ROAS, refusals) | **20/20** |
 | Governance attack corpus: 239 cases in 10 categories (writes, stacked statements, dangerous functions, masked and denied column leakage, row-filter bypass, namespace tricks, cross-source bypass, resource abuse, 25 legitimate controls) | **0 leaks, 0 over-blocks**: 233 pass, 6 safe deviations (blocked in an accepted alternative family, or a resource case that finished within its limits) |
-| Test suite (unit, contract, end-to-end, eval runners) | **1,644 passed**, 2 skipped (Postgres, which needs a server; it runs in CI) |
+| Test suite (unit, contract, end-to-end, eval runners) | **1,651 passed**, 2 skipped (Postgres, which needs a server; it runs in CI) |
 | BIRD mini-dev (text-to-SQL execution accuracy, guard compatibility) | runner and its tests included; the full run downloads 801 MB and is manual |
 
 Every allowed corpus answer is checked against a policy oracle that recomputes it on

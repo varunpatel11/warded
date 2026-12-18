@@ -21,7 +21,6 @@ import pytest
 from support.web import project_copy
 from warded.sandbox import OWNER_LOCK, _Zygote, sweep_runtimes
 
-
 # =========================================================================== F-a
 
 

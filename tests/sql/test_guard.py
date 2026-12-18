@@ -7,6 +7,7 @@ import pytest
 
 from warded.errors import ErrorCode, WardedError
 from warded.sql import guard_sql
+from warded.sql.guard import MAX_CTES, MAX_QUERY_BLOCKS, MAX_SET_OPERATIONS, too_deep
 
 MAX_ROWS = 1000
 
@@ -69,3 +70,70 @@ def test_parse_errors_carry_a_position() -> None:
         guard_sql("SELECT FROM WHERE", dialect="sqlite", max_rows=MAX_ROWS)
     assert exc.value.code is ErrorCode.PARSE_ERROR
     assert exc.value.position is not None
+
+
+# =========================================================================== shape caps
+
+
+def _cte_chain(k: int) -> str:
+    parts = ["c1 AS (SELECT 1 AS x)"] + [
+        f"c{i} AS (SELECT x FROM c{i - 1})" for i in range(2, k + 1)
+    ]
+    return "WITH " + ", ".join(parts) + f" SELECT x FROM c{k}"
+
+
+@pytest.mark.parametrize(
+    ("sql", "limit", "count", "most"),
+    [
+        (_cte_chain(MAX_CTES + 1), "common_table_expressions", MAX_CTES + 1, MAX_CTES),
+        # 3,000 chained CTEs ended in a RecursionError (INTERNAL_ERROR) before the cap
+        (_cte_chain(3000), "common_table_expressions", 3000, MAX_CTES),
+        (
+            " UNION ALL ".join(["SELECT 1 AS x"] * (MAX_SET_OPERATIONS + 2)),
+            "set_operations",
+            MAX_SET_OPERATIONS + 1,
+            MAX_SET_OPERATIONS,
+        ),
+        (
+            "SELECT " + ", ".join(f"(SELECT {i}) AS c{i}" for i in range(MAX_QUERY_BLOCKS)),
+            "query_blocks",
+            MAX_QUERY_BLOCKS + 1,
+            MAX_QUERY_BLOCKS,
+        ),
+    ],
+)
+def test_the_query_shape_is_capped(sql: str, limit: str, count: int, most: int) -> None:
+    with pytest.raises(WardedError) as exc:
+        guard_sql(sql, dialect="duckdb", max_rows=1000)
+    assert exc.value.code is ErrorCode.LIMIT_EXCEEDED
+    assert exc.value.details == {"limit": limit, "count": count, "max": most}
+
+
+def test_shapes_at_the_caps_pass() -> None:
+    guard_sql(_cte_chain(MAX_CTES), dialect="duckdb", max_rows=1000)
+    guard_sql(
+        " UNION ALL ".join(["SELECT 1 AS x"] * (MAX_SET_OPERATIONS + 1)),
+        dialect="duckdb",
+        max_rows=1000,
+    )
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT COLUMNS('.*') FROM t",
+        "SELECT COLUMNS(c -> c LIKE 'a%') FROM t",
+        "SELECT min(COLUMNS(*)) FROM t",
+    ],
+)
+def test_columns_expressions_are_unsupported(sql: str) -> None:
+    with pytest.raises(WardedError) as exc:
+        guard_sql(sql, dialect="duckdb", max_rows=1000)
+    assert exc.value.code is ErrorCode.UNSUPPORTED_SQL
+    assert exc.value.details == {"construct": "COLUMNS"}
+
+
+def test_nesting_too_deep_to_analyse_is_a_stable_limit() -> None:
+    error = too_deep()
+    assert error.code is ErrorCode.LIMIT_EXCEEDED
+    assert error.details == {"limit": "nesting"}

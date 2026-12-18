@@ -127,6 +127,7 @@ from warded.results import NextStep, QueryResult, ResultColumn
 from warded.search import build_index
 from warded.semantic import SemanticCompilerImpl, build_registry
 from warded.sql import bind_sql, guard_sql
+from warded.sql.guard import too_deep
 from warded.types import (
     CANONICAL_DIALECT,
     SEMANTIC_SOURCE,
@@ -718,22 +719,8 @@ class Warded:
                     query_id,
                     exc.details["error_id"],
                 )
-        except sqlglot.errors.SqlglotError as exc:
-            # SQLGlot failed on the caller's SQL somewhere its errors are not translated:
-            # refuse the query with a stable code (security review 2, L2).
-            logger.warning(
-                "SQL analysis failed in %s (query_id=%s): %s", tool, query_id, type(exc).__name__
-            )
-            logger.debug("SQL analysis failure (query_id=%s)", query_id, exc_info=exc)
-            error = WardedError(
-                ErrorCode.UNSUPPORTED_SQL,
-                "The query could not be analysed safely.",
-                hint="Simplify the query: alias every table and qualify columns.",
-                details={"construct": "analysis"},
-            )
         except Exception as exc:
-            _log_internal(tool, query_id, exc)
-            error = WardedError(ErrorCode.INTERNAL_ERROR)
+            error = _unexpected_error(tool, query_id, exc)
         error = self._emit(
             tool=tool,
             query_id=query_id,
@@ -1624,6 +1611,39 @@ def _log_internal(tool: str, query_id: str, exc: BaseException) -> None:
     traceback, which can quote SQL or data values, only at DEBUG level."""
     logger.error("internal error in %s (query_id=%s): %s", tool, query_id, type(exc).__name__)
     logger.debug("internal error in %s (query_id=%s)", tool, query_id, exc_info=exc)
+
+
+def _unexpected_error(tool: str, query_id: str, exc: Exception) -> WardedError:
+    """The stable error for an exception that is not a ``WardedError``, in the server and
+    in sandbox workers alike."""
+    if isinstance(exc, sqlglot.errors.SqlglotError):
+        # SQLGlot failed on the caller's SQL somewhere its errors are not translated:
+        # refuse the query with a stable code (security review 2, L2).
+        logger.warning(
+            "SQL analysis failed in %s (query_id=%s): %s", tool, query_id, type(exc).__name__
+        )
+        logger.debug("SQL analysis failure (query_id=%s)", query_id, exc_info=exc)
+        return WardedError(
+            ErrorCode.UNSUPPORTED_SQL,
+            "The query could not be analysed safely.",
+            hint="Simplify the query: alias every table and qualify columns.",
+            details={"construct": "analysis"},
+        )
+    if isinstance(exc, RecursionError):
+        # Nesting the guard's caps let through still exhausted a recursive analysis: a
+        # property of the caller's SQL, never an internal fault (security review 3).
+        logger.warning("SQL nested too deeply in %s (query_id=%s)", tool, query_id)
+        return too_deep()
+    if isinstance(exc, MemoryError):
+        logger.warning("out of memory in %s (query_id=%s)", tool, query_id)
+        return WardedError(
+            ErrorCode.RESULT_TOO_LARGE,
+            "The query ran out of memory and was stopped.",
+            hint="Filter or aggregate earlier, and avoid building large values.",
+            details={"limit": "memory"},
+        )
+    _log_internal(tool, query_id, exc)
+    return WardedError(ErrorCode.INTERNAL_ERROR)
 
 
 def _spec_of(request: QuerySemanticRequest) -> SemanticQuerySpec:

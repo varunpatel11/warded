@@ -25,12 +25,19 @@ sessions stay as the backstop:
    ``Position``; exactly one statement or MULTI_STATEMENT.
 4. **Tree walk.** Root must be ``Select``, ``Union``, ``Intersect``, ``Except`` or a
    parenthesised query; anywhere in the tree, any DML/DDL/session/command node, a
-   ``Select`` with ``into``, or a locking clause -> WRITE_DENIED.
-5. **Functions and limits.** Every function must pass ``warded.sql.functions``
-   (FUNCTION_DENIED with ``details.function``); table functions are denied unless
-   allow-listed. Every LIMIT/OFFSET must be a non-negative integer literal, and the
-   outermost LIMIT must be <= ``max_rows`` (LIMIT_EXCEEDED with ``details.max_rows``).
-   Identifiers starting with ``__warded`` are reserved (PARSE_ERROR).
+   ``Select`` with ``into``, or a locking clause -> WRITE_DENIED. The shape is capped:
+   at most ``MAX_CTES`` CTEs, ``MAX_SET_OPERATIONS`` set operations and
+   ``MAX_QUERY_BLOCKS`` SELECT and VALUES blocks (LIMIT_EXCEEDED, ``details.limit``
+   names which), so later recursive analysis stays within Python's stack; ``COLUMNS(...)``
+   is UNSUPPORTED_SQL (it picks columns by pattern at the backend, where binding cannot
+   see them).
+5. **Functions and limits.** Every function must pass ``warded.sql.functions``, a
+   default-deny allow-list per dialect (FUNCTION_DENIED with ``details.function``);
+   table functions are denied unless allow-listed. Every LIMIT/OFFSET must be a
+   non-negative integer literal, and the outermost LIMIT must be <= ``max_rows``
+   (LIMIT_EXCEEDED with ``details.max_rows``). Identifiers starting with ``__warded``
+   are reserved (PARSE_ERROR). Nesting too deep to analyse (a RecursionError in any
+   check) is LIMIT_EXCEEDED with ``details.limit: nesting``.
 
 Implementation notes beyond the five steps:
 
@@ -39,9 +46,11 @@ Implementation notes beyond the five steps:
 - Bind parameters (``?``, ``:name``, ``$1``, ``@@var``) are UNSUPPORTED_SQL: nothing
   binds them, and ``@@`` reads server variables.
 - A value the query may build beyond the bounds of ``warded.sql.sizes`` (1,000,000
-  characters from literals or 1,000 values read, through any nesting, scope or
-  recursion), or whose size has no bound, is LIMIT_EXCEEDED: ``repeat('x', 2000000000)``,
-  a CTE value repeated in the outer query, a recursive CTE that doubles a string.
+  characters from literals or 10,000 copies of values read, through any nesting, scope,
+  aggregate or recursion), or whose size has no bound, is LIMIT_EXCEEDED:
+  ``repeat('x', 2000000000)``, a CTE value repeated in the outer query, a recursive CTE
+  that doubles a string, an aggregate of an aggregate. These bounds are defence in
+  depth; the resource guarantee is the sandbox (``warded.sandbox``).
 - Finally the AST must survive a regeneration round trip: ``sql(ast)`` re-parses to
   exactly one statement that regenerates to the same text (UNSUPPORTED_SQL otherwise).
   What later stages send to a backend is always regenerated from this AST.
@@ -67,7 +76,28 @@ from warded.sql.functions import check_function
 from warded.sql.sizes import MAX_DATA_UNITS, MAX_SIZED_ARGUMENT, Oversized, oversized_value
 from warded.types import RESERVED_PREFIX
 
-__all__ = ["guard_sql", "position_at"]
+__all__ = [
+    "MAX_CTES",
+    "MAX_QUERY_BLOCKS",
+    "MAX_SET_OPERATIONS",
+    "guard_sql",
+    "position_at",
+    "too_deep",
+]
+
+MAX_CTES: Final = 100
+"""Most common table expressions a query may define, over every WITH clause. The size
+analysis follows a CTE chain recursively; 3,000 chained CTEs exhausted Python's recursion
+limit (security review 3)."""
+
+MAX_SET_OPERATIONS: Final = 200
+"""Most UNION, INTERSECT and EXCEPT operators a query may hold (SQLGlot nests a chain of
+them one level per operator; lineage analysis recursed out at about 1,000)."""
+
+MAX_QUERY_BLOCKS: Final = 256
+"""Most SELECT and VALUES blocks (the query, its subqueries, CTE bodies and set-operation
+branches). Scope analysis grows faster than linearly with them: 1,000 scalar subqueries
+took 30 seconds to analyse."""
 
 _QUERY_START: Final = frozenset(
     {TokenType.SELECT, TokenType.WITH, TokenType.FROM, TokenType.VALUES, TokenType.L_PAREN}
@@ -203,17 +233,31 @@ def guard_sql(sql: str, *, dialect: str, max_rows: int) -> exp.Expr:
 
     # 4. tree walk
     ast = _check_root(ast)
+    _check_shape(ast)
     _check_tree(ast, sql)
     _check_keywords(body, sql)
 
     # 5. reserved names, parameters, functions and limits
     _check_reserved(ast, sql)
     _check_parameters(ast)
-    _check_functions(ast, dialect, sql, body)
-    _check_limits(ast, max_rows)
-
-    _check_round_trip(ast, reader)
+    try:
+        _check_functions(ast, dialect, sql, body)
+        _check_limits(ast, max_rows)
+        _check_round_trip(ast, reader)
+    except RecursionError:
+        raise too_deep() from None
     return ast
+
+
+def too_deep() -> WardedError:
+    """LIMIT_EXCEEDED for a query whose nesting exhausts the analysis' recursion (any
+    stage maps a ``RecursionError`` on caller SQL to this, never to INTERNAL_ERROR)."""
+    return WardedError(
+        ErrorCode.LIMIT_EXCEEDED,
+        "The query is nested too deeply to analyse.",
+        hint="Flatten the query: fewer nested CTEs, subqueries or set operations.",
+        details={"limit": "nesting"},
+    )
 
 
 # =========================================================================== positions
@@ -419,6 +463,41 @@ def _wrap_values(values: exp.Values) -> exp.Select:
     )
     values.set("alias", alias)
     return exp.select("*").from_(values)
+
+
+def _check_shape(ast: exp.Expr) -> None:
+    """Caps on the structures later stages analyse recursively (LIMIT_EXCEEDED), and
+    constructs no stage supports (UNSUPPORTED_SQL). Iterative, so it runs before anything
+    that recurses over the tree."""
+    ctes = set_operations = blocks = 0
+    for node in ast.walk():
+        if isinstance(node, exp.CTE):
+            ctes += 1
+        elif isinstance(node, exp.SetOperation):
+            set_operations += 1
+        elif isinstance(node, (exp.Select, exp.Values)):
+            blocks += 1
+        elif isinstance(node, exp.Columns):
+            # DuckDB's COLUMNS(...) star expression: binding cannot see which columns it
+            # selects, so it is refused rather than run with guessed names and masks.
+            raise WardedError(
+                ErrorCode.UNSUPPORTED_SQL,
+                "COLUMNS(...) is not supported.",
+                hint="List the columns you want, or use * with EXCLUDE.",
+                details={"construct": "COLUMNS"},
+            )
+    for count, cap, what in (
+        (ctes, MAX_CTES, "common table expressions"),
+        (set_operations, MAX_SET_OPERATIONS, "set operations"),
+        (blocks, MAX_QUERY_BLOCKS, "query blocks"),
+    ):
+        if count > cap:
+            raise WardedError(
+                ErrorCode.LIMIT_EXCEEDED,
+                f"The query has {count} {what}; the limit is {cap}.",
+                hint="Split the work into several queries, or simplify it.",
+                details={"limit": what.replace(" ", "_"), "count": count, "max": cap},
+            )
 
 
 def _check_tree(ast: exp.Expr, sql: str) -> None:

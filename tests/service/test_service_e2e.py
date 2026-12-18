@@ -53,7 +53,11 @@ def test_listing_is_filtered_by_role(app: Warded) -> None:
 
 
 def test_describe_shows_masks_and_denials(app: Warded) -> None:
-    desc = app.describe_relation(as_("ana"), DescribeRelationRequest(name="customers"))
+    # Full address: for ana, "customers" also names the commerce model's dataset, and a
+    # short name with two visible matches is AMBIGUOUS_NAME (docs/DESIGN.md section 5.3).
+    desc = app.describe_relation(
+        as_("ana"), DescribeRelationRequest(name="shop.default.main.customers")
+    )
     access = {c.name: c.access for c in desc.columns}
     assert access["email"] == "masked"
     products = app.describe_relation(

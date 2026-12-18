@@ -13,7 +13,7 @@ from warded.connectors import create_connector
 from warded.errors import ErrorCode, WardedError
 from warded.interfaces import Connector
 
-pytestmark = [pytest.mark.postgres, pytest.mark.pending("WP-1")]
+pytestmark = pytest.mark.postgres
 
 
 def _pg(monkeypatch: pytest.MonkeyPatch) -> Connector:

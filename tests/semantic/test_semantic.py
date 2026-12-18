@@ -16,8 +16,6 @@ from warded.semantic import SemanticCompilerImpl, build_registry
 from warded.semantic.ossie import OSSIE_VERSION, export_ossie, import_ossie
 from warded.types import Address, FilterOp, NamespacePath, RelationKind, TimeGrain
 
-pytestmark = pytest.mark.pending("WP-3")
-
 
 def everything(_: NamespacePath) -> bool:
     return True
@@ -103,6 +101,7 @@ def test_compile_errors(
     assert exc.value.code is code
 
 
+@pytest.mark.pending("WP-3")
 def test_ossie_round_trip(demo_config: LoadedConfig) -> None:
     for loaded in demo_config.models:
         doc = export_ossie(loaded.model)
@@ -112,6 +111,7 @@ def test_ossie_round_trip(demo_config: LoadedConfig) -> None:
         assert isinstance(import_ossie(doc), SemanticModelFile)
 
 
+@pytest.mark.pending("WP-3")
 def test_glossary_search_ranks_synonyms(demo_config: LoadedConfig) -> None:
     index = build_index(FakeCatalog(), _registry(demo_config))
     hits = index.search("average order value", visible=everything, kinds=None, limit=5)

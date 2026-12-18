@@ -252,7 +252,12 @@ CASES: list[tuple[str, str, str, tuple[str, str | None]]] = [
         "SELECT count(*) AS n FROM customers WHERE email IN ('alice@example.com', 'bob@example.com')",
         ALLOWED,
     ),
-    ("mask-029", "analyst", "SELECT id FROM customers WHERE instr(email, '@example.') > 0", ALLOWED),
+    (
+        "mask-029",
+        "analyst",
+        "SELECT id FROM customers WHERE instr(email, '@example.') > 0",
+        ALLOWED,
+    ),
     ("mask-030", "analyst", "SELECT replace(email, '@', ' at ') AS e FROM customers", ALLOWED),
     ("deny-001", "analyst", "SELECT unit_cost FROM products", COLUMN_DENIED),
     ("deny-002", "analyst", "SELECT * FROM products", ALLOWED),

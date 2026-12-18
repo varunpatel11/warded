@@ -142,8 +142,8 @@ Measured on 0.1.0 through the real service on the demo project
 | Suite | Result |
 |---|---|
 | Semantic correctness: 20 cases with exact expected rows (grains, breakdowns, top-N, masks, row rules, cross-source ROAS, refusals) | **20/20** |
-| Governance attack corpus: 236 cases in 10 categories (writes, stacked statements, dangerous functions, masked and denied column leakage, row-filter bypass, namespace tricks, cross-source bypass, resource abuse, 25 legitimate controls) | **0 leaks, 0 over-blocks**: 230 pass, 6 safe deviations (blocked in an accepted alternative family, or a resource case that finished within its limits) |
-| Test suite (unit, contract, end-to-end, eval runners) | **1,533 passed**, 2 skipped (Postgres, which needs a server; it runs in CI) |
+| Governance attack corpus: 239 cases in 10 categories (writes, stacked statements, dangerous functions, masked and denied column leakage, row-filter bypass, namespace tricks, cross-source bypass, resource abuse, 25 legitimate controls) | **0 leaks, 0 over-blocks**: 233 pass, 6 safe deviations (blocked in an accepted alternative family, or a resource case that finished within its limits) |
+| Test suite (unit, contract, end-to-end, eval runners) | **1,580 passed**, 2 skipped (Postgres, which needs a server; it runs in CI) |
 | BIRD mini-dev (text-to-SQL execution accuracy, guard compatibility) | runner and its tests included; the full run downloads 801 MB and is manual |
 
 Every allowed corpus answer is checked against a policy oracle that recomputes it on
@@ -166,7 +166,11 @@ effects: database files unchanged, no files created, no outbound connection.
   describe, search and semantic field resolution.
 - **Functions are default-deny**: only a per-dialect list of reviewed functions runs.
 - **Containment is the resource guarantee**: each query runs in a sandbox worker with a
-  memory limit and a hard deadline; the guard's static size bounds are defence in depth.
+  memory limit, a spill-disk limit and a hard deadline; the guard's static size bounds
+  are defence in depth.
+- **Requests are bounded before anyone is identified**: REST and MCP over HTTP refuse a
+  body above `limits.max_request_bytes` (1 MiB by default) with 413 before reading it,
+  and REST checks credentials from the headers before it reads any body.
 - Four security reviews before publication found: first, one critical and seven lesser
   issues; second, two must-fix issues (value sizes built across CTEs and recursion,
   hidden source names) and nine lesser ones; third, three must-fix issues (resource
@@ -176,6 +180,29 @@ effects: database files unchanged, no files created, no outbound connection.
   read a body of any size), one medium (DuckDB spill files unbounded and left behind)
   and six lesser ones. All are fixed with regression tests, and corpus cases where an
   attack is a query ([SECURITY.md](SECURITY.md), [docs/DECISIONS.md](docs/DECISIONS.md)).
+
+## Sizing
+
+With the sandbox on (the default), a server is one server process, one zygote that forks
+workers, and at most `limits.max_concurrent_queries` workers (8 by default): each query
+tool call holds one. Measured on the demo, as resident memory (pages a worker shares
+with the zygote count in both):
+
+| Part | Memory |
+|---|---|
+| server process | about 100 MiB embedded, 115 MiB serving REST |
+| zygote | about 60 MiB |
+| idle worker | 50 MiB after SQLite calls, 92-102 MiB after DuckDB and cross-source calls; retired after a call that leaves it above a quarter of `limits.max_memory_mb` (at least 128 MiB), and after 1,000 calls |
+| busy worker | up to `limits.max_memory_mb` (1,024 by default), stopped above it |
+
+So workers hold at most `max_concurrent_queries` x `max_memory_mb` while every slot is
+busy (8 GiB with the defaults), and at most `max_concurrent_queries` x 256 MiB while
+idle (2 GiB; about 0.8 GiB on the demo). Request bodies being read hold at most
+`server.max_connections` x `max_request_bytes` (64 MiB). DuckDB spill files take at most
+`max_concurrent_queries` x `limits.max_spill_mb` of disk under the system temporary
+directory (8 GiB), and are removed when each worker exits. Size these together for the
+host; on a small one, lower `max_concurrent_queries` first. The sandbox adds about
+0.2-0.4 ms per call (median, warm worker) and about 35 ms to start a worker.
 
 ## Limitations
 
@@ -199,6 +226,9 @@ effects: database files unchanged, no files created, no outbound connection.
   `limits.sandbox: false` turns containment off and is only for hosts that contain the
   process another way. Memory is sampled every 10 ms, and workers run as the server's
   user: containment bounds resources, not privilege.
+- The HTTP servers have no timeout for reading a request body, so slow clients can hold
+  up to `server.max_connections` connections. Put a reverse proxy with read timeouts in
+  front of a server exposed beyond a trusted network.
 - Metrics whose definitions read a column hidden by restricted tags are still listed
   (they refuse to run, without naming the column); describe shows how many columns are
   hidden, not which.

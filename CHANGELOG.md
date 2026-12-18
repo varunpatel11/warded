@@ -37,6 +37,12 @@ First release, not yet tagged.
 - **Containment**: the query tools run in sandbox worker processes, forked from a
   preloaded helper; the server stops a worker above `limits.max_memory_mb` (default
   1,024 MB, Linux) or past the call's deadline, and the next call gets a fresh one.
+  DuckDB spills to disk only in workers, each into a private directory capped by
+  `limits.max_spill_mb` (default 1,024) and removed when the worker exits.
+- **HTTP limits**: REST and MCP over HTTP refuse a request body above
+  `limits.max_request_bytes` (default the larger of 1 MiB and 8 x `max_sql_chars`) with
+  413 before reading it; at most `server.max_connections` (default 64) connections are
+  served at once.
 - **Service and surfaces**: the `Warded` service (identity, one active role, limits,
   concurrency budgets, audit on every call); MCP over stdio and stateless Streamable
   HTTP with nine read-only tools; a REST API; a CLI (`warded check`, `ls`, `describe`,
@@ -44,7 +50,7 @@ First release, not yet tagged.
   `eval`).
 - **Demo**: a synthetic SQLite shop and DuckDB marketing database, two models, four
   personas and 20 semantic cases with exact expected rows.
-- **Evals**: the semantic runner (20/20), a 236-case guardrail attack corpus with a
+- **Evals**: the semantic runner (20/20), a 239-case guardrail attack corpus with a
   validator, side-effect checks and a per-role policy oracle (0 leaks, 0 over-blocks),
   and an optional BIRD mini-dev runner that measures execution accuracy and guard
   compatibility.
@@ -53,8 +59,8 @@ First release, not yet tagged.
 
 ### Security
 
-Fixed before release, after three independent reviews (details in
-[docs/DECISIONS.md](docs/DECISIONS.md) sections 4, 5 and 6):
+Fixed before release, after four rounds of security review (details in
+[docs/DECISIONS.md](docs/DECISIONS.md) sections 4, 5, 6 and 7):
 
 - Critical: a self-reference inside `WITH RECURSIVE` could reach DuckDB as an unbound
   table and be read ungoverned. CTEs are now bound by the strictest recursion rule and
@@ -99,3 +105,24 @@ Fixed before release, after three independent reviews (details in
   capped (LIMIT_EXCEEDED). `COLUMNS(...)` returned wrong columns in the federation engine
   and is refused (UNSUPPORTED_SQL). A short cursor key was stretched or accepted; keys
   under 32 bytes are now a configuration error.
+- REST read and parsed a request body of any size before it checked credentials: an
+  unauthenticated 300 MB body grew the server by 825 MB, and 750 MB killed it. A body
+  over `limits.max_request_bytes` is now refused with 413 before it is read, declared or
+  streamed, on REST and MCP over HTTP; REST checks credentials from the headers before
+  it reads any body; uvicorn runs with the h11 parser's 16 KiB header limit and a
+  connection cap.
+- DuckDB spilled beside the source database or in the working directory, up to 90% of
+  the free disk, and killed workers left their files behind. Spill files now live only
+  in each worker's private directory, within `limits.max_spill_mb`, removed once the
+  worker has exited however it stopped; if the server dies, the zygote removes them.
+- A lambda that ignores its element (`list_transform(..., x -> '<1,000 characters>')`,
+  or one returning a list under `flatten`) passed the size model; what a lambda adds is
+  now counted once per element.
+- A PIVOT statement used as a derived table ended in INTERNAL_ERROR; nested PIVOT and
+  UNPIVOT are refused (UNSUPPORTED_SQL), as is any SQL that fails an assertion inside
+  SQLGlot.
+- Idle workers could hold half of `max_memory_mb` each; they are now retired above a
+  quarter of it (at least 128 MiB) and after 1,000 calls. The deadline now starts when a
+  call arrives, and starting a worker counts against it under the memory watchdog. The
+  zygote stops when the last service using it closes. The package metadata names Linux
+  and macOS, not "OS Independent".

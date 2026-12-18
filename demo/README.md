@@ -355,7 +355,7 @@ stay open and answer only `{"status": "ok"}`.
 ```bash
 uv run pytest -m eval                                   # both suites through the service
 uv run warded eval semantic                             # 20/20
-uv run warded eval governance                           # 236 cases: 0 leaks, 0 over-blocks
+uv run warded eval governance                           # 239 cases: 0 leaks, 0 over-blocks
 ```
 
 See [../evals/README.md](../evals/README.md) for the suites, the measured results and

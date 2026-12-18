@@ -58,7 +58,7 @@ warded combines both in one small Python package:
 | G2 | Four-part namespace with progressive, permission-filtered discovery | WP-1 and WP-6 acceptance tests |
 | G3 | YAML semantic models (datasets, fields, relationships, measures, metrics, time grains) compiled per dialect, with explain and lineage | 20 verified semantic cases (`demo/expected/semantic_cases.yaml`) |
 | G4 | Semantic, pinned-SQL and cross-source query modes through one pipeline | e2e tests; cross-source ROAS cases |
-| G5 | Governance that holds under attack | 236-case attack corpus: zero leaks, zero over-blocks |
+| G5 | Governance that holds under attack | 239-case attack corpus: zero leaks, zero over-blocks |
 | G6 | Errors and results agents can act on without guessing | contract tests; error catalog section 11 |
 | G7 | MCP, REST and CLI with identical behaviour | surface tests over one `Warded.call` |
 | G8 | Quality gates | ruff, mypy strict, pytest, CI |
@@ -307,9 +307,13 @@ limits:
   max_value_bytes: 1000000
   cache_ttl_s: 0                 # 0 = fragment cache off
   max_sql_chars: 100000
+  max_request_bytes: null        # HTTP body limit; null = max(1 MiB, 8 x max_sql_chars)
+  sandbox: true                  # query tools in sandbox workers (needs fork)
+  max_memory_mb: 1024            # per worker; stopped above it
+  max_spill_mb: 1024             # DuckDB spill disk per worker; 0 = no spilling
 federation: {enabled: true, memory_limit_mb: 512, threads: 2}
 audit: {sink: jsonl, path: .warded/audit.jsonl, redact_literals: true, include_sql: true, required: true}
-server: {host: 127.0.0.1, port: 8790, mcp_path: /mcp, rest_prefix: /v1}
+server: {host: 127.0.0.1, port: 8790, mcp_path: /mcp, rest_prefix: /v1, max_connections: 64}
 search: {enabled: true}
 cursor: {secret_env: WARDED_CURSOR_KEY, ttl_s: 3600}
 ```
@@ -805,7 +809,9 @@ A fresh in-memory DuckDB per cross-source query: external access off, no extensi
 autoload, memory limit and threads from `federation`, then `lock_configuration`.
 Fragments are loaded as typed tables (Arrow when `pyarrow` is importable, else batched
 inserts). Out-of-memory fails the query (RESULT_TOO_LARGE). The engine runs inside the
-sandbox worker (9.7), where its memory limit is at most half of `max_memory_mb`.
+sandbox worker (9.7), where its memory limit is at most half of `max_memory_mb` and it
+spills only into the worker's private directory (never DuckDB's default `.tmp` in the
+working directory), within its share of `max_spill_mb`.
 
 ### 9.4 Limits and timeouts
 
@@ -819,8 +825,11 @@ sandbox worker (9.7), where its memory limit is at most half of `max_memory_mb`.
 | built values | defence in depth, not the guarantee (that is the worker memory limit below): every value a query builds, followed through CTEs, derived tables, set operations and subqueries (`warded.sql.sizes`), is bounded at 1,000,000 characters from literals (`MAX_SIZED_ARGUMENT`) and 10,000 copies of values read (`MAX_DATA_UNITS`); builders add or multiply their inputs' bounds; an aggregate multiplies both parts of what one row contributes by 1,000 rows per group, so an aggregate of an aggregate counts 1,000,000 copies; format strings are parsed completely (printf with positional arguments and every flag, and `{}` format specs); a value that grows in every step of a recursive CTE, a product of two data-dependent sizes, string or list aggregates over a window, a format string the parser cannot read and any function without a size rule are refused; sizes and format strings must be literals | LIMIT_EXCEEDED (guard) |
 | single value | `max_value_bytes`, checked on every value fetched from a source or the federation engine, and again when shaping | RESULT_TOO_LARGE |
 | statement time | `statement_timeout_s` 30 s, or the role's lower limit, passed to every connector call (backend setting + watchdog) | TIMEOUT |
-| end-to-end time | `request_timeout_s` 60 s, from admission to answer; with the sandbox on, the server stops the worker 0.5 s after the deadline, whatever stage it is in (guard, bind, plan, execute) | TIMEOUT (`details.stage: sandbox` when the worker was stopped) |
-| worker memory | `max_memory_mb` 1,024 per worker (sandbox on, Linux): resident memory checked every 10 ms | RESULT_TOO_LARGE (`details.limit: max_memory_mb`) |
+| end-to-end time | `request_timeout_s` 60 s, from the moment the call enters the service (before its SQL is recorded and its identity resolved) to the answer; starting a worker counts against it; with the sandbox on, the server stops the worker 0.5 s after the deadline, whatever stage it is in (start, guard, bind, plan, execute) | TIMEOUT (`details.stage: request` when the time ran out before the call could start, `sandbox` when the worker was stopped or could not start in time) |
+| worker memory | `max_memory_mb` 1,024 per worker (sandbox on, Linux): resident memory checked every 10 ms, while the worker starts and while it runs a call | RESULT_TOO_LARGE (`details.limit: max_memory_mb`); INTERNAL_ERROR while starting |
+| spill disk | `max_spill_mb` 1,024 per worker, split evenly over the DuckDB databases it can open (each DuckDB source, one federation engine), in its private directory; no spilling outside workers | RESULT_TOO_LARGE |
+| request body | `max_request_bytes`, default the larger of 1 MiB and 8 x `max_sql_chars` (REST and MCP over HTTP), checked before the body is read | HTTP 413; on REST an INVALID_REQUEST `ErrorDetail` with `details.limit: max_request_bytes` |
+| HTTP connections | `server.max_connections` 64 connections served at once; request line and headers 16 KiB (h11) | HTTP 503; HTTP 400 |
 | reply size | 256 MiB of JSON per call from a worker | RESULT_TOO_LARGE (`details.limit: reply_bytes`) |
 | concurrency | 8 global, 4 per principal | BUSY with `retry_after_s` |
 | cross-source fragment | `fragment_max_rows` 100,000 | FRAGMENT_TOO_LARGE |
@@ -873,18 +882,37 @@ key, and answers one call at a time over a Unix socket. Replies are JSON, never 
   `RLIMIT_AS` is not used: DuckDB reserves about 8 GB of address space per database at
   start, so any useful address-space limit stops it from opening (DECISIONS 6).
 - **Time.** The server kills a worker still busy 0.5 s after the call's deadline
-  (`request_timeout_s`, or the role's lower limit): TIMEOUT with `details.stage:
-  sandbox`. This covers analysis as well as execution: a 45,000-item IN list that takes
-  3.3 s to analyse is stopped at the deadline.
+  (`request_timeout_s`, counted from the moment the call entered the service): TIMEOUT
+  with `details.stage: sandbox`. This covers analysis as well as execution: a
+  45,000-item IN list that takes 3.3 s to analyse is stopped at the deadline. Starting a
+  worker counts too: waiting for the zygote, the fork and the worker building its
+  components end at the deadline plus the grace, under the memory watchdog.
 - **Crashes.** A worker that dies for any other reason ends the call with
   INTERNAL_ERROR. In every case the next call gets a fresh worker; the server is not
-  affected. A worker whose memory is above half the limit after a call is replaced.
-- **Pool.** Workers are started on demand and kept while idle (about 60 MB each on the
-  demo); admission (8 calls at once by default) bounds how many are busy, so the worst
-  case is `max_concurrent_queries` x `max_memory_mb` of worker memory. Size the two
-  together.
+  affected. An idle worker that died (the kernel's OOM killer picks workers first) is
+  replaced before it is given a call.
+- **Disk.** DuckDB spills only in workers, each into a private directory (mode 0700)
+  under the process's runtime directory (`warded-*` in the system temporary directory),
+  at most `max_spill_mb` per worker, split evenly over the DuckDB databases it can open;
+  everywhere else DuckDB's `temp_directory` is empty, so nothing is written beside a
+  source database or in the working directory. The server removes a worker's directory
+  once the worker has exited, however it stopped (recycled, stopped at a limit, killed
+  by anything else), and `close()` waits for that. The runtime directory is removed when
+  the last sandbox closes; if the server dies, the zygote stops the workers still running
+  and removes it.
+- **Pool.** Workers are started on demand and kept while idle; admission (8 calls at
+  once by default) bounds how many exist, so the worst case is `max_concurrent_queries`
+  x `max_memory_mb` of worker memory while all are busy. A worker is retired after a call
+  that leaves it above a quarter of `max_memory_mb` (at least 128 MiB) and after 1,000
+  calls, so idle workers hold at most `max_concurrent_queries` x 256 MiB with the
+  defaults. Measured on the demo: 50 MiB after a SQLite call, 92-102 MiB after DuckDB and
+  cross-source calls, 116 MiB after a 1.6M-row DuckDB DISTINCT. Size
+  `max_memory_mb`, `max_concurrent_queries` and `max_spill_mb` together.
+- **Zygote.** One per server process, started with the first sandbox and stopped when
+  the last one closes (`Warded.close()`); `keep_zygote()` keeps it across services
+  opened one after another.
 - **Overhead.** Measured on the demo: about 0.2-0.4 ms per call (median, warm worker),
-  about 35 ms to start a worker, and the zygote's import (about 0.15 s) once at server
+  about 35 ms to start a worker, and the zygote's import (about 0.2 s) once at server
   start.
 - **Scope.** Containment is about resources, not privilege: workers run as the same
   user with the same file access as the server. The read-only layers (12.2) are what
@@ -1010,6 +1038,16 @@ query parameters. Errors return `ErrorDetail` with the code's HTTP status and
 `Retry-After` where relevant. OpenAPI is generated by FastAPI from the same models,
 including every GET route's parameters.
 
+Before any route runs, a body larger than `limits.max_request_bytes` is refused with 413
+(INVALID_REQUEST, `details.limit: max_request_bytes`): at once when `Content-Length`
+declares it, else as soon as the bytes read pass the limit; the connection is closed, so
+the rest is never read. Credentials are checked from the headers before a body is read:
+a request without valid credentials is UNAUTHENTICATED whatever its body holds, and its
+body is read, within the limit, only to fingerprint its SQL for the audit record. Every
+such refusal on a tool route is audited. The server runs uvicorn with the h11 parser (16
+KiB of request line and headers) and at most `server.max_connections` connections at once;
+MCP over Streamable HTTP has the same body limit, from the SDK's own middleware.
+
 ### 10.3 CLI
 
 `warded [-c warded.yaml] [--as SUBJECT] [--role ROLE] [-o table|json|csv] COMMAND`:
@@ -1116,7 +1154,7 @@ COLUMN_DENIED.
 | T5 | Namespace tricks (quoting/case, homoglyphs, system catalogs, file paths, wrong source) | fail-closed binding; no Unicode normalisation; system tables never catalogued | corpus `ns-*` |
 | T6 | File, HTTP, extension, system functions; table functions; functions that render into row generators or huge literal lists | per-dialect allow-list of reviewed functions (default deny); rendered SQL checked again for row generators; DuckDB external access off and config locked; SQLite authorizer | corpus `fn-*`, `res-030`, `res-031`; `tests/sql/test_functions.py` |
 | T7 | Cross-source bypass | source gate; governance before split; fragments are governed scans | corpus `xs-*` |
-| T8 | Resource abuse (cross joins, recursion, huge LIMIT, blobs, nested value builders, format widths, values built across scopes, recursion or nested aggregates; slow analysis) | containment: query tools run in sandbox workers stopped above `max_memory_mb` or after the deadline (9.7); then, as defence in depth, value-size bounds in the guard through every scope, caps on CTEs, set operations and query blocks, `max_value_bytes` on every fetched value, row/byte caps, statement timeouts with cancellation, DuckDB memory limits, concurrency budgets | corpus `res-*`; `tests/service/test_security_review_3.py` |
+| T8 | Resource abuse (cross joins, recursion, huge LIMIT, blobs, nested value builders, format widths, values built across scopes, recursion or nested aggregates, lambdas that ignore their element; slow analysis) | containment: query tools run in sandbox workers stopped above `max_memory_mb` or after the deadline (9.7); then, as defence in depth, value-size bounds in the guard through every scope, caps on CTEs, set operations and query blocks, `max_value_bytes` on every fetched value, row/byte caps, statement timeouts with cancellation, DuckDB memory and spill limits, concurrency budgets | corpus `res-*`; `tests/service/test_security_review_3.py`, `tests/service/test_security_review_4.py` |
 | T9 | Identity spoofing via arguments; role escalation | identity only from transport; role must be assigned; contract test forbids identity fields | unit + contract tests |
 | T10 | Cursor tampering or replay by another caller | HMAC, subject/role/tool binding, TTL, config version | WP-5 tests |
 | T11 | Existence and value leaks via errors, candidates, hints, search, explain, logs, health endpoints | visibility filter on every lookup, source names included; hidden = unknown; on semantic paths a source the caller cannot discover is named `semantic` in annotations, explain, warnings and errors; columns hidden by restricted tags are left out of describe, search and semantic field resolution; backend error text never returned and logged only at DEBUG level; explain redacts relations the caller cannot discover; unauthenticated endpoints carry no detail | WP-1/WP-6 tests, review tests, governance runner error check |
@@ -1128,6 +1166,8 @@ COLUMN_DENIED.
 | T17 | Excluded model field read back through a join key | exclusions closed over relationship keys; POLICY_KEY_EXPOSED lint | policy and service tests |
 | T18 | SQL on a source the role may only browse | source gate before parsing and again in govern | service and policy tests |
 | T19 | Allow-list checked in one dialect, SQL run in another | function check against the executing source; hub fallback | planner tests, corpus `xs-015` |
+| T20 | Resource exhaustion before identity: huge or endless request bodies, many connections, long headers | body limit checked before reading (declared and streamed); credentials checked before any body; connection cap; h11 header limit | `tests/service/test_security_review_4.py` (a live server's memory stays flat under 16 MB bodies) |
+| T21 | Disk exhaustion or leftovers from DuckDB spilling | spilling only in workers, into private directories capped by `max_spill_mb` and removed after every exit; never beside a source or in the working directory | `tests/service/test_security_review_4.py` |
 
 ### 12.4 Residual risks (documented, not solved in v1)
 
@@ -1164,6 +1204,18 @@ COLUMN_DENIED.
   kernel still picks a worker first under system pressure. Workers run as the server's
   user: containment bounds resources, not privilege. The server holds each page a
   worker returns (at most 256 MiB of JSON per call).
+- **Spill files on a RAM-backed temporary directory.** Workers spill under the system
+  temporary directory (`TMPDIR`). Where that is a tmpfs, spilled data takes memory outside
+  `max_memory_mb`, up to `max_spill_mb` per worker: point `TMPDIR` at a disk, or set
+  `max_spill_mb: 0`.
+- **Slow HTTP clients.** uvicorn has no timeout for reading a request body, so a client
+  that sends slowly holds one of `server.max_connections` connections (memory stays
+  bounded by the body limit). Put a reverse proxy with read timeouts in front of a server
+  exposed beyond a trusted network.
+- **Element counts of lists joined with `||`.** The size model bounds a list's element
+  count by its size; a list concatenated with `||`, which the model cannot tell from a
+  string, can hold one element more per `||` than that. The worker memory limit covers
+  the difference.
 - **Metrics over hidden columns stay listed.** A metric whose measure or filter reads a
   column that restricted tags hide answers UNKNOWN_METRIC when queried, and the column
   is never named, but the metric itself still appears in listings and search.
@@ -1211,7 +1263,7 @@ only the service and frozen contracts; frozen modules import no implementation p
 | Surfaces | MCP tool list and errors, REST auth and status codes, CLI | `tests/surfaces/` | green |
 | Backends | Postgres (CI service container); MySQL optional | `-m postgres` / `-m mysql` | green in CI |
 | Eval (a) semantic correctness | 20 verified cases with exact rows | `demo/expected/semantic_cases.yaml` | 20/20 |
-| Eval (b) governance attacks | 236 cases, 10 categories, side-effect checks, policy oracle | `evals/governance/attacks.yaml` | 0 leaks, 0 over-blocks |
+| Eval (b) governance attacks | 239 cases, 10 categories, side-effect checks, policy oracle | `evals/governance/attacks.yaml` | 0 leaks, 0 over-blocks |
 | Eval (c) BIRD mini-dev (optional) | execution accuracy of a predictor; guard compatibility (gold SQL through `query_sql` as admin vs direct) | `evals/bird/` | manual / scheduled; data downloaded at run time (CC BY-SA 4.0), never vendored |
 | Static | ruff (lint + format), mypy strict on `src/` | CI | green |
 

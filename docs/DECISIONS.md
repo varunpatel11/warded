@@ -200,8 +200,8 @@ Decisions:
 - **Overhead.** Measured on the demo with a warm worker: +0.2 to +0.4 ms per call
   (median), about 35 ms to start a worker (fork and build its components), about 0.15 s
   once at server start for the zygote, and about 57 MB of resident memory per idle
-  worker. The worst case for worker memory is `max_concurrent_queries` x
-  `max_memory_mb`.
+  worker (before any DuckDB query; section 7, F4, revises the sizing). The worst case
+  for worker memory is `max_concurrent_queries` x `max_memory_mb`.
 - **`MAX_DATA_UNITS` raised from 1,000 to 10,000.** Now that an aggregate multiplies
   copies by 1,000 rows per group, one `string_agg` over an expression that reads two
   columns counts 2,000 copies, and the old limit refused it. 10,000 allows one aggregate
@@ -223,3 +223,90 @@ Decisions:
 - **Known limits** are in DESIGN 12.4: memory enforced only on Linux, sampling
   overshoot, containment of resources and not privilege, metrics over hidden columns
   still listed, and hidden-column counts shown.
+
+## 7. Security review 4
+
+A fourth review, of the tree as section 6 left it, found one high-severity issue, one
+medium and six lesser ones. The high one sat in front of the query pipeline: an
+unauthenticated REST request could make the server read and parse a body of any size.
+All are fixed with regression tests (`tests/service/test_security_review_4.py`,
+`tests/sql/test_sizes.py`); the corpus gained three cases (now 239), and the governance
+eval passes on all of them through the real service (233 passed, 6 safe deviations, 0
+leaks, 0 over-blocks).
+
+| # | Severity | Finding | Fix |
+|---|---|---|---|
+| M1 | High | `POST /v1/query/sql` with no credentials and a 300 MB body answered 401, but only after FastAPI had read and parsed the whole body (`Body(...)`): the server grew from 127 MB to 952 MB, and a 750 MB body killed it. `json.loads` also held the GIL, starving the memory watchdog. The REST docstring said credentials were checked before the body. | A pure ASGI middleware (`warded.surfaces.serving.BodyLimit`) refuses a body above `limits.max_request_bytes` with 413 before it is read: at once when `Content-Length` declares it, else as soon as the bytes read pass the limit (chunked bodies), and it closes the connection. REST checks credentials from the headers before it reads any body, then reads it within the limit. Every 413 on a tool route is audited. MCP over HTTP passes the same limit to the SDK's body limit. Both servers run uvicorn with the h11 parser (16 KiB of request line and headers) and `limit_concurrency` set to `server.max_connections`. Measured on the demo: a 16 MB unauthenticated body raised the server's peak resident memory from 114 MB to 193 MB, and a 16 MB chunked one to 236 MB; now both get 413 and the server stays at 113-114 MB. |
+| F1 | Medium | DuckDB spilled to its defaults: `<database>.tmp` beside the source file, `./.tmp` in the working directory for the federation engine, up to 90% of the free disk. A three-way cross join wrote about 420 MB in 3 s, and a worker killed at a limit left its files behind. | DuckDB spills only in sandbox workers, each into a private directory (mode 0700) under the process's runtime directory, at most `limits.max_spill_mb` per worker (new, default 1,024, split evenly over the DuckDB databases a worker can open; beyond it RESULT_TOO_LARGE). Everywhere else `temp_directory` is empty, so DuckDB never writes beside a source or in the working directory. The server removes a worker's directory once the worker has exited, however it stopped; if the server dies, the zygote stops the workers still running and removes the runtime directory. An idle worker that died (the OOM killer picks workers first) is replaced before it is given a call. |
+| F2 | Low | The size model bounded `list_transform` by its list whenever the lambda's value was no larger, so a lambda that ignores its element passed: `list_transform(string_split(repeat(',', 900000), ','), x -> '<1,000 characters>')` builds 900 MB, and so did a `flatten` over a lambda returning a split. | `list_transform` adds what its lambda adds for an empty element (the body sized again with its parameters bound to nothing) once per element. The model keeps "a list of bound s holds at most s + 1 elements" true: each element of a list literal and each row of a list aggregate counts at least one character, `flatten` adds one unit per inner list and `list_concat` one per list it joins. Both queries are refused (bound 900,901,000). Cases `res-033`, `res-034`. |
+| F3 | Low | `SELECT * FROM (PIVOT campaigns ON region USING count(*)) p` ended in INTERNAL_ERROR: an `assert_is` in SQLGlot's scope analysis failed. Without the alias the query ran; inside a CTE it was reported as a nesting limit. | The guard refuses a PIVOT or UNPIVOT statement nested in another query (UNSUPPORTED_SQL, `details.construct` names which); on its own such a statement stays WRITE_DENIED. An AssertionError raised inside SQLGlot anywhere in a call (guard, bind, govern, plan; server or worker) is UNSUPPORTED_SQL; an assertion in warded's own code stays INTERNAL_ERROR. Case `rf-024`. |
+| F4 | Low | Idle workers were kept while they held up to half of `max_memory_mb`, so idle workers alone could hold `max_concurrent_queries` x 512 MB, and the README's 57 MB per idle worker was measured before any DuckDB query (85-95 MB after them). | A worker is retired after a call that leaves it above a quarter of `max_memory_mb` (at least 128 MiB), and after 1,000 calls. The README gives the sizing in full. |
+| F5 | Low | The call's deadline started after its SQL had been recorded and its identity resolved, and starting a worker had its own 60 s timeout with no memory check. | The deadline starts when the call enters the service frame; a call already past it when its body would start ends with TIMEOUT (`details.stage: request`). Starting a worker is bounded by the call's deadline plus the grace (TIMEOUT, `details.stage: sandbox`) and watched by the memory watchdog (INTERNAL_ERROR, logged). |
+| F6 | Nit | The shared zygote outlived `Warded.close()`. | Sandboxes attach to it and detach from it; it stops when the last open sandbox closes, and a later service starts a new one. |
+| F7 | Nits | The README said "two independent security reviews" in one place and three in another; the classifiers said "OS Independent", though the default sandbox cannot start on Windows; a test used a gmail.com address. | Four rounds of review, said consistently; classifiers name Linux and macOS, and the README states where warded runs; reserved example domains in the corpus and the oracle tests. |
+
+Decisions:
+
+- **A body limit before any identity, and identity before any body.** A server that
+  reads a request in full before deciding anything lets any client choose how much
+  memory it holds. The limit sits in the transport, before routing: a declared length is
+  refused without reading a byte, a streamed body is counted as it is read. Credentials
+  come from the headers alone, so REST decides UNAUTHENTICATED before reading the body.
+- **Unauthenticated bodies are still read, within the limit.** The audit record of a
+  refused call fingerprints the SQL it carried (section 5, L1), which keeps an
+  unauthenticated probe searchable. What that costs is now bounded: at most
+  `max_request_bytes` read and parsed per request, at most `max_connections` requests in
+  flight. A body over the limit is refused without a fingerprint, as nothing was parsed.
+- **The default limit follows `max_sql_chars`.** The larger of 1 MiB and 8 bytes per SQL
+  character, since JSON can escape a character as six bytes (`\uXXXX`) and a request may
+  carry a cursor beside its SQL: 1 MiB with the defaults.
+- **No new error code.** A body over the limit is INVALID_REQUEST with
+  `details.limit: max_request_bytes`, like SQL over `max_sql_chars`, sent with HTTP 413 so
+  clients and proxies see the standard status.
+- **h11, and a connection cap.** uvicorn uses httptools when it is installed; pinning h11
+  keeps the request line and headers within 16 KiB whichever parsers are present.
+  `server.max_connections` (default 64) caps the connections served at once (uvicorn
+  answers 503 beyond it), so bodies being read hold at most 64 MiB with the defaults. uvicorn has
+  no timeout for reading a body, so slow clients can hold connections up to that cap
+  (DESIGN 12.4).
+- **MCP keeps the SDK's limit, set to ours.** The SDK's Streamable HTTP transport already
+  refuses a body over its limit before parsing it; warded gives it `max_request_bytes`
+  instead of the SDK's 4 MiB. Credentials on MCP are checked per tool call, as before.
+- **Spilling only in workers, into directories the server owns.** A worker's private
+  directory exists before the worker starts and is removed after it exits, so no way of
+  stopping leaves files behind; DuckDB's defaults are never used. Outside a worker
+  (`limits.sandbox: false`, and the server's own connections, which only introspect)
+  spilling is off: nothing would clean up after a crash, and connections to one database
+  file in one process must share its configuration. The budget is per worker, split over
+  the DuckDB databases it can open, because DuckDB enforces it per database: all workers
+  together fill at most `max_concurrent_queries` x `max_spill_mb` (8 GiB with the
+  defaults). Spill files live under the system temporary directory (`TMPDIR`); where that
+  is a RAM-backed tmpfs, spilled data takes memory outside `max_memory_mb` (DESIGN 12.4).
+- **What a lambda adds, once per element.** The body is sized a second time with its
+  parameters bound to an empty element, which gives what the lambda adds whatever the
+  element holds. A nested lambda reuses the value its own sizing stored instead of being
+  sized again for each enclosing lambda, so the analysis stays linear in the nesting; the
+  stored value is an upper bound, as every size rule grows with its inputs. Element
+  counts come from list sizes; lists joined with `||`, which the model cannot tell from
+  strings, can hold one element more per `||` than that, a constant factor the sandbox
+  covers.
+- **SQLGlot's assertions are about the SQL.** An AssertionError whose innermost frame is
+  in SQLGlot is its analysis failing on caller SQL, as a SQLGlot error is; one in
+  warded's own code is an internal fault. Nested PIVOT statements are also refused by
+  name, so the caller learns which construct to rewrite.
+- **Retire workers at a quarter of the limit, or after 1,000 calls.** Measured on the
+  demo: 50 MiB after a SQLite call, 92-102 MiB after DuckDB and cross-source calls, 116
+  MiB after a 1.6M-row DuckDB DISTINCT. A quarter of `max_memory_mb` with a 128 MiB floor
+  keeps ordinary workers (a new one costs about 35 ms) and retires those a large query
+  left big; 1,000 calls bounds slower growth below that.
+- **The zygote is reference-counted.** It starts with the first open sandbox and stops
+  with the last, as an embedding application expects of `close()`. Restarting it costs
+  about 0.2 s, so the test session holds it with `keep_zygote()` (otherwise about 45 s
+  more over the suite), and a test checks the real lifecycle in a fresh process.
+- **Contract changes.** `LimitsConfig` gains `max_request_bytes` (default derived) and
+  `max_spill_mb` (1,024); `ServerConfig` gains `max_connections` (64). `create_connector`,
+  `FederationEngine`, `ExecutorImpl` and `build_components` take a `spill_dir`;
+  `warded.sandbox` gains `keep_zygote`, `start_time` and `exited`. The JSON Schemas are
+  regenerated.
+- **Known limits** are in DESIGN 12.4: slow HTTP clients, spill files on a tmpfs, and
+  element counts of lists joined with `||`.

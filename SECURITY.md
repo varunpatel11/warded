@@ -38,15 +38,23 @@ project: expect a reply within a week, and a fix or a documented limitation afte
   (every other function is FUNCTION_DENIED), literal limits, and at most 100 CTEs, 200
   set operations and 256 query blocks. The rendered backend SQL is parsed again and
   refused if it holds a row generator or table function.
+- **Requests are bounded before anyone is identified.** REST and MCP over HTTP refuse a
+  request body above `limits.max_request_bytes` (default 1 MiB) with 413 before reading
+  it, and stop reading a streamed body at the limit. REST checks credentials from the
+  headers before it reads any body. At most `server.max_connections` (64) connections
+  are served at once, and a request line with its headers is limited to 16 KiB.
 - **Containment is the resource guarantee.** The three tools that take a caller's query
   (`query_sql`, `query_semantic`, `explain_query`) run in sandbox worker processes, from
   the guard to the shaped result. The server kills a worker whose resident memory passes
   `limits.max_memory_mb` (default 1,024; RESULT_TOO_LARGE) or that is still busy 0.5 s
-  after the call's deadline (`request_timeout_s`; TIMEOUT), and the next call gets a
-  fresh worker. DuckDB is capped at half of `max_memory_mb` inside workers. The memory
+  after the call's deadline (`request_timeout_s`, counted from the moment the call
+  arrives, worker start included; TIMEOUT), and the next call gets a fresh worker.
+  DuckDB is capped at half of `max_memory_mb` inside workers, and spills to disk only
+  there: into a private directory per worker, at most `limits.max_spill_mb` (default
+  1,024) per worker, removed once the worker has exited however it stopped. The memory
   limit needs Linux (`/proc`); on macOS only the deadline is enforced, and platforms
-  without `fork` must turn the sandbox off and contain the process another way.
-  Containment bounds resources, not privilege: workers run as the server's user.
+  without `fork` (Windows) must turn the sandbox off and contain the process another
+  way. Containment bounds resources, not privilege: workers run as the server's user.
 - **Static resource checks are defence in depth.** The guard bounds every value a query
   builds through every CTE, subquery, aggregate and recursion, parses format strings
   completely, and refuses what it cannot bound. It refuses most runaway queries before
@@ -64,7 +72,8 @@ project: expect a reply within a week, and a fix or a documented limitation afte
   console: turn debug on only where whoever reads it may see every value.
 - **Every tool call is audited**, refused ones included, and calls whose worker was
   killed; on REST that covers a request without credentials, with a wrong token, with a
-  body that is not a JSON object or with an unknown argument. Refused SQL is recorded
+  body over the size limit, with a body that is not a JSON object or with an unknown
+  argument. Refused SQL is recorded
   from its tokens (fingerprint, literal-redacted text, the names it wrote). Records
   never hold result rows or credentials. Requests that reach no tool (unknown paths,
   `/healthz`, `/readyz`, the OpenAPI document) are not audited.
@@ -73,17 +82,20 @@ project: expect a reply within a week, and a fix or a documented limitation afte
 
 ## How it is tested
 
-- A 236-case attack corpus ([evals/governance](evals/governance/README.md)): writes and
+- A 239-case attack corpus ([evals/governance](evals/governance/README.md)): writes and
   DDL, stacked statements, dangerous functions, masked and denied column leakage, row
   filter bypasses, namespace tricks, cross-source bypasses, resource abuse, and 25
   legitimate controls that must not be blocked. It runs against the real service with
   side-effect checks (database unchanged, no outbound connection) and a policy oracle
   that recomputes every allowed answer on independently masked and filtered data.
-  Current result: 236 cases, 230 passed, 6 safe deviations, 0 leaks, 0 over-blocks
+  Current result: 239 cases, 233 passed, 6 safe deviations, 0 leaks, 0 over-blocks
   (see the README).
-- Unit, contract and end-to-end tests (about 1,500) with mypy strict, including the
+- Unit, contract and end-to-end tests (about 1,600) with mypy strict, including the
   containment tests: a query that outgrows a 256 MB worker returns RESULT_TOO_LARGE and
-  the next call succeeds; an analysis that outlasts a 0.5 s deadline returns TIMEOUT.
+  the next call succeeds; an analysis that outlasts a 0.5 s deadline returns TIMEOUT; a
+  spilling query stays in its worker's directory and under its cap, and a killed worker
+  or server leaves no spill files; a live server answers a 16 MB unauthenticated body
+  (declared or chunked) with 413 while its resident memory stays flat.
 
 ## Review history
 
@@ -92,6 +104,7 @@ project: expect a reply within a week, and a fix or a documented limitation afte
 | 2026-12 | Independent review of the SQL toolkit, policy engine and planner before 0.1.0 | 1 critical (recursive-CTE self-shadowing), 2 medium, 5 low; all fixed in 0.1.0 with regression tests and corpus cases. Details: [docs/DECISIONS.md](docs/DECISIONS.md) section 4. |
 | 2026-12 | Second independent review of the whole tree before publication | 2 must-fix (value sizes built across CTEs, derived tables and recursion; source names confirmed to callers who could not discover them), 2 low, 7 notes; all fixed with regression tests and corpus cases. Details: [docs/DECISIONS.md](docs/DECISIONS.md) section 5. |
 | 2026-12 | Third independent review before publication | 3 must-fix (resource exhaustion past the static checks, again; default-allow typed functions; size model bugs), 2 high (hidden source names on semantic paths; restricted columns discoverable), 3 low, 1 note. Fixed at the root: containment in sandbox workers, a default-deny function allow-list, and the size model as defence in depth; regression tests and corpus cases. Details: [docs/DECISIONS.md](docs/DECISIONS.md) section 6. |
+| 2026-12 | Fourth review before publication | 1 high (an unauthenticated REST request body was read and parsed in full before credentials were checked), 1 medium (DuckDB spill files unbounded, and left behind by killed workers), 4 low (a lambda size model gap, an internal error on nested PIVOT, idle worker memory, the deadline's start), 2 nits (the zygote's lifetime; wording and package metadata). All fixed with regression tests and corpus cases. Details: [docs/DECISIONS.md](docs/DECISIONS.md) section 7. |
 
 ## Known limits
 
@@ -100,5 +113,7 @@ pseudonymous `hash` masks, timing side channels, prompt injection carried in dat
 values, opaque backend views, index-ordered results on networked backends, foreign keys
 in raw SQL (lint-reported, not closed automatically), resource limits proven at demo
 scale, static size bounds that are best-effort, containment limits (memory enforced on
-Linux only, sampled every 10 ms, resources not privilege), metrics over hidden columns
-still listed, and hidden-column counts shown.
+Linux only, sampled every 10 ms, resources not privilege), spill files on a RAM-backed
+temporary directory, slow HTTP clients holding connections (no body read timeout: put a
+reverse proxy in front of an exposed server), metrics over hidden columns still listed,
+and hidden-column counts shown.

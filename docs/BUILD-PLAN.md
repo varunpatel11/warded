@@ -24,8 +24,8 @@ are in [DECISIONS.md](DECISIONS.md).
 4. **Acceptance tests first.** Each package started from acceptance tests that were
    written with the contracts and marked pending until the package made them pass.
 5. **Integration.** The packages were merged in dependency order, the service wired
-   (section 4) and the gates of section 5 run; then two independent security reviews
-   followed ([DECISIONS.md](DECISIONS.md) sections 4 and 5).
+   (section 4) and the gates of section 5 run; then four rounds of security review
+   followed, each with its fixes ([DECISIONS.md](DECISIONS.md) sections 4 to 7).
 
 ## 2. Packages
 

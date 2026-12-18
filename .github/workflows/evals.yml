@@ -1,0 +1,76 @@
+name: evals
+
+# Optional BIRD mini-dev run (docs/BUILD-PLAN.md section 9). Manual only: the dataset is
+# ~801 MB, licensed CC BY-SA 4.0, downloaded at run time and never committed. The semantic
+# suite and the attack corpus run in ci.yml on every change (pytest -m eval).
+
+on:
+  workflow_dispatch:
+    inputs:
+      predictor:
+        description: "module:function predictor (default: the gold-SQL oracle self-test)"
+        default: baseline_predictors:oracle_predict
+      executor:
+        description: "sqlite (raw) or warded (through query_sql, with guard compatibility)"
+        type: choice
+        options: [warded, sqlite]
+        default: warded
+      limit:
+        description: "Evaluate only the first N questions (empty: all 500)"
+        default: "100"
+      questions:
+        description: "Question set"
+        type: choice
+        options: [minidev-2024, hf-2026]
+        default: minidev-2024
+
+permissions:
+  contents: read
+
+concurrency:
+  group: evals-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bird:
+    name: BIRD mini-dev (${{ inputs.executor }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      BIRD_CACHE_DIR: ${{ github.workspace }}/.cache/warded/bird-minidev
+      ORACLE: ${{ inputs.predictor == 'baseline_predictors:oracle_predict' && '1' || '' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+        with:
+          enable-cache: true
+          python-version: "3.12"
+      - run: uv sync --locked
+      - name: Cache the BIRD download
+        uses: actions/cache@v5
+        with:
+          path: ${{ env.BIRD_CACHE_DIR }}
+          key: bird-minidev-7beb6dab11e65f0fde563e644a1ea319
+      - name: Download (verified, idempotent)
+        working-directory: evals/bird
+        run: uv run python bird_runner.py download
+      - name: Run
+        working-directory: evals/bird
+        env:
+          PREDICTOR: ${{ inputs.predictor }}
+          EXECUTOR: ${{ inputs.executor }}
+          LIMIT: ${{ inputs.limit }}
+          QUESTIONS: ${{ inputs.questions }}
+        run: |
+          args=(run --predictor "$PREDICTOR" --executor "$EXECUTOR" --questions "$QUESTIONS"
+                --out-dir "$GITHUB_WORKSPACE/reports" --name bird)
+          if [ -n "$LIMIT" ]; then args+=(--limit "$LIMIT"); fi
+          uv run python bird_runner.py "${args[@]}"
+          cat "$GITHUB_WORKSPACE/reports/bird.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload the report (contains BIRD questions and SQL: CC BY-SA 4.0, attribute BIRD)
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: bird-report
+          path: reports/
+          if-no-files-found: ignore

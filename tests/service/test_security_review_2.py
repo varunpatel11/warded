@@ -3,6 +3,8 @@ project. The decisions behind each fix are in docs/DECISIONS.md section 5."""
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import shutil
 from collections.abc import Callable, Iterator
@@ -319,16 +321,18 @@ SQL_WITH_LITERAL = {"sql": "SELECT email FROM customers WHERE name = 'Jane'", "s
 
 
 @pytest.mark.parametrize(
-    ("headers", "body", "status", "code", "subject", "fingerprinted"),
+    ("headers", "body", "status", "code", "subject", "fingerprint"),
     [
-        ({}, SQL_WITH_LITERAL, 401, "UNAUTHENTICATED", None, True),
+        # Security review 5 (N1): a body without valid credentials is never parsed or
+        # tokenized, only hashed as it is read; nor is a body that is not a JSON object.
+        ({}, SQL_WITH_LITERAL, 401, "UNAUTHENTICATED", None, "body"),
         (
             {"Authorization": "Bearer nope"},
             SQL_WITH_LITERAL,
             401,
             "UNAUTHENTICATED",
             None,
-            True,
+            "body",
         ),
         (
             {"Authorization": f"Bearer {DEMO_TOKENS['ana']}"},
@@ -336,7 +340,7 @@ SQL_WITH_LITERAL = {"sql": "SELECT email FROM customers WHERE name = 'Jane'", "s
             400,
             "INVALID_REQUEST",
             "ana",
-            True,
+            "tokens",
         ),
         (
             {"Authorization": f"Bearer {DEMO_TOKENS['ana']}"},
@@ -344,9 +348,9 @@ SQL_WITH_LITERAL = {"sql": "SELECT email FROM customers WHERE name = 'Jane'", "s
             400,
             "INVALID_REQUEST",
             "ana",
-            False,
+            "body",
         ),
-        ({}, b"{not json", 401, "UNAUTHENTICATED", None, False),
+        ({}, b"{not json", 401, "UNAUTHENTICATED", None, "body"),
     ],
 )
 def test_l1_every_rest_refusal_is_audited(
@@ -356,30 +360,27 @@ def test_l1_every_rest_refusal_is_audited(
     status: int,
     code: str,
     subject: str | None,
-    fingerprinted: bool,
+    fingerprint: str,
 ) -> None:
     app, sink = make_app()
     client = _client(app)
-    if isinstance(body, bytes):
-        response = client.post(
-            "/v1/query/sql",
-            content=body,
-            headers={**headers, "Content-Type": "application/json"},
-        )
-    else:
-        response = client.post("/v1/query/sql", json=body, headers=headers)
+    raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+    response = client.post(
+        "/v1/query/sql", content=raw, headers={**headers, "Content-Type": "application/json"}
+    )
     assert (response.status_code, response.json()["code"]) == (status, code)
     (event,) = sink.events
     assert (event.tool, event.surface, event.error_code) == ("query_sql", "rest", code)
     assert response.json()["query_id"] == event.query_id
     assert (event.principal.subject if event.principal else None) == subject
-    if fingerprinted:
+    if fingerprint == "tokens":
         assert event.sql_fingerprint is not None
         assert event.sql_fingerprint.startswith("sha256-tokens:")
         assert event.sql is not None and "Jane" not in event.sql  # literals stay redacted
         assert event.objects == ["customers"]
     else:
-        assert event.sql_fingerprint is None
+        assert event.sql_fingerprint == "sha256-body:" + hashlib.sha256(raw).hexdigest()
+        assert event.sql is None and event.objects == []
 
 
 # =========================================================================== N4

@@ -33,7 +33,7 @@ from warded.errors import ErrorCode, WardedError
 from warded.ir import Plan, RawResult
 from warded.service import Warded
 from warded.surfaces import cli
-from warded.surfaces.mcp_server import TOOL_ANNOTATIONS, build_mcp_server
+from warded.surfaces.mcp_server import TOOL_ANNOTATIONS, build_http_app, build_mcp_server
 from warded.surfaces.rest import create_app
 from warded.types import AuthMethod, Surface
 
@@ -139,6 +139,8 @@ def test_mcp_internal_errors_use_the_protocol_error_channel(
 def test_mcp_streamable_http_reads_the_bearer_token_per_request(demo_app: DemoApp) -> None:
     app, sink = demo_app
     server = build_mcp_server(app)
+    # The SDK's own application, without the gate build_http_app puts in front of it: each
+    # tool call still resolves the caller's token itself.
     http = server.streamable_http_app(
         streamable_http_path="/mcp", json_response=True, stateless_http=True
     )
@@ -163,6 +165,33 @@ def test_mcp_streamable_http_reads_the_bearer_token_per_request(demo_app: DemoAp
     ok = sink.events[0]
     assert ok.surface is Surface.MCP and ok.principal is not None
     assert ok.principal.auth_method is AuthMethod.STATIC_TOKEN
+
+
+def test_mcp_http_gate_admits_the_trusted_proxy_identity(make_demo_app: MakeDemoApp) -> None:
+    proxy = TrustedHeaderConfig(
+        enabled=True, subject_header="X-Forwarded-User", shared_secret_env="WARDED_PROXY_SECRET"
+    )
+    app, sink = make_demo_app(
+        environ={"WARDED_PROXY_SECRET": "s3cret"}, identity={"trusted_header": proxy}
+    )
+    headers = {
+        "Accept": "application/json, text/event-stream",
+        "MCP-Protocol-Version": "2025-11-25",
+        "X-Forwarded-User": "mo",
+    }
+    call = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "whoami", "arguments": {}},
+    }
+    with TestClient(build_http_app(app), base_url="http://127.0.0.1:8790") as client:
+        me = client.post("/mcp", json=call, headers={**headers, "X-Warded-Proxy-Secret": "s3cret"})
+        forged = client.post("/mcp", json=call, headers={**headers, "X-Warded-Proxy-Secret": "x"})
+    assert me.status_code == 200
+    assert me.json()["result"]["structuredContent"]["auth_method"] == AuthMethod.TRUSTED_HEADER
+    assert forged.status_code == 401 and forged.json()["error"]["data"]["code"] == "UNAUTHENTICATED"
+    assert [e.tool for e in sink.events] == ["whoami", "/mcp"]
 
 
 def test_mcp_http_identity_comes_from_headers() -> None:

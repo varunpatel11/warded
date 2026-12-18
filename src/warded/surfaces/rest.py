@@ -20,7 +20,9 @@ GET      /healthz, /readyz           liveness, readiness (no auth)
 
 Identity: ``Authorization: Bearer <token>`` (or the trusted header). Errors: the
 ``ErrorDetail`` body with ``ErrorSpec.http_status``; ``Retry-After`` for BUSY and
-SOURCE_UNAVAILABLE. Endpoints are sync ``def`` so FastAPI runs them in its threadpool.
+SOURCE_UNAVAILABLE. GET endpoints are sync ``def``, so FastAPI runs them in its
+threadpool; POST endpoints read the body on the event loop and run the service in the
+threadpool.
 
 Arguments are validated by ``Warded.call`` against the contract models (not by FastAPI),
 so a bad argument is the same INVALID_REQUEST ``ErrorDetail`` as on MCP and the CLI.
@@ -30,19 +32,25 @@ contract model's. GET tools take the fields of their request model as query para
 repeated, every other parameter takes its last value, and an unknown parameter is
 INVALID_REQUEST like any unknown argument.
 
-Request bodies (security review 4, M1): ``BodyLimit`` (``warded.surfaces.serving``)
-refuses a body larger than ``limits.max_request_bytes`` with 413 before it is read, at
-once when ``Content-Length`` declares it and otherwise as soon as the bytes read pass the
-limit, and closes the connection. Credentials are checked from the headers before the
-body is read: a request without credentials, or with credentials that do not resolve,
-is UNAUTHENTICATED whatever its body holds. Its body is still read, never past the
-limit, only to fingerprint the SQL it carried for the audit record.
+Requests (security reviews 4 and 5; ``warded.surfaces.serving``): ``BodyLimit`` refuses
+a body larger than ``limits.max_request_bytes`` with 413 before it is read, and closes
+the connection.
+Credentials are checked from the headers before the body is read: a request without
+credentials, or with credentials that do not resolve, is UNAUTHENTICATED whatever its
+body holds, and its body is never parsed or tokenized. It is read in chunks, never past
+the limit, only to hash it for the audit record (``sha256-body:``). A known caller's
+body is counted before it is parsed (``json_values``): more than
+``limits.max_request_values`` values is INVALID_REQUEST. Bodies are parsed as UTF-8 only
+(RFC 8259), on the event loop: ``json.loads`` holds the GIL however it is called, the
+event loop parses one body at a time, and the count bounds each parse.
 
 Every request that reaches a tool route is audited, including those refused before the
 service runs: a body over the limit (INVALID_REQUEST with HTTP 413 and
-``details.limit = "max_request_bytes"``; no SQL fingerprint, as nothing was parsed), no
-or unknown credentials (UNAUTHENTICATED; the SQL fingerprinted when the body was a JSON
-object) and a body that is not a JSON object (INVALID_REQUEST).
+``details.limit = "max_request_bytes"``; no fingerprint, as the body was not read), no
+or unknown credentials (UNAUTHENTICATED), a body that is not a JSON object or holds too
+many values (INVALID_REQUEST). A body that was read but
+not parsed is fingerprinted from its bytes (``sha256-body:``); a GET request's query
+parameters are not read at all when its credentials are refused.
 
 ``/healthz`` and ``/readyz`` need no identity, so they answer only whether the service is
 up: no source names, statuses or config version. Authenticated callers see the sources
@@ -62,23 +70,34 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import Headers
+from starlette.requests import ClientDisconnect
 from starlette.routing import Match
 from starlette.types import Scope
 
+from warded.config.models import LimitsConfig
 from warded.context import Credentials
 from warded.contracts import TOOL_MODELS
 from warded.errors import ErrorCode, ErrorDetail, WardedError
 from warded.service import Warded
-from warded.surfaces.serving import BodyLimit, BodyTooLargeError
+from warded.surfaces.serving import (
+    BodyLimit,
+    admitted,
+    body_digest,
+    body_fingerprint,
+    credentials,
+    json_values,
+    too_many_values,
+)
 from warded.types import Surface
 
 __all__ = ["create_app"]
 
 logger = logging.getLogger("warded.rest")
 
-_PROXY_SECRET_HEADER = "x-warded-proxy-secret"  # noqa: S105 - a header name, not a secret
 _RETRY_CODES = frozenset({ErrorCode.BUSY, ErrorCode.SOURCE_UNAVAILABLE})
-_DEFAULT_BODY_LIMIT = 1 << 20  # an app without a configuration (tests, embedding)
+_DEFAULTS = LimitsConfig()  # an app without a configuration (tests, embedding)
+_UTF8 = frozenset({"utf-8", "utf-8-sig"})
 
 
 def _prefix(app: Warded, prefix: str | None) -> str:
@@ -89,39 +108,39 @@ def _prefix(app: Warded, prefix: str | None) -> str:
     return "" if prefix == "/" else prefix
 
 
-def _body_limit(app: Warded) -> int:
+def _limits(app: Warded) -> LimitsConfig:
     config = getattr(app, "config", None)
-    return config.project.limits.request_body_limit if config is not None else _DEFAULT_BODY_LIMIT
-
-
-def _too_large(limit: int) -> WardedError:
-    return WardedError(
-        ErrorCode.INVALID_REQUEST,
-        f"The request body is larger than {limit} bytes (limits.max_request_bytes).",
-        hint="Send shorter SQL or fewer filters; page with next_cursor instead of raising limits.",
-        details={"limit": "max_request_bytes", "max_request_bytes": limit},
-    )
+    return config.project.limits if config is not None else _DEFAULTS
 
 
 def _not_an_object() -> WardedError:
     return WardedError(ErrorCode.INVALID_REQUEST, "The request body must be a JSON object.")
 
 
-def _json_object(raw: bytes, content_type: str | None) -> dict[str, Any] | None:
-    """The body as a JSON object, or None when it is not one. As FastAPI reads bodies:
-    JSON when no content type is given or it is ``application/json`` or
-    ``application/*+json``."""
+def _json_arguments(raw: bytes, content_type: str | None, max_values: int) -> dict[str, Any]:
+    """The body as a JSON object; INVALID_REQUEST when it is not one or holds more than
+    ``max_values`` values. As FastAPI reads bodies: JSON when no content type is given or
+    it is ``application/json`` or ``application/*+json``. The body is counted before it is
+    parsed, and parsed only as UTF-8, the encoding ``json_values`` reads (``json.loads``
+    would also decode UTF-16 and UTF-32)."""
     if content_type:
         media = content_type.split(";", 1)[0].strip().lower()
         if media != "application/json" and not (
             media.startswith("application/") and media.endswith("+json")
         ):
-            return None
+            raise _not_an_object()
+    if json_values(raw, max_values) > max_values:
+        raise too_many_values(max_values)
+    encoding = json.detect_encoding(raw)
+    if encoding not in _UTF8:
+        raise _not_an_object()
     try:
-        value = json.loads(raw)
-    except (ValueError, RecursionError):  # not JSON, not text, or nested past the parser
-        return None
-    return value if isinstance(value, dict) else None
+        value = json.loads(raw.decode(encoding, "surrogatepass"))
+    except (ValueError, RecursionError):  # not JSON, not UTF-8, or nested past the parser
+        raise _not_an_object() from None
+    if not isinstance(value, dict):
+        raise _not_an_object()
+    return value
 
 
 def _error_response(detail: ErrorDetail, status: int) -> JSONResponse:
@@ -137,17 +156,9 @@ def _warded_error_response(error: WardedError) -> JSONResponse:
     return _error_response(error.to_detail(), error.http_status)
 
 
-def _credentials(request: Request) -> tuple[Credentials, WardedError | None]:
+def _credentials(headers: Headers) -> tuple[Credentials, WardedError | None]:
     """The request's credentials, and the refusal when it carries none at all."""
-    headers = {k.lower(): v for k, v in request.headers.items()}
-    auth = headers.pop("authorization", None)
-    bearer = auth[7:].strip() or None if auth and auth[:7].lower() == "bearer " else None
-    credentials = Credentials(surface=Surface.REST, bearer_token=bearer, headers=headers)
-    if bearer is None and _PROXY_SECRET_HEADER not in headers:
-        return credentials, WardedError(
-            ErrorCode.UNAUTHENTICATED, "Send 'Authorization: Bearer <token>' with every request."
-        )
-    return credentials, None
+    return credentials(headers, Surface.REST)
 
 
 def _is_list(schema: dict[str, Any]) -> bool:
@@ -222,7 +233,8 @@ def create_app(app: Warded, *, prefix: str | None = None) -> FastAPI:
         version="1",
     )
     base = _prefix(app, prefix)
-    max_bytes = _body_limit(app)
+    limits = _limits(app)
+    max_bytes, max_values = limits.request_body_limit, limits.max_request_values
 
     @api.exception_handler(WardedError)
     async def _on_warded_error(request: Request, exc: WardedError) -> JSONResponse:
@@ -230,30 +242,29 @@ def create_app(app: Warded, *, prefix: str | None = None) -> FastAPI:
 
     def refuse(
         tool: str,
-        credentials: Credentials,
+        found: Credentials,
         error: WardedError,
         arguments: dict[str, Any] | None = None,
+        fingerprint: str | None = None,
     ) -> JSONResponse:
         """Audit a refusal made before the service ran, then answer with it."""
         try:
-            app.refuse(tool, credentials, error, arguments)
+            app.refuse(tool, found, error, arguments, fingerprint=fingerprint)
         except WardedError as refused:
             error = refused  # now carries the query id of its audit record
         return _warded_error_response(error)
 
-    def refuse_too_large(tool: str | None, credentials: Credentials) -> JSONResponse:
-        """413 for a body over the limit, audited when the request was for a tool. The
-        connection is closed, so the rest of the body is never read."""
-        error = _too_large(max_bytes)
+    def refuse_at_transport(
+        tool: str | None, found: Credentials, error: WardedError, status: int
+    ) -> JSONResponse:
+        """413 from ``BodyLimit``, audited when the request was for a tool."""
         if tool is not None:
             try:
-                app.refuse(tool, credentials, error)
+                app.refuse(tool, found, error)
             except WardedError as refused:
                 error = refused  # carries the query id (or INTERNAL_ERROR: audit failed)
-        status = 413 if error.code is ErrorCode.INVALID_REQUEST else error.http_status
-        response = _error_response(error.to_detail(), status)
-        response.headers["Connection"] = "close"
-        return response
+        status = status if error.code is ErrorCode.INVALID_REQUEST else error.http_status
+        return _error_response(error.to_detail(), status)
 
     def tool_of(scope: Scope) -> str | None:
         """The tool a request is for, before routing (the body limit runs first)."""
@@ -264,33 +275,18 @@ def create_app(app: Warded, *, prefix: str | None = None) -> FastAPI:
                 return name if name in TOOL_MODELS else None
         return None
 
-    async def body_refusal(scope: Scope) -> Response:
-        credentials, _ = _credentials(Request(scope))
-        return await run_in_threadpool(refuse_too_large, tool_of(scope), credentials)
+    async def transport_refusal(scope: Scope, error: WardedError, status: int) -> Response:
+        found, _ = _credentials(Headers(scope=scope))
+        return await run_in_threadpool(refuse_at_transport, tool_of(scope), found, error, status)
 
-    api.add_middleware(BodyLimit, max_bytes=max_bytes, refusal=body_refusal)
+    api.add_middleware(BodyLimit, max_bytes=max_bytes, refusal=transport_refusal)
 
     @api.exception_handler(RequestValidationError)
     async def _on_bad_body(request: Request, exc: RequestValidationError) -> JSONResponse:
         route = request.scope.get("route")
         tool = str(getattr(route, "name", "") or request.url.path)
-        credentials, missing = _credentials(request)
-        return await run_in_threadpool(refuse, tool, credentials, missing or _not_an_object())
-
-    def admitted(credentials: Credentials, missing: WardedError | None) -> WardedError | None:
-        """None when the credentials resolve to a principal, else the refusal: decided
-        from the headers alone, before any body is read."""
-        if missing is not None:
-            return missing
-        try:
-            app.authenticate(credentials)
-        except WardedError as exc:
-            return exc
-        except Exception as exc:
-            logger.error("identity resolution failed: %s", type(exc).__name__)
-            logger.debug("identity resolution failed", exc_info=exc)
-            return WardedError(ErrorCode.INTERNAL_ERROR)
-        return None
+        found, missing = _credentials(request.headers)
+        return await run_in_threadpool(refuse, tool, found, missing or _not_an_object())
 
     def run(tool: str, credentials: Credentials, arguments: dict[str, Any]) -> Response:
         try:
@@ -311,12 +307,11 @@ def create_app(app: Warded, *, prefix: str | None = None) -> FastAPI:
         path_fields = frozenset({"name"} if "{name" in path else set())
 
         def endpoint(request: Request) -> Any:
-            credentials, missing = _credentials(request)
-            arguments = _query_arguments(request, lists, **request.path_params)
-            refusal = admitted(credentials, missing)
-            if refusal is not None:
-                return refuse(tool, credentials, refusal, arguments)
-            return run(tool, credentials, arguments)
+            found, missing = _credentials(request.headers)
+            refusal = admitted(app, found, missing)
+            if refusal is not None:  # its query parameters are not even read
+                return refuse(tool, found, refusal)
+            return run(tool, found, _query_arguments(request, lists, **request.path_params))
 
         endpoint.__name__ = tool
         api.add_api_route(
@@ -333,18 +328,23 @@ def create_app(app: Warded, *, prefix: str | None = None) -> FastAPI:
         request_model, response_model = TOOL_MODELS[tool]
 
         async def endpoint(request: Request) -> Any:
-            credentials, missing = _credentials(request)
-            refusal = await run_in_threadpool(admitted, credentials, missing)
+            # BodyLimit answers 413 for any read below that passes max_request_bytes.
+            found, missing = _credentials(request.headers)
+            refusal = await run_in_threadpool(admitted, app, found, missing)
+            if refusal is not None:  # never parsed: hashed as it is read, for the audit
+                fingerprint = await body_fingerprint(request.stream())
+                return await run_in_threadpool(refuse, tool, found, refusal, None, fingerprint)
             try:
-                raw = await request.body()  # BodyLimit stops it past max_request_bytes
-            except BodyTooLargeError:
-                return await run_in_threadpool(refuse_too_large, tool, credentials)
-            arguments = _json_object(raw, request.headers.get("content-type"))
-            if refusal is not None:  # read only to fingerprint its SQL for the audit
-                return await run_in_threadpool(refuse, tool, credentials, refusal, arguments)
-            if arguments is None:
-                return await run_in_threadpool(refuse, tool, credentials, _not_an_object())
-            return await run_in_threadpool(run, tool, credentials, arguments)
+                raw = b"".join([chunk async for chunk in request.stream()])
+            except ClientDisconnect:  # the client left before its body arrived
+                return Response(status_code=400)  # nobody reads it
+            try:
+                arguments = _json_arguments(raw, request.headers.get("content-type"), max_values)
+            except WardedError as error:
+                digest = body_digest(raw)
+                return await run_in_threadpool(refuse, tool, found, error, None, digest)
+            del raw  # the call needs only its arguments
+            return await run_in_threadpool(run, tool, found, arguments)
 
         endpoint.__name__ = tool
         api.add_api_route(

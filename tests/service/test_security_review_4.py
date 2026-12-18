@@ -118,13 +118,13 @@ def test_m1_a_declared_body_over_the_limit_is_refused_before_it_is_read(
 ) -> None:
     app, sink = limited
     parsed: list[bytes] = []
-    real_parse = rest._json_object
+    real_parse = rest._json_arguments
 
-    def spy(raw: bytes, content_type: str | None) -> dict[str, Any] | None:
+    def spy(raw: bytes, content_type: str | None, max_values: int) -> dict[str, Any]:
         parsed.append(raw)
-        return real_parse(raw, content_type)
+        return real_parse(raw, content_type, max_values)
 
-    monkeypatch.setattr(rest, "_json_object", spy)
+    monkeypatch.setattr(rest, "_json_arguments", spy)
     api = rest.create_app(app)
     headers = {"content-type": "application/json", "content-length": str(8 << 20)}
     headers.update(bearer(who) if who else {})
@@ -221,8 +221,13 @@ def test_m1_mcp_over_http_has_the_same_limit(limited: tuple[Warded, MemorySink])
     }
     with TestClient(http_app, base_url="http://127.0.0.1:8790") as client:
         response = client.post("/mcp", content=_sql_body(LIMIT + 1), headers=headers)
-    assert response.status_code == 413
-    assert sink.events == []  # refused by the transport before any tool ran
+    # Refused by warded's gate before the SDK read anything (security review 5), with the
+    # connection closed and the refusal audited as on REST.
+    assert response.status_code == 413 and response.headers["connection"] == "close"
+    assert response.json()["error"]["data"]["details"]["max_request_bytes"] == LIMIT
+    (event,) = sink.events
+    assert (event.tool, event.surface, event.error_code) == ("/mcp", "mcp", "INVALID_REQUEST")
+    assert event.principal is not None and event.principal.subject == "mo"
 
 
 def test_m1_uvicorn_runs_with_bounded_headers_and_connections(

@@ -67,7 +67,11 @@ class AuditEvent(BaseModel):
     mode: QueryMode | None = None
     pinned_source: str | None = None
     sql_fingerprint: str | None = Field(
-        default=None, description="sha256 of the parsed SQL with literals removed."
+        default=None,
+        description="'sha256:' over the parsed SQL with literals removed; 'sha256-tokens:'"
+        " over the tokens of SQL refused before it was parsed; 'sha256-raw:' over SQL that"
+        " could not be tokenized, was too long, or came from a caller whose credentials"
+        " were refused; 'sha256-body:' over an HTTP request body that was never parsed.",
     )
     sql: str | None = Field(default=None, description="Caller SQL; literals redacted by default.")
     semantic: dict[str, JsonValue] | None = Field(

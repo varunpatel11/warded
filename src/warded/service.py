@@ -6,10 +6,11 @@ pipeline, the same governance and the same audit record (docs/DESIGN.md section 
 Per call, every method follows the same frame:
 
 1. ``query_id = new_query_id()``; start an ``AuditEvent`` draft.
-2. Authenticate: ``IdentityResolver.resolve(credentials)`` (UNAUTHENTICATED).
+2. Authenticate: ``IdentityResolver.resolve(credentials)`` (UNAUTHENTICATED). Only then
+   is the caller's SQL recorded from its tokens; a refused caller's SQL is only hashed.
 3. Role: ``PolicyEngine.active_role(principal, request.role)`` (ROLE_NOT_ASSIGNED).
 4. Build ``CallContext`` with the deadline ``limits.request_timeout_s`` after the call
-   entered the frame (step 1), so recording the SQL and resolving identity count
+   entered the frame (step 1), so resolving identity and recording the SQL count
    against it; a call already past it ends with TIMEOUT (``details.stage: request``).
 5. Admission (query and explain tools): global and per-principal semaphores, never
    blocking: when full, raise BUSY with ``retry_after_s``.
@@ -841,11 +842,13 @@ class Warded:
         source: str | None = None,
     ) -> R:
         """Run one tool call in the frame. ``sql`` is the caller's SQL, recorded from its
-        tokens before anything else, so a call refused before the body (bad credentials,
-        an unknown role, a full budget) is still fingerprinted in the audit record.
+        tokens as soon as the caller is known, so a call refused before the body (an
+        unknown role, a full budget) is still fingerprinted in the audit record. The SQL
+        of a caller whose credentials are refused is only hashed (``sha256-raw:``), never
+        tokenized (security review 5, N1).
 
         The deadline (``limits.request_timeout_s``) starts when the call enters, so the
-        time spent recording the SQL and resolving identity counts against it, as does
+        time spent resolving identity and recording the SQL counts against it, as does
         starting a sandbox worker (security review 4, F5)."""
         query_id = new_query_id()
         started = time.monotonic()
@@ -856,9 +859,14 @@ class Warded:
         result: R | None = None
         error: WardedError | None = None
         try:
+            try:
+                principal = self._resolver.resolve(credentials)
+            except Exception:
+                if sql is not None:
+                    draft.sql_fingerprint = _raw_fingerprint(sql)
+                raise
             if sql is not None:
                 self._note_sql(draft, sql, source, self._config.project.limits)
-            principal = self._resolver.resolve(credentials)
             active = self._policy.active_role(principal, role)
             ctx = CallContext(
                 query_id=query_id,
@@ -915,12 +923,15 @@ class Warded:
         credentials: Credentials,
         error: WardedError,
         arguments: Mapping[str, Any] | None = None,
+        *,
+        fingerprint: str | None = None,
     ) -> NoReturn:
         """Audit and raise a refusal a surface made before it could call the tool, such as
         a request without credentials or a body that is not a JSON object. Every refusal
         is audited, with the principal when the credentials are valid and the SQL's
-        fingerprint when ``arguments`` carry SQL."""
-        self._refuse(tool[:100], credentials, error, arguments)
+        fingerprint when ``arguments`` carry SQL. ``fingerprint`` stands for arguments the
+        surface never parsed: ``sha256-body:`` over the raw request body."""
+        self._refuse(tool[:100], credentials, error, arguments, fingerprint=fingerprint)
 
     def _refuse(
         self,
@@ -928,17 +939,16 @@ class Warded:
         credentials: Credentials,
         error: WardedError,
         arguments: Mapping[str, Any] | None = None,
+        *,
+        fingerprint: str | None = None,
     ) -> NoReturn:
         """Audit and raise a refusal found before the tool body (validation, retired or
-        unknown tools). The principal is recorded when the credentials are valid, and
-        SQL in ``arguments`` is fingerprinted from its tokens."""
+        unknown tools). The principal is recorded when the credentials are valid. SQL in
+        ``arguments`` is fingerprinted from its tokens when the caller is known, and only
+        hashed (``sha256-raw:``) when it is not: an unknown caller's input is never
+        tokenized (security review 5, N1)."""
         query_id = new_query_id()
         draft = _AuditDraft()
-        if isinstance(arguments, Mapping):
-            sql, source = arguments.get("sql"), arguments.get("source")
-            if isinstance(sql, str):
-                source_name = source if isinstance(source, str) else None
-                self._note_sql(draft, sql, source_name, self._config.project.limits)
         principal: Principal | None = None
         try:
             principal = self._resolver.resolve(credentials)
@@ -946,6 +956,15 @@ class Warded:
             principal = None
         except Exception:
             logger.exception("identity resolution failed while refusing %s", tool)
+        if fingerprint is not None:
+            draft.sql_fingerprint = fingerprint
+        elif isinstance(arguments, Mapping):
+            sql, source = arguments.get("sql"), arguments.get("source")
+            if isinstance(sql, str) and principal is None:
+                draft.sql_fingerprint = _raw_fingerprint(sql)
+            elif isinstance(sql, str):
+                source_name = source if isinstance(source, str) else None
+                self._note_sql(draft, sql, source_name, self._config.project.limits)
         final = self._emit(
             tool=tool,
             query_id=query_id,
@@ -1165,10 +1184,10 @@ class Warded:
     def _note_sql(
         self, draft: _AuditDraft, sql: str, source: str | None, limits: LimitsConfig
     ) -> None:
-        """Record caller SQL in the audit draft from its tokens, before it is parsed or the
-        caller authenticated, so a refused attempt is still fingerprinted and searchable
-        by the names it wrote (literals redacted). SQL longer than ``max_sql_chars`` is
-        only hashed."""
+        """Record a known caller's SQL in the audit draft from its tokens, before it is
+        parsed, so a refused attempt is still fingerprinted and searchable by the names it
+        wrote (literals redacted). SQL longer than ``max_sql_chars`` is only hashed, as is
+        the SQL of a caller whose credentials are refused (never passed here)."""
         draft.mode = QueryMode.SQL
         draft.pinned_source = source
         if len(sql) > limits.max_sql_chars:

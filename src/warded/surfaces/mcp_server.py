@@ -13,6 +13,15 @@ targeting protocol revision 2026-07-28 (stateless; no sessions). Owner: WP-6.
   ``identity.allow_local``); Streamable HTTP reads the bearer token per request (the
   SDK's ``TokenVerifier`` / ``get_access_token``, or the request headers). Arguments
   never carry identity.
+- Streamable HTTP has warded's own gate in front of the SDK (security review 5, N1;
+  ``build_http_app``): ``BodyLimit`` (413 above ``limits.max_request_bytes``,
+  closing the connection), then, for the MCP endpoint, the
+  credentials in the headers (401 when they do not resolve; the body is only hashed for
+  the audit record, never parsed) and a count of the body's JSON values (400 above
+  ``limits.max_request_values``). Only then does the SDK read and parse the request.
+  Every refusal on the MCP endpoint is audited (``tool`` is the endpoint's path, as the
+  request was never read) and answered as a JSON-RPC error with ``id`` null and the
+  ``ErrorDetail`` as ``data``, which the SDK's client surfaces to the caller.
 - Errors: a ``WardedError`` other than INTERNAL_ERROR becomes a tool result with
   ``isError: true``, ``structuredContent`` = ``ErrorDetail`` and a one-line text copy;
   INTERNAL_ERROR raises ``MCPError`` (JSON-RPC error channel).
@@ -47,14 +56,26 @@ from mcp.server.mcpserver.tools import Tool
 from mcp.server.mcpserver.utilities.func_metadata import ArgModelBase, FuncMetadata
 from mcp.shared.exceptions import MCPError
 from mcp_types import INTERNAL_ERROR, CallToolResult, TextContent, ToolAnnotations
+from mcp_types import INVALID_REQUEST as JSONRPC_INVALID_REQUEST
 from pydantic import BaseModel, ConfigDict
-from starlette.requests import Request
+from starlette.datastructures import Headers
+from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, Response
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from warded.context import Credentials
 from warded.contracts import TOOL_MODELS
 from warded.errors import ErrorCode, WardedError
 from warded.service import Warded
+from warded.surfaces.serving import (
+    BodyLimit,
+    admitted,
+    body_digest,
+    body_fingerprint,
+    credentials,
+    json_values,
+    too_many_values,
+)
 from warded.types import Surface
 
 __all__ = ["TOOL_ANNOTATIONS", "build_http_app", "build_mcp_server", "run_http", "run_stdio"]
@@ -196,18 +217,115 @@ def run_stdio(app: Warded, *, local_subject: str) -> None:
     server.run("stdio")
 
 
+def _route_path(scope: Scope) -> str:
+    """The path Starlette routes a request on: its path less any ``root_path``."""
+    path: str = scope["path"]
+    root: str = scope.get("root_path", "")
+    if not root or not path.startswith(root):
+        return path
+    rest = path[len(root) :]
+    return rest if not rest or rest.startswith("/") else path
+
+
+def _jsonrpc_error(error: WardedError, status: int) -> JSONResponse:
+    """A refusal made before the SDK read the request, as a JSON-RPC error: ``id`` null,
+    as the request was never read, and the ``ErrorDetail`` as ``data``."""
+    detail = error.to_detail()
+    internal = detail.code is ErrorCode.INTERNAL_ERROR
+    body = {
+        "jsonrpc": "2.0",
+        "id": None,
+        "error": {
+            "code": INTERNAL_ERROR if internal else JSONRPC_INVALID_REQUEST,
+            "message": f"{detail.code}: {detail.message}",
+            "data": detail.model_dump(mode="json"),
+        },
+    }
+    headers = {"WWW-Authenticate": "Bearer"} if detail.code is ErrorCode.UNAUTHENTICATED else None
+    return JSONResponse(body, status_code=status, headers=headers)
+
+
+class _Gate:
+    """Pure ASGI, in front of the SDK's application: a request to the MCP endpoint
+    reaches the SDK only with credentials that resolve and a body of at most
+    ``limits.max_request_values`` JSON values (see the module docstring). Other paths
+    (``/healthz``, unknown ones) pass through; the SDK serves no tool on them."""
+
+    def __init__(self, sdk: ASGIApp, *, app: Warded, path: str, max_values: int) -> None:
+        self.sdk = sdk
+        self.app = app
+        self.path = path
+        self.max_values = max_values
+
+    def gated(self, scope: Scope) -> bool:
+        return scope["type"] == "http" and _route_path(scope) == self.path
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if not self.gated(scope):
+            await self.sdk(scope, receive, send)
+            return
+        request = Request(scope, receive)  # receive is BodyLimit's: 413 past the limit
+        found, missing = credentials(request.headers, Surface.MCP)
+        refusal = await anyio.to_thread.run_sync(admitted, self.app, found, missing)
+        if refusal is not None:  # never parsed: hashed as it is read, for the audit
+            fingerprint = await body_fingerprint(request.stream())
+            answer = partial(self.refuse, found, refusal, refusal.http_status, fingerprint)
+            await (await anyio.to_thread.run_sync(answer))(scope, receive, send)
+            return
+        try:
+            body = b"".join([chunk async for chunk in request.stream()])
+        except ClientDisconnect:  # the client left before its body arrived: nobody to answer
+            return
+        if json_values(body, self.max_values) > self.max_values:
+            too_many = too_many_values(self.max_values)
+            answer = partial(self.refuse, found, too_many, 400, body_digest(body))
+            await (await anyio.to_thread.run_sync(answer))(scope, receive, send)
+            return
+        pending = [body]
+        del body  # from here only the SDK holds the body
+
+        async def replay() -> Message:
+            if pending:
+                return {"type": "http.request", "body": pending.pop(), "more_body": False}
+            return await receive()
+
+        await self.sdk(scope, replay, send)
+
+    def refuse(
+        self, found: Credentials, error: WardedError, status: int, fingerprint: str | None = None
+    ) -> Response:
+        """Audit a refusal on the MCP endpoint, then answer with it."""
+        try:
+            self.app.refuse(self.path, found, error, fingerprint=fingerprint)
+        except WardedError as refused:
+            error = refused  # carries the query id (or INTERNAL_ERROR: audit failed)
+        status = status if error.code is ErrorCode.INVALID_REQUEST else error.http_status
+        return _jsonrpc_error(error, status)
+
+    async def transport_refusal(self, scope: Scope, error: WardedError, status: int) -> Response:
+        """``BodyLimit``'s 413, audited for the MCP endpoint."""
+        if not self.gated(scope):
+            return _jsonrpc_error(error, status)
+        found, _ = credentials(Headers(scope=scope), Surface.MCP)
+        return await anyio.to_thread.run_sync(partial(self.refuse, found, error, status))
+
+
 def build_http_app(app: Warded, *, host: str = "127.0.0.1", path: str = "/mcp") -> Any:
-    """The Streamable HTTP application (``stateless_http=True``, ``json_response=True``).
-    A request body over ``limits.max_request_bytes`` gets 413 from the SDK's own body
-    limit before it is parsed."""
-    server = build_mcp_server(app)
-    return server.streamable_http_app(
+    """The Streamable HTTP application (``stateless_http=True``, ``json_response=True``)
+    behind warded's gate (``_Gate`` inside ``BodyLimit``): nothing reaches the SDK
+    without credentials that resolve, a body within ``limits.max_request_bytes`` and
+    ``limits.max_request_values``. The SDK's own body limit is set to the same size,
+    behind ours."""
+    limits = app.config.project.limits
+    sdk = build_mcp_server(app).streamable_http_app(
         streamable_http_path=path,
         json_response=True,
         stateless_http=True,
         host=host,
-        max_request_body_size=app.config.project.limits.request_body_limit,
+        max_request_body_size=limits.request_body_limit,
     )
+    gate = _Gate(sdk, app=app, path=path, max_values=limits.max_request_values)
+    return BodyLimit(gate, max_bytes=limits.request_body_limit, refusal=gate.transport_refusal)
 
 
 def run_http(app: Warded, *, host: str, port: int, path: str = "/mcp") -> None:

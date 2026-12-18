@@ -152,6 +152,14 @@ class LimitsConfig(_Cfg):
         " larger one is refused with 413 before it is read. Unset: the larger of 1 MiB and"
         " 8 x max_sql_chars.",
     )
+    max_request_values: int = Field(
+        default=10_000,
+        ge=100,
+        description="Most JSON values an HTTP request body (REST and MCP over HTTP) may"
+        " hold: every array element, object member and nested array or object counts. A"
+        " body is counted on its bytes before it is parsed, and one with more is refused"
+        " with INVALID_REQUEST; a body without valid credentials is never parsed.",
+    )
     sandbox: bool = Field(
         default=True,
         description="Run query_sql, query_semantic and explain_query in sandbox worker"
@@ -216,9 +224,10 @@ class ServerConfig(_Cfg):
     max_connections: int = Field(
         default=64,
         ge=1,
-        description="Most HTTP connections the REST API or MCP over HTTP serves at once;"
-        " beyond it a request is answered 503 at once. Together with max_request_bytes it"
-        " bounds the memory that request bodies can hold.",
+        description="Most HTTP connections the REST API or MCP over HTTP keeps open, idle"
+        " keep-alive ones included, and most requests it serves at once; beyond either a"
+        " new request is answered 503 at once. Together with max_request_bytes and"
+        " max_request_values it bounds the memory that request bodies can hold.",
     )
 
 

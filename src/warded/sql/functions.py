@@ -41,14 +41,12 @@ __all__ = [
     "DENIED_NAMES",
     "DENIED_NAME_PREFIXES",
     "MAX_SIZED_ARGUMENT",
-    "SIZED_FUNCTIONS",
     "TABLE_FUNCTIONS_ALLOWED",
     "Oversized",
     "check_function",
     "denied_typed",
     "function_names",
     "oversized_value",
-    "sized_argument",
 ]
 
 # --------------------------------------------------------------------------- allow-lists
@@ -250,14 +248,6 @@ DENIED_NAMES: Final = frozenset(
 ``glob`` is listed because DuckDB's ``glob()`` lists files; SQLite's ``GLOB`` operator
 parses as a predicate, not a function, so it is unaffected."""
 
-SIZED_FUNCTIONS: Final[Mapping[str, int]] = {
-    # lower-cased function name -> index of the size argument
-    "repeat": 1,
-    "lpad": 1,
-    "rpad": 1,
-    "pad": 1,
-    "space": 0,
-}
 MAX_SIZED_ARGUMENT: Final = 1_000_000
 """Largest value a query may build (characters or bytes), whatever the nesting."""
 
@@ -306,20 +296,6 @@ def check_function(node: exp.Expr, *, dialect: str, in_from: bool) -> str | None
         return None if names[0] in ANONYMOUS_ALLOWED.get(dialect, frozenset()) else shown
     if type(node) in denied_typed():
         return shown
-    return None
-
-
-def sized_argument(node: exp.Expr) -> exp.Expr | None:
-    """The size argument of a value-building function (``repeat(s, n)`` -> ``n``)."""
-    for name in function_names(node):
-        index = SIZED_FUNCTIONS.get(name)
-        if index is None:
-            continue
-        if isinstance(node, exp.Anonymous):
-            args = list(node.expressions)
-        else:
-            args = [v for v in node.args.values() if isinstance(v, exp.Expr)]
-        return args[index] if index < len(args) else None
     return None
 
 

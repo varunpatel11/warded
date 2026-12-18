@@ -97,6 +97,7 @@ from warded.contracts import (
     ScanPolicyView,
     SearchGlossaryRequest,
     SearchGlossaryResponse,
+    SearchHit,
     SemanticQuerySpec,
     WhoAmIRequest,
     WhoAmIResponse,
@@ -167,6 +168,7 @@ _DENIED_FAMILIES = frozenset(
 )
 _MAX_LIST_PAGE = 500
 _BUSY_RETRY_AFTER_S = 1.0
+_SEARCH_SLACK = 20  # extra hits fetched so that dropping hidden fields keeps the limit
 
 
 def _invalid(message: str, **details: JsonValue) -> WardedError:
@@ -437,11 +439,18 @@ class Warded:
                 raise _invalid("Glossary search is disabled on this server (search.enabled).")
             kinds = frozenset(request.kinds) if request.kinds else None
             hits = self._search.search(
-                request.query, visible=self._visible(ctx), kinds=kinds, limit=request.limit
+                request.query,
+                visible=self._visible(ctx),
+                kinds=kinds,
+                limit=request.limit + _SEARCH_SLACK,
             )
-            out = [
-                h.model_copy(update={"queryable": self._hit_queryable(ctx, h.name)}) for h in hits
-            ]
+            fields: dict[str, dict[str, str]] = {}
+            out: list[SearchHit] = []
+            for hit in hits:
+                queryable = self._hit_queryable(ctx, hit, fields)
+                if queryable is not None:
+                    out.append(hit.model_copy(update={"queryable": queryable}))
+            out = out[: request.limit]
             steps: list[NextStep] = []
             if out:
                 target = out[0].name if out[0].kind != "field" else _relation_of(out[0].name)
@@ -1367,14 +1376,33 @@ class Warded:
             for rel in self._catalog.relations(source=path.parts[0])
         )
 
-    def _hit_queryable(self, ctx: CallContext, name: str) -> bool:
-        target = _relation_of(name)
+    def _hit_queryable(
+        self, ctx: CallContext, hit: SearchHit, fields: dict[str, dict[str, str]]
+    ) -> bool | None:
+        """Whether the caller may query a search hit, or None when the hit is a field the
+        caller may not even discover (a hidden field fails like a missing one). A field is
+        queryable only when its dataset is and the field is not denied to the role (a
+        column rule, or a join key to an excluded field), exactly as describe_relation
+        and query_semantic decide (security review 2, N1)."""
+        target = _relation_of(hit.name)
         if target is None:
             return False
         try:
-            return self._policy.can(ctx, NamespacePath.parse(target), Privilege.QUERY)
+            path = NamespacePath.parse(target)
         except ValueError:
             return False
+        if hit.kind != "field":
+            return self._policy.can(ctx, path, Privilege.QUERY)
+        if target not in fields:
+            try:
+                access, _ = self._field_access(ctx, path.to_address())
+            except WardedError:
+                access = {}
+            fields[target] = {name.lower(): level for name, (level, _) in access.items()}
+        level = fields[target].get(split_path(hit.name)[-1].lower())
+        if level is None:
+            return None
+        return level != "denied" and self._policy.can(ctx, path, Privilege.QUERY)
 
     def _describe_physical(
         self, ctx: CallContext, rel: Relation, detailed: bool

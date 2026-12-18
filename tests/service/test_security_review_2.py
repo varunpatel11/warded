@@ -19,7 +19,12 @@ from tests_paths import DEMO_DIR
 from warded.audit.sinks import MemorySink
 from warded.config import load_project
 from warded.context import Credentials
-from warded.contracts import ExplainQueryRequest, QuerySqlRequest
+from warded.contracts import (
+    DescribeRelationRequest,
+    ExplainQueryRequest,
+    QuerySqlRequest,
+    SearchGlossaryRequest,
+)
 from warded.errors import ErrorCode, WardedError
 from warded.service import Warded
 from warded.types import Surface
@@ -408,3 +413,33 @@ def test_n4_get_routes_take_their_own_fields_as_query_parameters(app: Warded) ->
     assert "explode" not in namespace["kind"]
     relation = parameters("/v1/relations/{name}")
     assert relation["name"]["in"] == "path" and relation["detail"]["in"] == "query"
+
+
+# =========================================================================== N1
+
+
+@pytest.mark.parametrize("who", ["ana", "mo", "ada", "gus"])
+@pytest.mark.parametrize("query", ["email", "customer id", "name", "region country"])
+def test_n1_search_marks_fields_queryable_as_describe_does(
+    app: Warded, who: str, query: str
+) -> None:
+    hits = app.search_glossary(
+        as_(who), SearchGlossaryRequest(query=query, kinds=["field"], limit=50)
+    ).hits
+    for hit in hits:
+        dataset, _, field = hit.name.rpartition(".")
+        described = app.describe_relation(as_(who), DescribeRelationRequest(name=dataset))
+        access = {c.name: c.access for c in described.columns}[field]
+        assert hit.queryable == (described.queryable and access != "denied"), hit.name
+
+
+def test_n1_fields_excluded_for_marketing_are_not_queryable(app: Warded) -> None:
+    def queryable(query: str) -> dict[str, bool]:
+        request = SearchGlossaryRequest(query=query, kinds=["field"], limit=50)
+        return {h.name: h.queryable for h in app.search_glossary(as_("mo"), request).hits}
+
+    found = {**queryable("email"), **queryable("customer id")}
+    assert found["semantic.default.commerce.customers.email"] is False
+    assert found["semantic.default.commerce.orders.customer_id"] is False
+    assert found["semantic.default.commerce.customers.id"] is False
+    assert found["semantic.default.commerce.orders.id"] is True

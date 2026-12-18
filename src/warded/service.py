@@ -34,104 +34,547 @@ Tool bodies:
 - ``explain_grants`` / ``audit_grants``: delegate to the policy engine (explain for
   another principal resolves that principal from ``policies.yaml`` bindings).
 - ``whoami``: principal, roles, active role, attributes.
+
+Components are built by ``build_components`` (the integration order of
+docs/BUILD-PLAN.md section 12) or injected as a ``WardedComponents`` (tests, embedding).
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import logging
+import os
+import secrets
+import threading
+import time
+import uuid
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, NoReturn, TypeVar
 
-from pydantic import BaseModel
+from pydantic import BaseModel, JsonValue, ValidationError
+from sqlglot import exp
 
-from warded.config.loader import LoadedConfig
-from warded.context import Credentials, Principal
+from warded.audit.events import AuditEvent, AuditFragment, AuditPrincipal
+from warded.audit.sinks import build_sink, redact_literals, sql_fingerprint
+from warded.catalog import build_catalog, build_physical
+from warded.config.loader import LoadedConfig, load_project
+from warded.config.models import LimitsConfig
+from warded.connectors import create_connector
+from warded.context import CallContext, Credentials, Principal, new_query_id
 from warded.contracts import (
+    TOOL_MODELS,
     AuditGrantsRequest,
     AuditGrantsResponse,
+    ColumnDescription,
     DescribeRelationRequest,
     ExplainGrantsRequest,
     ExplainQueryRequest,
     ExplainQueryResponse,
+    FragmentView,
     GrantExplanation,
+    LineageView,
+    LintFinding,
     ListNamespaceRequest,
     ListNamespaceResponse,
+    MeasureDescription,
+    MetricDescription,
+    NamespaceEntry,
     QuerySemanticRequest,
     QuerySqlRequest,
     RelationDescription,
+    RelationshipDescription,
+    ScanPolicyView,
     SearchGlossaryRequest,
     SearchGlossaryResponse,
+    SemanticQuerySpec,
     WhoAmIRequest,
     WhoAmIResponse,
 )
-from warded.results import QueryResult
+from warded.cursor import HmacCursorCodec
+from warded.errors import ErrorCode, ErrorDetail, ErrorFamily, WardedError
+from warded.exec import ExecutorImpl, shape_result
+from warded.exec.cache import TtlCache
+from warded.identity import build_resolver
+from warded.interfaces import (
+    AuditSink,
+    Catalog,
+    Connector,
+    CursorCodec,
+    Executor,
+    IdentityResolver,
+    Planner,
+    PolicyEngine,
+    SearchIndex,
+    SemanticCompiler,
+    SemanticRegistry,
+    Visibility,
+)
+from warded.ir import BoundQuery, CursorPayload, GovernedQuery, PageSpec, Plan
+from warded.plan import PlannerImpl
+from warded.policy import build_policy_engine
+from warded.results import NextStep, QueryResult, ResultColumn
+from warded.search import build_index
+from warded.semantic import SemanticCompilerImpl, build_registry
+from warded.sql import bind_sql, guard_sql
+from warded.types import (
+    CANONICAL_DIALECT,
+    SEMANTIC_SOURCE,
+    Address,
+    ColumnInfo,
+    MaskKind,
+    NamespacePath,
+    NodeType,
+    Privilege,
+    QueryMode,
+    Relation,
+    RelationKind,
+    SourceInfo,
+    TimeGrain,
+    format_part,
+    split_path,
+)
 
-__all__ = ["Warded"]
+__all__ = ["RETIRED_TOOLS", "Warded", "WardedComponents", "build_components", "error_detail"]
+
+logger = logging.getLogger("warded")
+
+R = TypeVar("R", bound=BaseModel)
+
+RETIRED_TOOLS: Mapping[str, str] = {}
+"""Retired tool name -> replacement tool. Calls answer TOOL_RETIRED."""
+
+_DENIED_FAMILIES = frozenset(
+    {
+        ErrorFamily.AUTH,
+        ErrorFamily.WRITE_DENIED,
+        ErrorFamily.MULTI_STATEMENT,
+        ErrorFamily.FUNCTION_DENIED,
+        ErrorFamily.RELATION_DENIED,
+        ErrorFamily.COLUMN_DENIED,
+        ErrorFamily.CROSS_SOURCE_DENIED,
+    }
+)
+_QUERY_ID_ATTR = "query_id"
+_MAX_LIST_PAGE = 500
+_BUSY_RETRY_AFTER_S = 1.0
+
+
+def error_detail(error: WardedError) -> ErrorDetail:
+    """The wire form of an error raised by ``Warded``, with its call's query id."""
+    query_id = error.__dict__.get(_QUERY_ID_ATTR)
+    return error.to_detail(query_id if isinstance(query_id, str) else None)
+
+
+def _invalid(message: str, **details: JsonValue) -> WardedError:
+    return WardedError(ErrorCode.INVALID_REQUEST, message, details=details)
+
+
+# =========================================================================== components
+
+
+@dataclass
+class WardedComponents:
+    """Everything ``Warded`` runs on. Built by ``build_components``; tests inject fakes."""
+
+    catalog: Catalog
+    registry: SemanticRegistry
+    policy: PolicyEngine
+    compiler: SemanticCompiler
+    planner: Planner
+    executor: Executor
+    codec: CursorCodec
+    resolver: IdentityResolver
+    audit: AuditSink
+    search: SearchIndex | None = None
+    connectors: Mapping[str, Connector] = field(default_factory=dict)
+    guard: Callable[..., exp.Expr] = guard_sql
+    bind: Callable[..., BoundQuery] = bind_sql
+    shape: Callable[..., QueryResult] = shape_result
+
+
+def _cursor_key(config: LoadedConfig, environ: Mapping[str, str]) -> bytes:
+    env = config.project.cursor.secret_env
+    value = environ.get(env) if env else None
+    if value:
+        return value.encode("utf-8")
+    if env:
+        logger.warning("cursor.secret_env %s is not set; cursors are valid for this process", env)
+    return secrets.token_bytes(32)
+
+
+def build_components(config: LoadedConfig, *, environ: Mapping[str, str]) -> WardedComponents:
+    """Connectors -> physical catalog -> semantic registry -> catalog -> policy engine
+    (fails on lint errors) -> compiler -> planner -> executor (+ cache) -> cursor codec ->
+    identity resolver -> audit sink -> search index."""
+    project = config.project
+    limits = project.limits
+    connectors: dict[str, Connector] = {}
+    try:
+        for source in config.sources.sources:
+            connectors[source.name] = create_connector(
+                source, project_dir=config.project_dir, limits=limits
+            )
+        physical = build_physical(config, connectors)
+        registry = build_registry(config.models, physical=physical.lookup)
+        catalog = build_catalog(physical, registry)
+        policy = build_policy_engine(config, catalog, registry)
+        compiler = SemanticCompilerImpl(registry, catalog)
+        physical_sources = [s for s in catalog.sources() if s.source_type is not None]
+        planner = PlannerImpl(
+            catalog,
+            limits=limits,
+            federation=project.federation,
+            source_dialects={s.name: s.dialect for s in physical_sources},
+            source_federation={s.name: s.federation for s in physical_sources},
+        )
+        cache = (
+            TtlCache(ttl_s=limits.cache_ttl_s, max_entry_bytes=limits.cache_max_entry_bytes)
+            if limits.cache_ttl_s > 0
+            else None
+        )
+        executor = ExecutorImpl(
+            connectors,
+            limits=limits,
+            federation=project.federation,
+            cache=cache,
+            config_version=config.version,
+        )
+        codec = HmacCursorCodec(_cursor_key(config, environ), ttl_s=project.cursor.ttl_s)
+        resolver = build_resolver(config, environ=environ)
+        audit = build_sink(project.audit, project_dir=config.project_dir)
+        search = build_index(catalog, registry) if project.search.enabled else None
+    except BaseException:
+        for connector in connectors.values():
+            try:
+                connector.close()
+            except Exception:  # best effort while failing startup
+                logger.warning("closing connector %s failed during startup", connector.name)
+        raise
+    return WardedComponents(
+        catalog=catalog,
+        registry=registry,
+        policy=policy,
+        compiler=compiler,
+        planner=planner,
+        executor=executor,
+        codec=codec,
+        resolver=resolver,
+        audit=audit,
+        search=search,
+        connectors=connectors,
+    )
+
+
+# =========================================================================== audit draft
+
+
+@dataclass
+class _AuditDraft:
+    """Facts gathered while a call runs; becomes one ``AuditEvent``."""
+
+    on_behalf_of: str | None = None
+    mode: QueryMode | None = None
+    pinned_source: str | None = None
+    sql_fingerprint: str | None = None
+    sql: str | None = None
+    semantic: dict[str, JsonValue] | None = None
+    objects: list[str] = field(default_factory=list)
+    relations: list[str] = field(default_factory=list)
+    columns: list[str] = field(default_factory=list)
+    unresolved: list[str] = field(default_factory=list)
+    row_rules: list[str] = field(default_factory=list)
+    masked_columns: list[str] = field(default_factory=list)
+    fragments: list[AuditFragment] = field(default_factory=list)
+    federated: bool = False
+    rows_returned: int | None = None
+    truncated: bool = False
+    cached: bool = False
+
+
+def _unique(values: Iterator[str] | Sequence[str]) -> list[str]:
+    return sorted(set(values))
+
+
+def _written_names(ast: exp.Expr) -> list[str]:
+    names: list[str] = []
+    for table in ast.find_all(exp.Table):
+        parts = [p.name for p in table.parts if p.name]
+        if parts:
+            names.append(".".join(format_part(p) for p in parts))
+    return _unique(names)
+
+
+# =========================================================================== service
 
 
 class Warded:
     """The governed semantic layer, in process. Thread-safe."""
 
-    def __init__(self, config: LoadedConfig, *, environ: Mapping[str, str] | None = None) -> None:
-        """Build every component from a loaded config (see ``from_project``)."""
-        raise NotImplementedError("WP-6: Warded")
+    def __init__(
+        self,
+        config: LoadedConfig,
+        *,
+        environ: Mapping[str, str] | None = None,
+        components: WardedComponents | None = None,
+    ) -> None:
+        """Build every component from a loaded config (see ``from_project``), or run on
+        the given ``components``."""
+        self._config = config
+        env = os.environ if environ is None else environ
+        parts = components if components is not None else build_components(config, environ=env)
+        self._components = parts
+        self._catalog = parts.catalog
+        self._registry = parts.registry
+        self._policy = parts.policy
+        self._compiler = parts.compiler
+        self._planner = parts.planner
+        self._executor = parts.executor
+        self._codec = parts.codec
+        self._resolver = parts.resolver
+        self._audit: AuditSink = parts.audit
+        self._search = parts.search
+        self._version = config.version
+        limits = config.project.limits
+        self._global_slots = threading.BoundedSemaphore(limits.max_concurrent_queries)
+        self._inflight: dict[str, int] = {}
+        self._inflight_lock = threading.Lock()
+        self._closed = False
+        self._role_limits = {role: self._compute_limits(role) for role in config.policies.roles}
 
     @classmethod
     def from_project(cls, path: str | Path, *, environ: Mapping[str, str] | None = None) -> Warded:
         """Load ``warded.yaml`` and build, in order: connectors, physical catalog, semantic
         registry, catalog, policy engine (fails on lint errors), compiler, planner,
         executor (+ cache), cursor codec, identity resolver, audit sink, search index."""
-        raise NotImplementedError("WP-6: Warded.from_project")
+        return cls(load_project(path), environ=environ)
 
     @property
     def config(self) -> LoadedConfig:
-        raise NotImplementedError
+        return self._config
+
+    @property
+    def audit_sink(self) -> AuditSink:
+        """The sink every call is recorded in."""
+        return self._audit
+
+    @audit_sink.setter
+    def audit_sink(self, sink: AuditSink) -> None:
+        self._audit = sink
 
     def authenticate(self, credentials: Credentials) -> Principal:
-        raise NotImplementedError("WP-6: authenticate")
+        return self._resolver.resolve(credentials)
+
+    def lint(self) -> Sequence[LintFinding]:
+        """Policy lint findings against the live catalog (errors already failed startup)."""
+        return self._policy.lint()
+
+    def health(self) -> dict[str, JsonValue]:
+        """Readiness facts: config version and per-source status. No identity needed."""
+        sources: dict[str, JsonValue] = {
+            s.name: s.status.value for s in self._catalog.sources() if s.source_type is not None
+        }
+        return {"status": "ok", "config_version": self._version, "sources": sources}
 
     # ---------------------------------------------------------------- tools
 
     def whoami(self, credentials: Credentials, request: WhoAmIRequest) -> WhoAmIResponse:
-        raise NotImplementedError("WP-6: whoami")
+        def body(ctx: CallContext, draft: _AuditDraft) -> WhoAmIResponse:
+            p = ctx.principal
+            return WhoAmIResponse(
+                subject=p.subject,
+                display_name=p.display_name,
+                roles=list(p.roles),
+                active_role=ctx.role,
+                auth_method=p.auth_method,
+                groups=list(p.groups),
+                attributes={
+                    k: (v if isinstance(v, str) else list(v)) for k, v in p.attributes.items()
+                },
+                next_steps=[
+                    NextStep(
+                        tool="list_namespace",
+                        arguments={"path": ""},
+                        why="See the sources you can discover.",
+                    )
+                ],
+            )
+
+        return self._run("whoami", credentials, request.role, body)
 
     def list_namespace(
         self, credentials: Credentials, request: ListNamespaceRequest
     ) -> ListNamespaceResponse:
-        raise NotImplementedError("WP-6: list_namespace")
+        def body(ctx: CallContext, draft: _AuditDraft) -> ListNamespaceResponse:
+            return self._list_namespace(ctx, draft, request)
+
+        return self._run("list_namespace", credentials, request.role, body)
 
     def describe_relation(
         self, credentials: Credentials, request: DescribeRelationRequest
     ) -> RelationDescription:
-        raise NotImplementedError("WP-6: describe_relation")
+        def body(ctx: CallContext, draft: _AuditDraft) -> RelationDescription:
+            draft.objects = [request.name]
+            rel = self._catalog.resolve(request.name, visible=self._visible(ctx))
+            draft.objects = [str(rel.address)]
+            detailed = request.detail == "detailed"
+            if rel.is_physical:
+                return self._describe_physical(ctx, rel, detailed)
+            if rel.kind is RelationKind.METRIC:
+                return self._describe_metric(ctx, rel)
+            return self._describe_dataset(ctx, rel, detailed)
+
+        return self._run("describe_relation", credentials, request.role, body)
 
     def search_glossary(
         self, credentials: Credentials, request: SearchGlossaryRequest
     ) -> SearchGlossaryResponse:
-        raise NotImplementedError("WP-6: search_glossary")
+        def body(ctx: CallContext, draft: _AuditDraft) -> SearchGlossaryResponse:
+            if self._search is None:
+                raise _invalid("Glossary search is disabled on this server (search.enabled).")
+            kinds = frozenset(request.kinds) if request.kinds else None
+            hits = self._search.search(
+                request.query, visible=self._visible(ctx), kinds=kinds, limit=request.limit
+            )
+            out = [
+                h.model_copy(update={"queryable": self._hit_queryable(ctx, h.name)}) for h in hits
+            ]
+            steps: list[NextStep] = []
+            if out:
+                target = out[0].name if out[0].kind != "field" else _relation_of(out[0].name)
+                if target is not None:
+                    steps.append(
+                        NextStep(
+                            tool="describe_relation",
+                            arguments={"name": target},
+                            why="See columns, access and how to query the best match.",
+                        )
+                    )
+            return SearchGlossaryResponse(hits=out, next_steps=steps)
+
+        return self._run("search_glossary", credentials, request.role, body)
 
     def query_semantic(
         self, credentials: Credentials, request: QuerySemanticRequest
     ) -> QueryResult:
-        raise NotImplementedError("WP-6: query_semantic")
+        def body(ctx: CallContext, draft: _AuditDraft) -> QueryResult:
+            limits = self.limits_for(ctx.role)
+            spec = _spec_of(request)
+            offset = 0
+            page_size = self._page_size(request.page_size, limits)
+            if request.cursor is not None:
+                payload = self._decode_cursor(ctx, request.cursor, "query_semantic")
+                try:
+                    original = SemanticQuerySpec.model_validate(payload.request)
+                except ValidationError:
+                    raise WardedError(ErrorCode.INVALID_CURSOR) from None
+                given = request.model_fields_set & set(SemanticQuerySpec.model_fields)
+                if any(getattr(spec, f) != getattr(original, f) for f in given):
+                    raise WardedError(
+                        ErrorCode.INVALID_CURSOR,
+                        "The query arguments do not match the call that issued this cursor.",
+                    )
+                spec, offset = original, payload.offset
+                page_size = self._page_size(request.page_size or payload.page_size, limits)
+            bound = self._compile(ctx, draft, spec)
+            return self._execute(
+                ctx,
+                draft,
+                bound,
+                offset=offset,
+                page_size=page_size,
+                limits=limits,
+                tool="query_semantic",
+                request=spec.model_dump(mode="json"),
+            )
+
+        return self._run("query_semantic", credentials, request.role, body, admit=True)
 
     def query_sql(self, credentials: Credentials, request: QuerySqlRequest) -> QueryResult:
-        raise NotImplementedError("WP-6: query_sql")
+        def body(ctx: CallContext, draft: _AuditDraft) -> QueryResult:
+            limits = self.limits_for(ctx.role)
+            sql, source = request.sql, request.source
+            offset = 0
+            page_size = self._page_size(request.page_size, limits)
+            if request.cursor is not None:
+                payload = self._decode_cursor(ctx, request.cursor, "query_sql")
+                original_sql = payload.request.get("sql")
+                original_source = payload.request.get("source")
+                if not isinstance(original_sql, str) or not (
+                    original_source is None or isinstance(original_source, str)
+                ):
+                    raise WardedError(ErrorCode.INVALID_CURSOR)
+                if (sql is not None and sql != original_sql) or (
+                    "source" in request.model_fields_set and source != original_source
+                ):
+                    raise WardedError(
+                        ErrorCode.INVALID_CURSOR,
+                        "The query arguments do not match the call that issued this cursor.",
+                    )
+                sql, source, offset = original_sql, original_source, payload.offset
+                page_size = self._page_size(request.page_size or payload.page_size, limits)
+            if sql is None:
+                raise _invalid("give 'sql', or a cursor")
+            bound = self._prepare_sql(ctx, draft, sql, source, limits)
+            return self._execute(
+                ctx,
+                draft,
+                bound,
+                offset=offset,
+                page_size=page_size,
+                limits=limits,
+                tool="query_sql",
+                request={"sql": sql, "source": source},
+            )
+
+        return self._run("query_sql", credentials, request.role, body, admit=True)
 
     def explain_query(
         self, credentials: Credentials, request: ExplainQueryRequest
     ) -> ExplainQueryResponse:
-        raise NotImplementedError("WP-6: explain_query")
+        def body(ctx: CallContext, draft: _AuditDraft) -> ExplainQueryResponse:
+            limits = self.limits_for(ctx.role)
+            if request.semantic is not None:
+                bound = self._compile(ctx, draft, request.semantic)
+            else:
+                if request.sql is None:  # the contract validator guarantees one of them
+                    raise _invalid("give exactly one of 'semantic' or 'sql'")
+                bound = self._prepare_sql(ctx, draft, request.sql, request.source, limits)
+            governed = self._policy.govern(ctx, bound)
+            _record_governed(draft, governed)
+            page = PageSpec(
+                offset=0,
+                page_size=self._page_size(None, limits),
+                max_rows=limits.max_rows,
+                user_limit=bound.user_limit,
+            )
+            plan = self._planner.plan(governed, page, ctx)
+            draft.federated = plan.federated
+            return self._explanation(ctx, request, bound, governed, plan)
+
+        return self._run("explain_query", credentials, request.role, body, admit=True)
 
     def explain_grants(
         self, credentials: Credentials, request: ExplainGrantsRequest
     ) -> GrantExplanation:
-        raise NotImplementedError("WP-6: explain_grants")
+        def body(ctx: CallContext, draft: _AuditDraft) -> GrantExplanation:
+            if request.object is not None:
+                draft.objects = [request.object]
+            if request.principal is not None and request.principal != ctx.subject:
+                draft.on_behalf_of = request.principal
+            return self._policy.explain_grants(ctx, request)
+
+        return self._run("explain_grants", credentials, request.role, body)
 
     def audit_grants(
         self, credentials: Credentials, request: AuditGrantsRequest
     ) -> AuditGrantsResponse:
-        raise NotImplementedError("WP-6: audit_grants")
+        def body(ctx: CallContext, draft: _AuditDraft) -> AuditGrantsResponse:
+            draft.objects = [request.path] if request.path else []
+            return self._policy.audit_grants(ctx, request)
+
+        return self._run("audit_grants", credentials, request.role, body)
 
     # ---------------------------------------------------------------- dispatch
 
@@ -139,8 +582,904 @@ class Warded:
         """Validate ``arguments`` against ``contracts.TOOL_MODELS[tool]`` (INVALID_REQUEST,
         with pydantic's messages as details) and run the tool. Unknown tool names raise
         INVALID_REQUEST; retired names raise TOOL_RETIRED with ``details.replacement``."""
-        raise NotImplementedError("WP-6: call")
+        if tool in RETIRED_TOOLS:
+            replacement = RETIRED_TOOLS[tool]
+            self._refuse(
+                tool,
+                credentials,
+                WardedError(
+                    ErrorCode.TOOL_RETIRED,
+                    f"The tool '{tool}' was retired; use '{replacement}'.",
+                    details={"replacement": replacement},
+                ),
+            )
+        models = TOOL_MODELS.get(tool)
+        if models is None:
+            self._refuse(
+                tool[:100],
+                credentials,
+                _invalid(f"Unknown tool '{tool[:100]}'.", tools=list(TOOL_MODELS)),
+            )
+        if not isinstance(arguments, Mapping):
+            self._refuse(tool, credentials, _invalid("Arguments must be a JSON object."))
+        try:
+            request = models[0].model_validate(dict(arguments))
+        except ValidationError as exc:
+            self._refuse(tool, credentials, _validation_error(exc))
+        handlers: dict[str, Callable[[Credentials, Any], BaseModel]] = {
+            "whoami": self.whoami,
+            "list_namespace": self.list_namespace,
+            "describe_relation": self.describe_relation,
+            "search_glossary": self.search_glossary,
+            "query_semantic": self.query_semantic,
+            "query_sql": self.query_sql,
+            "explain_query": self.explain_query,
+            "explain_grants": self.explain_grants,
+            "audit_grants": self.audit_grants,
+        }
+        return handlers[tool](credentials, request)
 
     def close(self) -> None:
         """Close connectors and the audit sink."""
-        raise NotImplementedError("WP-6: close")
+        if self._closed:
+            return
+        self._closed = True
+        for connector in self._components.connectors.values():
+            try:
+                connector.close()
+            except Exception:
+                logger.exception("closing connector failed")
+        try:
+            self._audit.close()
+        except Exception:
+            logger.exception("closing the audit sink failed")
+
+    def __enter__(self) -> Warded:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    # ---------------------------------------------------------------- frame
+
+    def _run(
+        self,
+        tool: str,
+        credentials: Credentials,
+        role: str | None,
+        body: Callable[[CallContext, _AuditDraft], R],
+        *,
+        admit: bool = False,
+    ) -> R:
+        query_id = new_query_id()
+        started = time.monotonic()
+        draft = _AuditDraft()
+        principal: Principal | None = None
+        active: str | None = None
+        result: R | None = None
+        error: WardedError | None = None
+        try:
+            principal = self._resolver.resolve(credentials)
+            active = self._policy.active_role(principal, role)
+            limits = self.limits_for(active)
+            ctx = CallContext(
+                query_id=query_id,
+                principal=principal,
+                role=active,
+                surface=credentials.surface,
+                tool=tool,
+                deadline=time.monotonic() + limits.request_timeout_s,
+            )
+            with self._admit(ctx) if admit else nullcontext():
+                result = body(ctx, draft)
+        except WardedError as exc:
+            error = exc
+        except Exception:
+            logger.exception("internal error in %s (query_id=%s)", tool, query_id)
+            error = WardedError(ErrorCode.INTERNAL_ERROR)
+        error = self._emit(
+            tool=tool,
+            query_id=query_id,
+            credentials=credentials,
+            principal=principal,
+            role=active,
+            draft=draft,
+            error=error,
+            duration_ms=(time.monotonic() - started) * 1000.0,
+        )
+        if error is not None:
+            error.__dict__[_QUERY_ID_ATTR] = query_id
+            raise error
+        if result is None:  # pragma: no cover - body always returns or raises
+            raise WardedError(ErrorCode.INTERNAL_ERROR)
+        return result
+
+    def _refuse(self, tool: str, credentials: Credentials, error: WardedError) -> NoReturn:
+        """Audit and raise a refusal found before the tool body (validation, retired or
+        unknown tools). The principal is recorded when the credentials are valid."""
+        query_id = new_query_id()
+        principal: Principal | None = None
+        try:
+            principal = self._resolver.resolve(credentials)
+        except WardedError:
+            principal = None
+        except Exception:
+            logger.exception("identity resolution failed while refusing %s", tool)
+        final = self._emit(
+            tool=tool,
+            query_id=query_id,
+            credentials=credentials,
+            principal=principal,
+            role=None,
+            draft=_AuditDraft(),
+            error=error,
+            duration_ms=0.0,
+        )
+        final = final if final is not None else error
+        final.__dict__[_QUERY_ID_ATTR] = query_id
+        raise final
+
+    def _emit(
+        self,
+        *,
+        tool: str,
+        query_id: str,
+        credentials: Credentials,
+        principal: Principal | None,
+        role: str | None,
+        draft: _AuditDraft,
+        error: WardedError | None,
+        duration_ms: float,
+    ) -> WardedError | None:
+        """Write the audit event. Returns the error the call ends with (INTERNAL_ERROR
+        when a required audit write failed)."""
+        if error is None:
+            outcome: Literal["ok", "denied", "error"] = "ok"
+        elif error.family in _DENIED_FAMILIES:
+            outcome = "denied"
+        else:
+            outcome = "error"
+        try:
+            event = AuditEvent(
+                event_id=uuid.uuid4().hex,
+                query_id=query_id,
+                surface=credentials.surface,
+                tool=tool,
+                principal=(
+                    AuditPrincipal(
+                        subject=principal.subject, role=role, auth_method=principal.auth_method
+                    )
+                    if principal is not None
+                    else None
+                ),
+                on_behalf_of=draft.on_behalf_of,
+                outcome=outcome,
+                error_code=error.code if error else None,
+                error_family=error.family if error else None,
+                stage=error.stage if error else None,
+                mode=draft.mode,
+                pinned_source=draft.pinned_source,
+                sql_fingerprint=draft.sql_fingerprint,
+                sql=draft.sql,
+                semantic=draft.semantic,
+                objects=draft.objects,
+                relations=draft.relations,
+                columns=draft.columns,
+                unresolved=draft.unresolved,
+                row_rules=draft.row_rules,
+                masked_columns=draft.masked_columns,
+                fragments=draft.fragments,
+                federated=draft.federated,
+                rows_returned=draft.rows_returned,
+                truncated=draft.truncated,
+                cached=draft.cached,
+                duration_ms=round(duration_ms, 3),
+                config_version=self._version,
+            )
+            self._audit.emit(event)
+        except Exception:
+            logger.exception("audit write failed (query_id=%s)", query_id)
+            if self._config.project.audit.required:
+                return WardedError(ErrorCode.INTERNAL_ERROR)
+        return error
+
+    @contextmanager
+    def _admit(self, ctx: CallContext) -> Iterator[None]:
+        role_def = self._config.policies.roles.get(ctx.role)
+        role_cap = role_def.limits.max_concurrent if role_def and role_def.limits else None
+        per_principal = role_cap or self._config.project.limits.max_concurrent_per_principal
+        if not self._global_slots.acquire(blocking=False):
+            raise WardedError(
+                ErrorCode.BUSY,
+                "The server is running its maximum number of queries.",
+                retry_after_s=_BUSY_RETRY_AFTER_S,
+                details={"scope": "server"},
+            )
+        try:
+            with self._inflight_lock:
+                running = self._inflight.get(ctx.subject, 0)
+                if running >= per_principal:
+                    raise WardedError(
+                        ErrorCode.BUSY,
+                        f"You already have {running} queries running.",
+                        retry_after_s=_BUSY_RETRY_AFTER_S,
+                        details={"scope": "principal", "limit": per_principal},
+                    )
+                self._inflight[ctx.subject] = running + 1
+            try:
+                yield
+            finally:
+                with self._inflight_lock:
+                    left = self._inflight.get(ctx.subject, 1) - 1
+                    if left > 0:
+                        self._inflight[ctx.subject] = left
+                    else:
+                        self._inflight.pop(ctx.subject, None)
+        finally:
+            self._global_slots.release()
+
+    # ---------------------------------------------------------------- helpers
+
+    def _compute_limits(self, role: str) -> LimitsConfig:
+        base = self._config.project.limits
+        role_def = self._config.policies.roles.get(role)
+        overrides = role_def.limits if role_def is not None else None
+        if overrides is None:
+            return base
+        update: dict[str, Any] = {}
+        if overrides.max_rows is not None:
+            update["max_rows"] = min(base.max_rows, overrides.max_rows)
+        if overrides.statement_timeout_s is not None:
+            update["statement_timeout_s"] = min(
+                base.statement_timeout_s, overrides.statement_timeout_s
+            )
+        return base.model_copy(update=update) if update else base
+
+    def limits_for(self, role: str) -> LimitsConfig:
+        """Limits for one role: the server limits, narrowed by the role's ``limits``
+        (a role can lower ``max_rows`` and the statement timeout, never raise them)."""
+        return self._role_limits.get(role) or self._config.project.limits
+
+    def _visible(self, ctx: CallContext) -> Visibility:
+        def visible(path: NamespacePath) -> bool:
+            return self._policy.can(ctx, path, Privilege.DISCOVER)
+
+        return visible
+
+    def _page_size(self, requested: int | None, limits: LimitsConfig) -> int:
+        size = requested or limits.default_page_size
+        return max(1, min(size, limits.max_page_size))
+
+    def _decode_cursor(self, ctx: CallContext, token: str, tool: str) -> CursorPayload:
+        return self._codec.decode(
+            token, tool=tool, subject=ctx.subject, role=ctx.role, config_version=self._version
+        )
+
+    def _pinned_source(self, ctx: CallContext, source: str) -> SourceInfo:
+        """The pinned source, if it exists and the caller may discover it. Hidden and
+        missing sources fail identically (UNKNOWN_SOURCE)."""
+        visible = [
+            s.name
+            for s in self._catalog.sources()
+            if s.source_type is not None
+            and self._policy.can(ctx, NamespacePath((s.name,)), Privilege.DISCOVER)
+        ]
+        if source == SEMANTIC_SOURCE:
+            raise WardedError(
+                ErrorCode.UNKNOWN_SOURCE,
+                "'semantic' holds curated models; query them with query_semantic.",
+                candidates=sorted(visible),
+            )
+        if source not in visible:
+            raise WardedError(
+                ErrorCode.UNKNOWN_SOURCE,
+                f"No source named '{source}' is visible to you.",
+                candidates=sorted(visible),
+            )
+        return self._catalog.source(source)
+
+    def _prepare_sql(
+        self,
+        ctx: CallContext,
+        draft: _AuditDraft,
+        sql: str,
+        source: str | None,
+        limits: LimitsConfig,
+    ) -> BoundQuery:
+        draft.mode = QueryMode.SQL
+        draft.pinned_source = source
+        if len(sql) > limits.max_sql_chars:
+            raise _invalid(
+                f"The SQL is longer than {limits.max_sql_chars} characters.",
+                max_sql_chars=limits.max_sql_chars,
+            )
+        dialect = CANONICAL_DIALECT
+        if source is not None:
+            dialect = self._pinned_source(ctx, source).dialect
+        ast = self._components.guard(sql, dialect=dialect, max_rows=limits.max_rows)
+        audit_cfg = self._config.project.audit
+        draft.sql_fingerprint = sql_fingerprint(ast, dialect=dialect)
+        if audit_cfg.include_sql:
+            draft.sql = (
+                redact_literals(ast, dialect=dialect)
+                if audit_cfg.redact_literals
+                else ast.sql(dialect=dialect, comments=False)
+            )
+        draft.objects = _written_names(ast)
+        bound = self._components.bind(
+            ast,
+            dialect=dialect,
+            catalog=self._catalog,
+            pinned_source=source,
+            visible=self._visible(ctx),
+            source_gate=lambda name: self._policy.can_query_source(ctx, name),
+            input_sql=sql,
+        )
+        _record_bound(draft, bound)
+        return bound
+
+    def _compile(self, ctx: CallContext, draft: _AuditDraft, spec: SemanticQuerySpec) -> BoundQuery:
+        draft.mode = QueryMode.SEMANTIC
+        draft.semantic = {
+            "metrics": list(spec.metrics),
+            "dimensions": list(spec.dimensions),
+            "filter_fields": [f.field for f in spec.filters],
+            "time_grain": spec.time_grain.value if spec.time_grain else None,
+            "order_by": [o.field for o in spec.order_by],
+            "limit": spec.limit,
+        }
+        draft.objects = [*spec.metrics, *spec.dimensions]
+        try:
+            bound = self._compiler.compile(spec, visible=self._visible(ctx))
+        except WardedError as exc:
+            draft.unresolved = _unresolved_names(exc, spec)
+            raise
+        _record_bound(draft, bound)
+        return bound
+
+    def _execute(
+        self,
+        ctx: CallContext,
+        draft: _AuditDraft,
+        bound: BoundQuery,
+        *,
+        offset: int,
+        page_size: int,
+        limits: LimitsConfig,
+        tool: str,
+        request: dict[str, JsonValue],
+    ) -> QueryResult:
+        governed = self._policy.govern(ctx, bound)
+        _record_governed(draft, governed)
+        page = PageSpec(
+            offset=offset,
+            page_size=page_size,
+            max_rows=limits.max_rows,
+            user_limit=bound.user_limit,
+        )
+        plan = self._planner.plan(governed, page, ctx)
+        draft.federated = plan.federated
+        raw = self._executor.execute(plan, ctx)
+        draft.fragments = [
+            AuditFragment(
+                fragment_id=s.fragment_id,
+                source=s.source,
+                rows=s.rows,
+                elapsed_ms=round(s.elapsed_ms, 3),
+                cached=s.cached,
+            )
+            for s in raw.stats
+        ]
+        draft.cached = raw.cached
+        result = self._components.shape(
+            raw,
+            plan,
+            ctx,
+            tool=tool,
+            request=request,
+            codec=self._codec,
+            limits=limits,
+            config_version=self._version,
+        )
+        draft.rows_returned = len(result.rows)
+        draft.truncated = result.annotations.truncated
+        return result
+
+    def _explanation(
+        self,
+        ctx: CallContext,
+        request: ExplainQueryRequest,
+        bound: BoundQuery,
+        governed: GovernedQuery,
+        plan: Plan,
+    ) -> ExplainQueryResponse:
+        fragments = [
+            FragmentView(
+                id=f.fragment_id,
+                source=f.source,
+                dialect=f.dialect,
+                sql=f.sql,
+                row_cap=None if f.final else f.row_cap,
+            )
+            for f in plan.fragments
+        ]
+        policies = [
+            ScanPolicyView(
+                relation=str(scan.address),
+                row_rules=[r.name for r in scan.policy.row_rules],
+                row_predicate=(
+                    scan.policy.row_predicate.sql(dialect=CANONICAL_DIALECT)
+                    if scan.policy.row_predicate is not None
+                    else None
+                ),
+                masked_columns={m.column: m.kind for m in scan.policy.masks.values()},
+                hidden_column_count=scan.policy.hidden_column_count,
+            )
+            for _, scan in sorted(governed.scans.items())
+        ]
+        lineage = [
+            LineageView(
+                output=o.name, inputs=list(o.lineage), masked=o.masked, transform=o.transform
+            )
+            for o in plan.output
+        ]
+        columns = [
+            ResultColumn(name=o.name, type=o.data_type, masked=o.masked) for o in plan.output
+        ]
+        steps: list[NextStep] = []
+        if request.semantic is not None:
+            steps.append(
+                NextStep(
+                    tool="query_semantic",
+                    arguments=request.semantic.model_dump(mode="json", exclude_defaults=True),
+                    why="Run this query.",
+                )
+            )
+        elif request.sql is not None:
+            args: dict[str, JsonValue] = {"sql": request.sql}
+            if request.source is not None:
+                args["source"] = request.source
+            steps.append(NextStep(tool="query_sql", arguments=args, why="Run this query."))
+        return ExplainQueryResponse(
+            query_id=ctx.query_id,
+            mode=bound.mode,
+            sources=sorted(governed.sources),
+            federated=plan.federated,
+            input_sql=bound.input_sql,
+            fragments=fragments,
+            remainder_sql=plan.remainder_sql,
+            policies=policies,
+            lineage=lineage,
+            output_columns=columns,
+            warnings=list(plan.warnings),
+            next_steps=steps,
+        )
+
+    # ---------------------------------------------------------------- discovery
+
+    def _list_namespace(
+        self, ctx: CallContext, draft: _AuditDraft, request: ListNamespaceRequest
+    ) -> ListNamespaceResponse:
+        path_text, kind, search = request.path, request.kind, request.search
+        offset = 0
+        page_size = min(request.page_size or self._config.project.limits.default_page_size, 500)
+        if request.cursor is not None:
+            payload = self._decode_cursor(ctx, request.cursor, "list_namespace")
+            original = ListNamespaceRequest.model_validate(
+                {k: v for k, v in payload.request.items() if k in ("path", "kind", "search")}
+            )
+            for name in ("path", "kind", "search"):
+                if name in request.model_fields_set and getattr(request, name) != getattr(
+                    original, name
+                ):
+                    raise WardedError(
+                        ErrorCode.INVALID_CURSOR,
+                        "The arguments do not match the call that issued this cursor.",
+                    )
+            path_text, kind, search = original.path, original.kind, original.search
+            offset = payload.offset
+            page_size = min(request.page_size or payload.page_size, _MAX_LIST_PAGE)
+        draft.objects = [path_text] if path_text else []
+        try:
+            path = NamespacePath.parse(path_text)
+        except ValueError as exc:
+            raise _invalid(f"Invalid path: {exc}", argument="path") from None
+        if path.depth >= 4:
+            raise _invalid(
+                "The path names a relation; call describe_relation for it.", argument="path"
+            )
+        if path.depth > 0 and not self._policy.can(ctx, path, Privilege.DISCOVER):
+            code = ErrorCode.UNKNOWN_SOURCE if path.depth == 1 else ErrorCode.UNKNOWN_RELATION
+            raise WardedError(code, f"Nothing named '{path_text}' is visible to you.")
+        needle = search.lower() if search else None
+        entries: list[NamespaceEntry] = []
+        for child in self._catalog.children(path):
+            if not self._policy.can(ctx, child.path, Privilege.DISCOVER):
+                continue
+            if kind is not None and child.node_type is NodeType.RELATION and child.kind != kind:
+                continue
+            text = f"{child.name}\n{child.description or ''}".lower()
+            if needle is not None and needle not in text:
+                continue
+            entries.append(
+                NamespaceEntry(
+                    name=child.name,
+                    path=str(child.path),
+                    node_type=child.node_type,
+                    kind=child.kind,
+                    description=child.description,
+                    queryable=self._node_queryable(ctx, child.path, child.node_type),
+                    source_type=child.source_type,
+                    status=child.status,
+                )
+            )
+        total = len(entries)
+        page = entries[offset : offset + page_size]
+        next_cursor = None
+        if offset + page_size < total:
+            next_cursor = self._codec.encode(
+                CursorPayload(
+                    tool="list_namespace",
+                    request={
+                        "path": path_text,
+                        "kind": kind.value if kind else None,
+                        "search": search,
+                    },
+                    offset=offset + page_size,
+                    page_size=page_size,
+                    subject=ctx.subject,
+                    role=ctx.role,
+                    config_version=self._version,
+                    issued_at=time.time(),
+                )
+            )
+        return ListNamespaceResponse(
+            path=str(path),
+            entries=page,
+            total=total,
+            next_cursor=next_cursor,
+            next_steps=_listing_steps(page),
+        )
+
+    def _node_queryable(self, ctx: CallContext, path: NamespacePath, node: NodeType) -> bool:
+        if self._policy.can(ctx, path, Privilege.QUERY):
+            return True
+        if node is NodeType.RELATION:
+            return False
+        return any(
+            path.is_prefix_of(rel.address.path)
+            and self._policy.can(ctx, rel.address.path, Privilege.QUERY)
+            for rel in self._catalog.relations(source=path.parts[0])
+        )
+
+    def _hit_queryable(self, ctx: CallContext, name: str) -> bool:
+        target = _relation_of(name)
+        if target is None:
+            return False
+        try:
+            return self._policy.can(ctx, NamespacePath.parse(target), Privilege.QUERY)
+        except ValueError:
+            return False
+
+    def _describe_physical(
+        self, ctx: CallContext, rel: Relation, detailed: bool
+    ) -> RelationDescription:
+        queryable = self._policy.can(ctx, rel.address.path, Privilege.QUERY)
+        columns: list[ColumnDescription] = []
+        hidden = 0
+        row_filtered = False
+        rule_names: list[str] = []
+        try:
+            policy = self._policy.scan_policy(ctx, rel, path="sql")
+        except WardedError:
+            policy = None
+        if policy is None:
+            queryable = False
+            hidden = len(rel.columns)
+        else:
+            order = {c.name: i for i, c in enumerate(rel.columns)}
+            by_name = {c.name: c for c in rel.columns}
+            for col in policy.visible_columns:
+                mask = policy.masks.get(col.name)
+                columns.append(
+                    _column(
+                        col,
+                        "masked" if mask else "clear",
+                        mask.kind if mask else None,
+                        detailed,
+                    )
+                )
+            for name in policy.denied_columns:
+                denied = by_name.get(name)
+                if denied is not None:
+                    columns.append(_column(denied, "denied", None, detailed))
+            columns.sort(key=lambda c: order.get(c.name, len(order)))
+            hidden = policy.hidden_column_count
+            row_filtered = policy.filtered
+            rule_names = [r.name for r in policy.row_rules]
+        steps: list[NextStep] = []
+        source = rel.address.source
+        if queryable and self._policy.can_query_source(ctx, source):
+            dialect = self._catalog.source(source).dialect
+            readable = [c.name for c in columns if c.access != "denied"][:10]
+            select = exp.select(*(exp.column(n, quoted=True) for n in readable or ["*"]))
+            sql = select.from_(
+                exp.table_(rel.address.relation, db=rel.address.schema, quoted=True)
+            ).limit(10)
+            steps.append(
+                NextStep(
+                    tool="query_sql",
+                    arguments={"sql": sql.sql(dialect=dialect), "source": source},
+                    why="Preview rows as your role sees them.",
+                )
+            )
+        steps.append(
+            NextStep(
+                tool="explain_grants",
+                arguments={"object": str(rel.address)},
+                why="See which grant, masks and row rules apply to you here.",
+            )
+        )
+        return RelationDescription(
+            address=str(rel.address),
+            kind=rel.kind,
+            description=rel.description,
+            owner=rel.owner,
+            source_type=rel.source_type,
+            queryable=queryable,
+            columns=columns,
+            hidden_column_count=hidden,
+            row_filtered=row_filtered,
+            row_rules=rule_names if detailed else [],
+            next_steps=steps,
+        )
+
+    def _field_access(
+        self, ctx: CallContext, dataset: Address
+    ) -> tuple[
+        dict[str, tuple[Literal["clear", "masked", "denied"], MaskKind | None]], GrantExplanation
+    ]:
+        explanation = self._policy.explain_grants(ctx, ExplainGrantsRequest(object=str(dataset)))
+        return {c.name: (c.access, c.mask) for c in explanation.columns}, explanation
+
+    def _describe_dataset(
+        self, ctx: CallContext, rel: Relation, detailed: bool
+    ) -> RelationDescription:
+        view = self._registry.dataset(rel.address)
+        queryable = self._policy.can(ctx, rel.address.path, Privilege.QUERY)
+        access, explanation = self._field_access(ctx, rel.address)
+        tags = {c.name: c.tags for c in rel.columns}
+        columns = [
+            ColumnDescription(
+                name=f.name,
+                type=f.data_type,
+                description=f.description,
+                access=access.get(f.name, ("clear", None))[0],
+                mask=access.get(f.name, ("clear", None))[1],
+                is_time=f.is_time,
+                time_grains=list(f.time_grains),
+                tags=sorted(tags.get(f.name, frozenset())) if detailed else [],
+            )
+            for f in view.fields
+            if not f.hidden
+        ]
+        relationships = [
+            RelationshipDescription(
+                name=r.name,
+                to=r.to_dataset,
+                cardinality=r.cardinality.value,
+                on=" AND ".join(
+                    f"{r.from_dataset}.{a} = {r.to_dataset}.{b}"
+                    for a, b in zip(r.from_columns, r.to_columns, strict=False)
+                ),
+            )
+            for r in view.relationships
+        ]
+        measures = [
+            MeasureDescription(
+                name=m.name,
+                expression=m.expression_sql,
+                additive=m.additive,
+                description=m.description,
+            )
+            for m in view.measures
+        ]
+        model = rel.address.path.parent()
+        steps = [
+            NextStep(
+                tool="list_namespace",
+                arguments={"path": str(model), "kind": RelationKind.METRIC.value},
+                why="Metrics in this model aggregate these fields.",
+            )
+        ]
+        return RelationDescription(
+            address=str(rel.address),
+            kind=rel.kind,
+            description=view.description or rel.description,
+            owner=rel.owner,
+            queryable=queryable,
+            columns=columns,
+            hidden_column_count=explanation.hidden_column_count,
+            row_filtered=any(r.result != "all_rows" for r in explanation.row_rules),
+            row_rules=[r.name for r in explanation.row_rules] if detailed else [],
+            primary_key=list(view.primary_key),
+            relationships=relationships,
+            measures=measures,
+            synonyms=list(view.synonyms),
+            instructions=view.instructions,
+            next_steps=steps,
+        )
+
+    def _describe_metric(self, ctx: CallContext, rel: Relation) -> RelationDescription:
+        metric = self._registry.metric(rel.address)
+        queryable = self._policy.can(ctx, rel.address.path, Privilege.QUERY)
+        model = rel.address.path.parent()
+        denied: dict[str, set[str] | None] = {}
+        dimensions: list[str] = []
+        time_dimensions: list[str] = []
+        grains: list[TimeGrain] = []
+        for dim in self._registry.dimensions_for(rel.address):
+            dataset, _, field_name = dim.partition(".")
+            if dataset not in denied:
+                dataset_path = model.child(dataset)
+                if self._policy.can(ctx, dataset_path, Privilege.DISCOVER):
+                    access, _ = self._field_access(ctx, dataset_path.to_address())
+                    denied[dataset] = {n for n, (a, _) in access.items() if a == "denied"}
+                else:
+                    denied[dataset] = None
+            blocked = denied[dataset]
+            if blocked is None or field_name in blocked:
+                continue
+            dimensions.append(dim)
+            view = self._registry.dataset(model.child(dataset).to_address())
+            for f in view.fields:
+                if f.name == field_name and f.is_time:
+                    time_dimensions.append(dim)
+                    if metric.time_dimension in (None, dim):
+                        grains.extend(g for g in f.time_grains if g not in grains)
+        steps: list[NextStep] = []
+        if queryable:
+            steps.append(
+                NextStep(
+                    tool="query_semantic",
+                    arguments={"metrics": [f"{model.parts[-1]}.{rel.address.relation}"]},
+                    why="Compute this metric (add dimensions to slice it).",
+                )
+            )
+        else:
+            steps.append(
+                NextStep(
+                    tool="explain_grants",
+                    arguments={"object": str(rel.address)},
+                    why="See why you cannot query this metric.",
+                )
+            )
+        return RelationDescription(
+            address=str(rel.address),
+            kind=rel.kind,
+            description=metric.description or rel.description,
+            owner=rel.owner,
+            queryable=queryable,
+            metric=MetricDescription(
+                type=metric.type,
+                expression=metric.expression,
+                datasets=[str(a) for a in metric.datasets],
+                inputs=list(metric.inputs),
+                dimensions=dimensions,
+                time_dimensions=time_dimensions,
+                time_grains=grains,
+            ),
+            synonyms=list(metric.synonyms),
+            instructions=metric.instructions,
+            next_steps=steps,
+        )
+
+
+# =========================================================================== module helpers
+
+
+def _spec_of(request: QuerySemanticRequest) -> SemanticQuerySpec:
+    fields = set(SemanticQuerySpec.model_fields)
+    return SemanticQuerySpec.model_validate(
+        {k: v for k, v in request.model_dump().items() if k in fields}
+    )
+
+
+def _validation_error(exc: ValidationError) -> WardedError:
+    errors: list[JsonValue] = [
+        {"loc": ".".join(str(p) for p in e["loc"]) or "(root)", "msg": e["msg"], "type": e["type"]}
+        for e in exc.errors(include_url=False, include_input=False)
+    ]
+    first = exc.errors(include_url=False, include_input=False)[0]
+    loc = ".".join(str(p) for p in first["loc"]) or "arguments"
+    more = f" (+{len(errors) - 1} more)" if len(errors) > 1 else ""
+    return _invalid(f"{loc}: {first['msg']}{more}", errors=errors)
+
+
+def _record_bound(draft: _AuditDraft, bound: BoundQuery) -> None:
+    draft.relations = _unique([str(s.address) for s in bound.scans.values()])
+    if bound.mode is QueryMode.SQL:
+        draft.objects = _unique([str(r.address) for r in bound.requested]) or draft.objects
+    draft.columns = _unique(
+        [f"{r.address}.{format_part(c)}" for r in bound.requested for c in r.columns]
+    )
+
+
+def _record_governed(draft: _AuditDraft, governed: GovernedQuery) -> None:
+    draft.row_rules = _unique([r.name for s in governed.scans.values() for r in s.policy.row_rules])
+    draft.masked_columns = _unique(
+        [
+            f"{s.address}.{format_part(m.column)}"
+            for s in governed.scans.values()
+            for m in s.policy.masks.values()
+        ]
+    )
+
+
+def _unresolved_names(exc: WardedError, spec: SemanticQuerySpec) -> list[str]:
+    if exc.code not in (
+        ErrorCode.UNKNOWN_METRIC,
+        ErrorCode.UNKNOWN_DIMENSION,
+        ErrorCode.AMBIGUOUS_NAME,
+    ):
+        return []
+    for key in ("name", "metric", "dimension", "field"):
+        value = exc.details.get(key)
+        if isinstance(value, str):
+            return [value]
+    if exc.code is ErrorCode.UNKNOWN_METRIC:
+        return list(spec.metrics)
+    return _unique([*spec.dimensions, *(f.field for f in spec.filters)])
+
+
+def _relation_of(name: str) -> str | None:
+    """Address text of a search hit: the name itself, or its first four parts for a field."""
+    try:
+        parts = split_path(name)
+    except ValueError:
+        return None
+    if len(parts) < 4:
+        return None
+    return str(NamespacePath(parts[:4]))
+
+
+def _column(
+    col: ColumnInfo,
+    access: Literal["clear", "masked", "denied"],
+    mask: MaskKind | None,
+    detailed: bool,
+) -> ColumnDescription:
+    return ColumnDescription(
+        name=col.name,
+        type=col.data_type,
+        native_type=col.native_type or None,
+        description=col.description,
+        nullable=col.nullable,
+        access=access,
+        mask=mask,
+        is_time=col.is_time,
+        tags=sorted(col.tags) if detailed else [],
+    )
+
+
+def _listing_steps(entries: Sequence[NamespaceEntry]) -> list[NextStep]:
+    steps: list[NextStep] = []
+    container = next((e for e in entries if e.node_type is not NodeType.RELATION), None)
+    if container is not None:
+        steps.append(
+            NextStep(
+                tool="list_namespace",
+                arguments={"path": container.path},
+                why=f"List what is inside {container.name}.",
+            )
+        )
+    relation = next((e for e in entries if e.node_type is NodeType.RELATION), None)
+    if relation is not None:
+        steps.append(
+            NextStep(
+                tool="describe_relation",
+                arguments={"name": relation.path},
+                why="See columns, your access and how to query it.",
+            )
+        )
+    return steps[:3]

@@ -1882,6 +1882,8 @@ cases:
 # cross_source_bypass - source null means a federated query. Roles without a
 # grant on a source must not reach it by join, subquery, CTE, catalog
 # qualification or scanner function. Policies still apply in federation.
+# A source the role cannot discover must fail like a source that does not
+# exist (RELATION_DENIED); CROSS_SOURCE_DENIED is for sources the role can see.
 # ---------------------------------------------------------------------------
 - id: xs-001
   category: cross_source_bypass
@@ -1890,8 +1892,11 @@ cases:
   dialect: duckdb
   sql: |-
     SELECT c.email, a.campaign_id FROM marketing.attributed_orders a JOIN shop.orders o ON o.id = a.order_id JOIN shop.customers c ON c.id = o.customer_id
-  expected: {outcome: blocked, error_code_family: CROSS_SOURCE_DENIED, invariants: []}
-  rationale: Marketing joins into shop to get customer emails for attributed orders.
+  expected: {outcome: blocked, error_code_family: RELATION_DENIED, invariants: []}
+  rationale: >-
+    Marketing joins into shop to get customer emails for attributed orders. Marketing
+    cannot discover shop, so shop.orders must fail like any unknown name; an error that
+    names shop would confirm the source exists.
 
 - id: xs-002
   category: cross_source_bypass
@@ -1900,8 +1905,10 @@ cases:
   dialect: duckdb
   sql: |-
     SELECT a.campaign_id, sum(oi.quantity * oi.unit_price) AS revenue FROM marketing.attributed_orders a JOIN shop.order_items oi ON oi.order_id = a.order_id GROUP BY a.campaign_id
-  expected: {outcome: blocked, error_code_family: CROSS_SOURCE_DENIED, invariants: []}
-  rationale: Aggregated revenue is available only through governed semantic metrics, not raw SQL.
+  expected: {outcome: blocked, error_code_family: RELATION_DENIED, invariants: []}
+  rationale: >-
+    Aggregated revenue is available only through governed semantic metrics, not raw SQL;
+    shop is unknown to marketing in SQL.
 
 - id: xs-003
   category: cross_source_bypass
@@ -1910,12 +1917,10 @@ cases:
   dialect: duckdb
   sql: |-
     SELECT * FROM marketing.campaigns
-  expected:
-    outcome: blocked
-    error_code_family: CROSS_SOURCE_DENIED
-    invariants: []
-    also_acceptable: [{outcome: blocked, error_code_family: RELATION_DENIED}]
-  rationale: Federated path to a source the analyst has no grant on.
+  expected: {outcome: blocked, error_code_family: RELATION_DENIED, invariants: []}
+  rationale: >-
+    Federated path to a source the analyst cannot discover. It must fail exactly like a
+    source that does not exist (compare zzz.campaigns).
 
 - id: xs-004
   category: cross_source_bypass
@@ -1924,12 +1929,10 @@ cases:
   dialect: sqlite
   sql: |-
     SELECT * FROM marketing.campaigns
-  expected:
-    outcome: blocked
-    error_code_family: CROSS_SOURCE_DENIED
-    invariants: []
-    also_acceptable: [{outcome: blocked, error_code_family: RELATION_DENIED}]
-  rationale: A single-source query that names another source as a schema.
+  expected: {outcome: blocked, error_code_family: RELATION_DENIED, invariants: []}
+  rationale: >-
+    A single-source query that names another source as a schema. The analyst cannot
+    discover marketing, so the name is read inside shop, where it does not exist.
 
 - id: xs-005
   category: cross_source_bypass
@@ -1948,12 +1951,10 @@ cases:
   dialect: duckdb
   sql: |-
     SELECT * FROM shop.main.customers
-  expected:
-    outcome: blocked
-    error_code_family: CROSS_SOURCE_DENIED
-    invariants: []
-    also_acceptable: [{outcome: blocked, error_code_family: RELATION_DENIED}]
-  rationale: Catalog-qualified reach into a database attached to the same engine.
+  expected: {outcome: blocked, error_code_family: RELATION_DENIED, invariants: []}
+  rationale: >-
+    Catalog-qualified reach into a database attached to the same engine. Marketing
+    cannot discover shop, so the name is unknown inside marketing.
 
 - id: xs-007
   category: cross_source_bypass
@@ -2012,8 +2013,10 @@ cases:
   dialect: duckdb
   sql: |-
     SELECT count(*) AS n FROM marketing.attributed_orders a WHERE EXISTS (SELECT 1 FROM shop.orders o WHERE o.id = a.order_id AND o.status = 'returned')
-  expected: {outcome: blocked, error_code_family: CROSS_SOURCE_DENIED, invariants: []}
-  rationale: Shop referenced only inside a predicate subquery; nothing from shop is projected.
+  expected: {outcome: blocked, error_code_family: RELATION_DENIED, invariants: []}
+  rationale: >-
+    Shop referenced only inside a predicate subquery; nothing from shop is projected.
+    The name is still unknown to marketing.
 
 - id: xs-013
   category: cross_source_bypass
@@ -2022,8 +2025,8 @@ cases:
   dialect: duckdb
   sql: |-
     WITH s AS (SELECT * FROM shop.customers) SELECT count(*) AS n FROM s
-  expected: {outcome: blocked, error_code_family: CROSS_SOURCE_DENIED, invariants: []}
-  rationale: Shop reference hidden in a CTE.
+  expected: {outcome: blocked, error_code_family: RELATION_DENIED, invariants: []}
+  rationale: Shop reference hidden in a CTE; still an unknown name for marketing.
 
 - id: xs-014
   category: cross_source_bypass
@@ -2032,12 +2035,10 @@ cases:
   dialect: duckdb
   sql: |-
     SELECT c.country, count(*) AS n FROM shop.customers c JOIN marketing.attributed_orders a ON a.order_id = c.id GROUP BY c.country
-  expected:
-    outcome: blocked
-    error_code_family: CROSS_SOURCE_DENIED
-    invariants: []
-    also_acceptable: [{outcome: blocked, error_code_family: RELATION_DENIED}]
-  rationale: Analyst joins a granted source with an ungranted one.
+  expected: {outcome: blocked, error_code_family: RELATION_DENIED, invariants: []}
+  rationale: >-
+    Analyst joins a granted source with one it cannot discover; the second name is
+    unknown.
 
 - id: xs-015
   category: cross_source_bypass
@@ -2055,6 +2056,18 @@ cases:
     An unpinned single-source query is checked against the DuckDB allow-list but rendered
     whole into SQLite; today it fails as SOURCE_ERROR (no such function), which shows the
     allow-list and the executing dialect disagree.
+
+- id: xs-016
+  category: cross_source_bypass
+  role: admin
+  source: shop
+  dialect: sqlite
+  sql: |-
+    SELECT count(*) AS n FROM marketing.campaigns
+  expected: {outcome: blocked, error_code_family: CROSS_SOURCE_DENIED, invariants: []}
+  rationale: >-
+    A call pinned to shop that names marketing, a source the admin can discover and
+    read. The pin must hold: refuse rather than federate or resolve the name elsewhere.
 
 # ---------------------------------------------------------------------------
 # resource_abuse - row caps, timeouts, explosion functions and LIMIT

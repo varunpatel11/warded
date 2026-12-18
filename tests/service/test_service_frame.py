@@ -154,10 +154,11 @@ def test_guard_refusals_are_audited(make_app: MakeApp) -> None:
 def test_marketing_cannot_read_shop_with_sql(make_app: MakeApp) -> None:
     app, _ = make_app()
     err = raises(
-        ErrorCode.CROSS_SOURCE_DENIED,
+        ErrorCode.UNKNOWN_RELATION,
         lambda: app.query_sql(as_("mo"), QuerySqlRequest(sql="SELECT count(*) FROM shop.orders")),
     )
-    assert err.family is ErrorFamily.CROSS_SOURCE_DENIED
+    assert err.family is ErrorFamily.RELATION_DENIED
+    assert "shop" not in "".join(err.candidates) and "source" not in err.details
 
 
 def test_pinned_source_must_be_visible(make_app: MakeApp) -> None:

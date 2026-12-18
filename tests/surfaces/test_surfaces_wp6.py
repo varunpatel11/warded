@@ -257,7 +257,7 @@ def test_rest_health_proxy_identity_and_openapi(make_demo_app: MakeDemoApp) -> N
         environ={"WARDED_PROXY_SECRET": "s3cret"}, identity={"trusted_header": proxy}
     )
     client = TestClient(create_app(app))
-    assert client.get("/readyz").json()["sources"] == {"marketing": "ok", "shop": "ok"}
+    assert client.get("/readyz").json() == {"status": "ok"}  # no source names or version
     me = client.get(
         "/v1/whoami", headers={"X-Warded-Proxy-Secret": "s3cret", "X-Forwarded-User": "mo"}
     )

@@ -26,6 +26,10 @@ Arguments are validated by ``Warded.call`` against the contract models (not by F
 so a bad argument is the same INVALID_REQUEST ``ErrorDetail`` as on MCP and the CLI.
 Request bodies are therefore declared as JSON objects whose OpenAPI schema is the
 contract model's.
+
+``/healthz`` and ``/readyz`` need no identity, so they answer only whether the service is
+up: no source names, statuses or config version. Authenticated callers see the sources
+they may discover with ``list_namespace``; operators run ``warded check``.
 """
 
 from __future__ import annotations
@@ -201,12 +205,15 @@ def create_app(app: Warded, *, prefix: str | None = None) -> FastAPI:
 
     @api.get("/readyz", include_in_schema=False)
     def readyz() -> JSONResponse:
+        # No identity here: answer only whether the service is up. Source names, their
+        # status and the config version are for authenticated callers and operators.
         health = getattr(app, "health", None)
         try:
-            facts = health() if callable(health) else {"status": "ok"}
+            if callable(health):
+                health()
         except Exception:
             logger.exception("readiness check failed")
             return JSONResponse({"status": "unavailable"}, status_code=503)
-        return JSONResponse(facts)
+        return JSONResponse({"status": "ok"})
 
     return api

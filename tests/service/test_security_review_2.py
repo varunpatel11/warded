@@ -3,13 +3,18 @@ project. The decisions behind each fix are in docs/DECISIONS.md section 5."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import shutil
+from collections.abc import Callable, Iterator
+from pathlib import Path
 
 import pytest
+import yaml
 
+from tests_paths import DEMO_DIR
 from warded.audit.sinks import MemorySink
+from warded.config import load_project
 from warded.context import Credentials
-from warded.contracts import QuerySqlRequest
+from warded.contracts import ExplainQueryRequest, QuerySqlRequest
 from warded.errors import ErrorCode, WardedError
 from warded.service import Warded
 from warded.types import Surface
@@ -95,3 +100,81 @@ def test_m1_ordinary_builders_and_recursion_still_run(app: Warded) -> None:
         "marketing",
     )
     assert counted == [[5, 3]]
+
+
+# =========================================================================== H1
+
+
+def _same_refusal(hidden: WardedError, missing: WardedError, name: str) -> None:
+    """Two refusals that differ only by the name the caller wrote."""
+    assert hidden.code is missing.code is ErrorCode.UNKNOWN_RELATION
+    assert hidden.message.replace(name, "zzz") == missing.message
+    assert hidden.candidates == missing.candidates
+    assert {k: str(v).replace(name, "zzz") for k, v in hidden.details.items()} == {
+        k: str(v) for k, v in missing.details.items()
+    }
+
+
+@pytest.mark.parametrize(
+    ("who", "source", "name", "sql"),
+    [
+        ("ana", None, "marketing", "SELECT count(*) FROM {}.campaigns"),
+        ("ana", None, "marketing", "SELECT * FROM {}.main.campaigns"),
+        ("ana", "shop", "marketing", "SELECT * FROM {}.campaigns"),
+        ("mo", None, "shop", "SELECT count(*) FROM {}.orders"),
+        (
+            "mo",
+            None,
+            "shop",
+            "SELECT a.campaign_id FROM marketing.attributed_orders a JOIN {}.orders o ON o.id = a.order_id",
+        ),
+        ("mo", "marketing", "shop", "SELECT count(*) FROM {}.customers"),
+    ],
+)
+def test_h1_a_hidden_source_fails_like_a_missing_one(
+    app: Warded, who: str, source: str | None, name: str, sql: str
+) -> None:
+    hidden = _error(app, who, sql.format(name), source)
+    missing = _error(app, who, sql.format("zzz"), source)
+    _same_refusal(hidden, missing, name)
+    with pytest.raises(WardedError) as explained:
+        app.explain_query(as_(who), ExplainQueryRequest(sql=sql.format(name), source=source))
+    _same_refusal(explained.value, missing, name)
+
+
+@pytest.fixture
+def mixed_app(demo_data: Path, tmp_path: Path) -> Iterator[Warded]:
+    """The demo plus a role that queries shop and may only discover marketing (bea)."""
+    target = tmp_path / "demo"
+    target.mkdir()
+    for name in ("warded.yaml", "sources.yaml"):
+        shutil.copy2(DEMO_DIR / name, target / name)
+    shutil.copytree(DEMO_DIR / "models", target / "models")
+    (target / "data").symlink_to(demo_data, target_is_directory=True)
+    policies = yaml.safe_load((DEMO_DIR / "policies.yaml").read_text(encoding="utf-8"))
+    analyst = policies["roles"]["analyst"]
+    policies["roles"]["looker"] = {
+        "description": "Queries shop; may only see that marketing exists.",
+        "grants": [*analyst["grants"], {"path": "marketing", "privileges": ["discover"]}],
+        "masks": analyst["masks"],
+        "row_filters": analyst["row_filters"],
+    }
+    policies["principals"].append({"subject": "bea", "roles": ["looker"]})
+    (target / "policies.yaml").write_text(yaml.safe_dump(policies), encoding="utf-8")
+    with Warded(load_project(target), environ={}) as warded:
+        warded.audit_sink = MemorySink()
+        yield warded
+
+
+@pytest.mark.parametrize("source", [None, "shop"])
+def test_h1_a_source_the_caller_can_see_but_not_query_is_cross_source_denied(
+    mixed_app: Warded, source: str | None
+) -> None:
+    error = _error(mixed_app, "bea", "SELECT count(*) FROM marketing.campaigns", source)
+    assert error.code is ErrorCode.CROSS_SOURCE_DENIED
+    assert error.details["source"] == "marketing"
+
+
+def test_h1_a_pinned_call_naming_a_visible_source_is_cross_source_denied(app: Warded) -> None:
+    error = _error(app, "ada", "SELECT count(*) AS n FROM marketing.campaigns", "shop")
+    assert error.code is ErrorCode.CROSS_SOURCE_DENIED  # corpus case xs-016

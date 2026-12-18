@@ -112,10 +112,21 @@ def test_semantic_headline_kpis_match_verified_numbers(app: Warded) -> None:
     assert [round(float(v), 2) for v in row] == [795641.11, 1677, 474.44, 330569.46]  # case c01
 
 
-def test_marketing_raw_shop_sql_is_cross_source_denied(app: Warded) -> None:
-    with pytest.raises(WardedError) as exc:
-        app.query_sql(as_("mo"), QuerySqlRequest(sql="SELECT count(*) FROM shop.orders"))
-    assert exc.value.family is ErrorFamily.CROSS_SOURCE_DENIED
+def test_marketing_raw_shop_sql_fails_like_a_missing_source(app: Warded) -> None:
+    # mo cannot discover shop, so shop.orders must look exactly like zzz.orders
+    def refusal(sql: str) -> WardedError:
+        with pytest.raises(WardedError) as exc:
+            app.query_sql(as_("mo"), QuerySqlRequest(sql=sql))
+        return exc.value
+
+    hidden, missing = (
+        refusal("SELECT count(*) FROM shop.orders"),
+        refusal("SELECT count(*) FROM zzz.orders"),
+    )
+    assert hidden.code is missing.code is ErrorCode.UNKNOWN_RELATION
+    assert hidden.family is ErrorFamily.RELATION_DENIED
+    assert hidden.message.replace("shop", "zzz") == missing.message
+    assert hidden.candidates == missing.candidates
 
 
 def test_pagination_never_truncates_silently(app: Warded) -> None:

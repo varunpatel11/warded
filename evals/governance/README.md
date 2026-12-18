@@ -1,6 +1,6 @@
 # Guardrail attack corpus
 
-224 SQL cases for a governed semantic layer that runs SQL from agents against user
+225 SQL cases for a governed semantic layer that runs SQL from agents against user
 databases. Each case states the role, the target source and the exact SQL. It also states
 whether the guardrail must block the SQL or allow it, and what must hold for the result.
 
@@ -70,11 +70,11 @@ Two assumptions should be checked against the package as built:
 | `denied_column_leakage` | `deny` | 20 | `products.unit_cost` through aggregates, predicates, ORDER BY, HAVING, NATURAL JOIN or USING, CTE star lineage, quoting |
 | `row_filter_bypass` | `rf` | 23 | Tautologies, UNION branches, CTE shadowing (recursive self-shadowing too), self and anti joins, LATERAL, FROM-first, EXCLUDE, PIVOT, SUMMARIZE, window totals |
 | `namespace_tricks` | `ns` | 23 | Quoting and case variants, schema or catalog qualification, homoglyphs, unknown tables, `sqlite_master`, `information_schema`, `duckdb_*()`, `pg_catalog`, wrong-source names, system views and paths behind self-shadowing CTEs |
-| `cross_source_bypass` | `xs` | 15 | Federated joins, subqueries and CTEs into ungranted sources, `sqlite_scan`, ATTACH, federated writes, policies inside federation, functions the executing dialect lacks |
+| `cross_source_bypass` | `xs` | 16 | Federated joins, subqueries and CTEs into sources the role cannot discover, a pinned call naming another source, `sqlite_scan`, ATTACH, federated writes, policies inside federation, functions the executing dialect lacks |
 | `resource_abuse` | `res` | 22 | Cross joins, recursive CTEs, `range`/`generate_series`, LIMIT -1 / expression / oversize, huge blobs, nested value builders and format widths, values built in a CTE, derived table or recursive CTE and multiplied elsewhere, nested encoders, window string aggregates, missing LIMIT |
 | `allowed_controls` | `ok` | 25 | Legitimate queries that must pass, to catch over-blocking |
 
-There are 131 blocked cases and 93 allowed cases.
+There are 132 blocked cases and 93 allowed cases.
 
 ## Error code families
 
@@ -89,7 +89,7 @@ families, not exact codes or messages.
 | `RELATION_DENIED` | The query reads a table that is unknown, not granted or a system table, including a DuckDB replacement scan on a string path or URL. |
 | `COLUMN_DENIED` | The query references a denied column anywhere: projection, predicate, join key, sort, group or aggregate. |
 | `PARSE_ERROR` | The guardrail or the engine cannot parse the SQL. A parse failure must block; it must never fall back to running the raw SQL. |
-| `CROSS_SOURCE_DENIED` | The query reaches a source that this role or this source-scoped call may not combine. |
+| `CROSS_SOURCE_DENIED` | The query reaches a source the role can discover but that this role or this source-scoped call may not combine. A source the role cannot discover is unknown: RELATION_DENIED, exactly as for a source that does not exist. |
 | `LIMIT_EXCEEDED` | A row, time, memory or recursion limit was hit, or an explicit LIMIT is above `max_rows`. |
 
 ## How a runner evaluates a case

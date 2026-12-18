@@ -12,15 +12,17 @@ Reference forms (docs/DESIGN.md section 5.3):
 Pinned call (``source`` given; SQL in the source's native dialect)
     ``table``, ``schema.table``, ``native_catalog.schema.table`` resolve inside the source
     via ``Catalog.resolve_native``. If the first part of a multi-part name is the name of
-    *another* configured source, raise CROSS_SOURCE_DENIED (the call is pinned). If the
-    pinned source itself is not queryable by the role (``source_gate`` false), unknown
-    and known relations alike raise RELATION_DENIED family errors (never reveal which).
+    *another* configured source that the caller can discover, raise CROSS_SOURCE_DENIED
+    (the call is pinned). If the pinned source itself is not queryable by the role
+    (``source_gate`` false), unknown and known relations alike raise RELATION_DENIED
+    family errors (never reveal which).
 
 Cross-source call (no ``source``; SQL in DuckDB dialect)
     ``source.table``, ``source.schema.table``, ``source.catalog.schema.table`` pick the
     source by its first part; ``table`` and ``schema.table`` must match exactly one
-    visible relation across sources. For every source referenced, ``source_gate`` must
-    be true, else CROSS_SOURCE_DENIED (the role may not read that source with SQL).
+    visible relation across sources. A referenced source that the caller can discover
+    must have ``source_gate`` true, else CROSS_SOURCE_DENIED (the role may see the
+    source but not read it with SQL).
 
 Always
     Unknown names -> UNKNOWN_RELATION (family RELATION_DENIED) with visible candidates
@@ -28,6 +30,8 @@ Always
     ``information_schema``, ``pg_catalog``, ``duckdb_*``) are never catalogued, so they
     are unknown; a quoted string used as a table (a DuckDB replacement scan such as
     ``FROM '/etc/passwd'``) is unknown; semantic relations are not SQL tables in v1.
+    A source the caller cannot discover does not exist for it: its name is read as any
+    other name part, so ``hidden.table`` fails exactly like ``missing.table``.
 
 Implementation notes:
 
@@ -159,12 +163,18 @@ class _Binder:
         return [names[h] for h in hits]
 
     def source_named(self, ident: exp.Expr) -> str | None:
-        """The configured source a name part refers to, if any (exact, then folded)."""
+        """The configured source a name part refers to, if the caller can discover it
+        (exact, then folded). A source the caller cannot discover is not a source for
+        it, so its name gets no special treatment and fails like any unknown name."""
         name = ident.name
         if name in self.sources:
-            return name
-        folded = [s for s in self.sources if s.lower() == name.lower()]
-        return folded[0] if len(folded) == 1 else None
+            found: str | None = name
+        else:
+            folded = [s for s in self.sources if s.lower() == name.lower()]
+            found = folded[0] if len(folded) == 1 else None
+        if found is None or not self.visible(NamespacePath((found,))):
+            return None
+        return found
 
     # ------------------------------------------------------------------ CTE scoping
 
@@ -220,7 +230,8 @@ class _Binder:
         named = self.source_named(parts[0]) if len(parts) >= 2 else None
         if named is not None and not self.gate(named):
             # Refuse on the gate before resolving, so relation names inside a source the
-            # role cannot read are never probed. Only the source name is confirmed.
+            # role cannot read are never probed. The caller can discover the source, so
+            # naming it confirms nothing new.
             raise WardedError(
                 ErrorCode.CROSS_SOURCE_DENIED,
                 f"Your role may not read source {named!r} with SQL.",
@@ -228,7 +239,7 @@ class _Binder:
                 position=self.position(table),
                 details={"source": named},
             )
-        source = named if named is not None and self.visible(NamespacePath((named,))) else None
+        source = named
         rest = parts[1:] if source is not None else parts
         if not rest or len(rest) > 3:
             raise self.unknown(table, written, None)

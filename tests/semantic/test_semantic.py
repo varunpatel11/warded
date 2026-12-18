@@ -16,8 +16,6 @@ from warded.semantic import SemanticCompilerImpl, build_registry
 from warded.semantic.ossie import OSSIE_VERSION, export_ossie, import_ossie
 from warded.types import Address, FilterOp, NamespacePath, RelationKind, TimeGrain
 
-pytestmark = pytest.mark.pending("WP-3")
-
 
 def everything(_: NamespacePath) -> bool:
     return True

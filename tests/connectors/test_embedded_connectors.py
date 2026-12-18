@@ -13,8 +13,6 @@ from warded.errors import ErrorCode, WardedError
 from warded.interfaces import Connector
 from warded.ir import IntrospectionScope
 
-pytestmark = pytest.mark.pending("WP-1")
-
 
 def _connector(cfg: LoadedConfig, name: str) -> Connector:
     source = next(s for s in cfg.sources.sources if s.name == name)
@@ -71,7 +69,13 @@ def test_max_rows_sets_overflow(demo_config: LoadedConfig, demo_data: Path) -> N
     ("name", "sql"),
     [
         ("shop", "SELECT count(*) FROM order_items a, order_items b, order_items c"),
-        ("marketing", "SELECT count(*) FROM ad_spend_daily a, ad_spend_daily b, ad_spend_daily c"),
+        # DuckDB 2.x counts the 3-way cross product (2e9 rows) in ~0.25 s, inside the
+        # budget, so the 4-way product keeps the statement longer than the timeout.
+        (
+            "marketing",
+            "SELECT count(*) FROM ad_spend_daily a, ad_spend_daily b, ad_spend_daily c,"
+            " ad_spend_daily d",
+        ),
     ],
 )
 def test_timeout_cancels(demo_config: LoadedConfig, demo_data: Path, name: str, sql: str) -> None:

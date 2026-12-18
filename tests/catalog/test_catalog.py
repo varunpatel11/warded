@@ -9,8 +9,6 @@ from warded.catalog.namespace import NamespaceCatalog
 from warded.errors import ErrorCode, WardedError
 from warded.types import Address, NamespacePath, NodeType, RelationKind
 
-pytestmark = pytest.mark.pending("WP-1")
-
 
 def _catalog() -> NamespaceCatalog:
     return NamespaceCatalog(demo_sources(), demo_relations(), version="v1")

@@ -16,7 +16,18 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from warded.config.models import LimitsConfig, SourceConfig
+from warded.config.models import (
+    BigQuerySource,
+    DatabricksSource,
+    DuckDBSource,
+    LimitsConfig,
+    MySQLSource,
+    PostgresSource,
+    SnowflakeSource,
+    SourceConfig,
+    SqliteSource,
+)
+from warded.errors import ErrorCode, WardedError
 from warded.interfaces import Connector
 
 __all__ = ["create_connector"]
@@ -29,4 +40,20 @@ def create_connector(source: SourceConfig, *, project_dir: Path, limits: LimitsC
     extra to install, e.g. ``pip install 'warded[postgres]'``. Does not connect yet;
     the first ``introspect``/``execute``/``ping`` does.
     """
-    raise NotImplementedError("WP-1: connectors.create_connector")
+    if isinstance(source, SqliteSource):
+        from warded.connectors.sqlite_conn import SqliteConnector
+
+        return SqliteConnector(source, project_dir=project_dir, limits=limits)
+    if isinstance(source, DuckDBSource):
+        from warded.connectors.duckdb_conn import DuckDBConnector
+
+        return DuckDBConnector(source, project_dir=project_dir, limits=limits)
+    if isinstance(
+        source, PostgresSource | MySQLSource | SnowflakeSource | BigQuerySource | DatabricksSource
+    ):
+        from warded.connectors.sqlalchemy_conn import SqlAlchemyConnector
+
+        return SqlAlchemyConnector(source, limits=limits)
+    raise WardedError(  # pragma: no cover - the config union is exhaustive
+        ErrorCode.CONFIG_INVALID, f"Unsupported source type for source '{source.name}'."
+    )

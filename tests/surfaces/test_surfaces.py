@@ -40,4 +40,7 @@ def test_rest_requires_bearer_token(demo_app: tuple[Warded, MemorySink]) -> None
     response = client.get("/v1/whoami")
     assert response.status_code == 401
     assert response.json()["code"] == "UNAUTHENTICATED"
-    assert not sink.events  # refused at the transport, before the service ran
+    (event,) = sink.events  # refused at the transport, and still audited
+    assert (event.tool, event.surface, event.outcome) == ("whoami", "rest", "denied")
+    assert event.error_code == "UNAUTHENTICATED" and event.principal is None
+    assert response.json()["query_id"] == event.query_id

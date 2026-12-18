@@ -27,6 +27,10 @@ so a bad argument is the same INVALID_REQUEST ``ErrorDetail`` as on MCP and the 
 Request bodies are therefore declared as JSON objects whose OpenAPI schema is the
 contract model's.
 
+Every request that reaches a tool route is audited, including those refused before the
+service runs: no credentials (UNAUTHENTICATED, checked before the body) and a body that
+is not a JSON object (INVALID_REQUEST).
+
 ``/healthz`` and ``/readyz`` need no identity, so they answer only whether the service is
 up: no source names, statuses or config version. Authenticated callers see the sources
 they may discover with ``list_namespace``; operators run ``warded check``.
@@ -43,6 +47,7 @@ from fastapi import Body, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
 
 from warded.context import Credentials
 from warded.contracts import TOOL_MODELS
@@ -80,15 +85,17 @@ def _warded_error_response(error: WardedError) -> JSONResponse:
     return _error_response(error.to_detail(), error.http_status)
 
 
-def _credentials(request: Request) -> Credentials:
+def _credentials(request: Request) -> tuple[Credentials, WardedError | None]:
+    """The request's credentials, and the refusal when it carries none at all."""
     headers = {k.lower(): v for k, v in request.headers.items()}
     auth = headers.pop("authorization", None)
     bearer = auth[7:].strip() or None if auth and auth[:7].lower() == "bearer " else None
+    credentials = Credentials(surface=Surface.REST, bearer_token=bearer, headers=headers)
     if bearer is None and _PROXY_SECRET_HEADER not in headers:
-        raise WardedError(
+        return credentials, WardedError(
             ErrorCode.UNAUTHENTICATED, "Send 'Authorization: Bearer <token>' with every request."
         )
-    return Credentials(surface=Surface.REST, bearer_token=bearer, headers=headers)
+    return credentials, None
 
 
 def _query_arguments(request: Request, **path: Any) -> dict[str, Any]:
@@ -134,13 +141,33 @@ def create_app(app: Warded, *, prefix: str | None = None) -> FastAPI:
     async def _on_warded_error(request: Request, exc: WardedError) -> JSONResponse:
         return _warded_error_response(exc)
 
-    @api.exception_handler(RequestValidationError)
-    async def _on_bad_body(request: Request, exc: RequestValidationError) -> JSONResponse:
-        error = WardedError(ErrorCode.INVALID_REQUEST, "The request body must be a JSON object.")
+    def refuse(
+        tool: str,
+        credentials: Credentials,
+        error: WardedError,
+        arguments: dict[str, Any] | None = None,
+    ) -> JSONResponse:
+        """Audit a refusal made before the service ran, then answer with it."""
+        try:
+            app.refuse(tool, credentials, error, arguments)
+        except WardedError as refused:
+            error = refused  # now carries the query id of its audit record
         return _warded_error_response(error)
 
+    @api.exception_handler(RequestValidationError)
+    async def _on_bad_body(request: Request, exc: RequestValidationError) -> JSONResponse:
+        route = request.scope.get("route")
+        tool = str(getattr(route, "name", "") or request.url.path)
+        credentials, missing = _credentials(request)
+        error = missing or WardedError(
+            ErrorCode.INVALID_REQUEST, "The request body must be a JSON object."
+        )
+        return await run_in_threadpool(refuse, tool, credentials, error)
+
     def run(tool: str, request: Request, arguments: dict[str, Any]) -> Response:
-        credentials = _credentials(request)
+        credentials, missing = _credentials(request)
+        if missing is not None:
+            return refuse(tool, credentials, missing, arguments)
         try:
             result = app.call(tool, credentials, arguments)
         except WardedError:

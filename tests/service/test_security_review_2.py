@@ -11,8 +11,10 @@ from pathlib import Path
 import pytest
 import sqlglot
 import yaml
+from fastapi.testclient import TestClient
 from sqlglot.errors import OptimizeError
 
+from support.project import DEMO_TOKENS
 from tests_paths import DEMO_DIR
 from warded.audit.sinks import MemorySink
 from warded.config import load_project
@@ -297,3 +299,79 @@ def test_n7_the_cli_debug_flag_turns_on_debug_logs(demo_data: Path) -> None:
             log.removeHandler(handler)
         log.setLevel(logging.NOTSET)
         log.propagate = True
+
+
+# =========================================================================== L1
+
+
+def _client(app: Warded) -> TestClient:
+    from warded.surfaces.rest import create_app
+
+    return TestClient(create_app(app))
+
+
+SQL_WITH_LITERAL = {"sql": "SELECT email FROM customers WHERE name = 'Jane'", "source": "shop"}
+
+
+@pytest.mark.parametrize(
+    ("headers", "body", "status", "code", "subject", "fingerprinted"),
+    [
+        ({}, SQL_WITH_LITERAL, 401, "UNAUTHENTICATED", None, True),
+        (
+            {"Authorization": "Bearer nope"},
+            SQL_WITH_LITERAL,
+            401,
+            "UNAUTHENTICATED",
+            None,
+            True,
+        ),
+        (
+            {"Authorization": f"Bearer {DEMO_TOKENS['ana']}"},
+            {**SQL_WITH_LITERAL, "bogus": 1},
+            400,
+            "INVALID_REQUEST",
+            "ana",
+            True,
+        ),
+        (
+            {"Authorization": f"Bearer {DEMO_TOKENS['ana']}"},
+            b"{not json",
+            400,
+            "INVALID_REQUEST",
+            "ana",
+            False,
+        ),
+        ({}, b"{not json", 401, "UNAUTHENTICATED", None, False),
+    ],
+)
+def test_l1_every_rest_refusal_is_audited(
+    make_app: Make,
+    headers: dict[str, str],
+    body: object,
+    status: int,
+    code: str,
+    subject: str | None,
+    fingerprinted: bool,
+) -> None:
+    app, sink = make_app()
+    client = _client(app)
+    if isinstance(body, bytes):
+        response = client.post(
+            "/v1/query/sql",
+            content=body,
+            headers={**headers, "Content-Type": "application/json"},
+        )
+    else:
+        response = client.post("/v1/query/sql", json=body, headers=headers)
+    assert (response.status_code, response.json()["code"]) == (status, code)
+    (event,) = sink.events
+    assert (event.tool, event.surface, event.error_code) == ("query_sql", "rest", code)
+    assert response.json()["query_id"] == event.query_id
+    assert (event.principal.subject if event.principal else None) == subject
+    if fingerprinted:
+        assert event.sql_fingerprint is not None
+        assert event.sql_fingerprint.startswith("sha256-tokens:")
+        assert event.sql is not None and "Jane" not in event.sql  # literals stay redacted
+        assert event.objects == ["customers"]
+    else:
+        assert event.sql_fingerprint is None

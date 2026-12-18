@@ -530,7 +530,15 @@ class Warded:
                 request={"sql": sql, "source": source},
             )
 
-        return self._run("query_sql", credentials, request.role, body, admit=True)
+        return self._run(
+            "query_sql",
+            credentials,
+            request.role,
+            body,
+            admit=True,
+            sql=request.sql,
+            source=request.source,
+        )
 
     def explain_query(
         self, credentials: Credentials, request: ExplainQueryRequest
@@ -556,7 +564,15 @@ class Warded:
             draft.federated = plan.federated
             return self._explanation(ctx, request, bound, governed, plan)
 
-        return self._run("explain_query", credentials, request.role, body, admit=True)
+        return self._run(
+            "explain_query",
+            credentials,
+            request.role,
+            body,
+            admit=True,
+            sql=request.sql,
+            source=request.source,
+        )
 
     def explain_grants(
         self, credentials: Credentials, request: ExplainGrantsRequest
@@ -608,7 +624,7 @@ class Warded:
         try:
             request = models[0].model_validate(dict(arguments))
         except ValidationError as exc:
-            self._refuse(tool, credentials, _validation_error(exc))
+            self._refuse(tool, credentials, _validation_error(exc), arguments)
         handlers: dict[str, Callable[[Credentials, Any], BaseModel]] = {
             "whoami": self.whoami,
             "list_namespace": self.list_namespace,
@@ -653,7 +669,12 @@ class Warded:
         body: Callable[[CallContext, _AuditDraft], R],
         *,
         admit: bool = False,
+        sql: str | None = None,
+        source: str | None = None,
     ) -> R:
+        """Run one tool call in the frame. ``sql`` is the caller's SQL, recorded from its
+        tokens before anything else, so a call refused before the body (bad credentials,
+        an unknown role, a full budget) is still fingerprinted in the audit record."""
         query_id = new_query_id()
         started = time.monotonic()
         draft = _AuditDraft()
@@ -662,6 +683,8 @@ class Warded:
         result: R | None = None
         error: WardedError | None = None
         try:
+            if sql is not None:
+                self._note_sql(draft, sql, source, self._config.project.limits)
             principal = self._resolver.resolve(credentials)
             active = self._policy.active_role(principal, role)
             limits = self.limits_for(active)
@@ -721,10 +744,36 @@ class Warded:
             raise WardedError(ErrorCode.INTERNAL_ERROR)
         return result
 
-    def _refuse(self, tool: str, credentials: Credentials, error: WardedError) -> NoReturn:
+    def refuse(
+        self,
+        tool: str,
+        credentials: Credentials,
+        error: WardedError,
+        arguments: Mapping[str, Any] | None = None,
+    ) -> NoReturn:
+        """Audit and raise a refusal a surface made before it could call the tool, such as
+        a request without credentials or a body that is not a JSON object. Every refusal
+        is audited, with the principal when the credentials are valid and the SQL's
+        fingerprint when ``arguments`` carry SQL."""
+        self._refuse(tool[:100], credentials, error, arguments)
+
+    def _refuse(
+        self,
+        tool: str,
+        credentials: Credentials,
+        error: WardedError,
+        arguments: Mapping[str, Any] | None = None,
+    ) -> NoReturn:
         """Audit and raise a refusal found before the tool body (validation, retired or
-        unknown tools). The principal is recorded when the credentials are valid."""
+        unknown tools). The principal is recorded when the credentials are valid, and
+        SQL in ``arguments`` is fingerprinted from its tokens."""
         query_id = new_query_id()
+        draft = _AuditDraft()
+        if isinstance(arguments, Mapping):
+            sql, source = arguments.get("sql"), arguments.get("source")
+            if isinstance(sql, str):
+                source_name = source if isinstance(source, str) else None
+                self._note_sql(draft, sql, source_name, self._config.project.limits)
         principal: Principal | None = None
         try:
             principal = self._resolver.resolve(credentials)
@@ -738,7 +787,7 @@ class Warded:
             credentials=credentials,
             principal=principal,
             role=None,
-            draft=_AuditDraft(),
+            draft=draft,
             error=error,
             duration_ms=0.0,
         )
@@ -905,6 +954,26 @@ class Warded:
             )
         return self._catalog.source(source)
 
+    def _note_sql(
+        self, draft: _AuditDraft, sql: str, source: str | None, limits: LimitsConfig
+    ) -> None:
+        """Record caller SQL in the audit draft from its tokens, before it is parsed or the
+        caller authenticated, so a refused attempt is still fingerprinted and searchable
+        by the names it wrote (literals redacted). SQL longer than ``max_sql_chars`` is
+        only hashed."""
+        draft.mode = QueryMode.SQL
+        draft.pinned_source = source
+        if len(sql) > limits.max_sql_chars:
+            draft.sql_fingerprint = _raw_fingerprint(sql)
+            return
+        audit_cfg = self._config.project.audit
+        record = raw_sql_record(
+            sql, dialect=self._token_dialect(source), redact=audit_cfg.redact_literals
+        )
+        draft.sql_fingerprint = record.fingerprint
+        draft.sql = record.sql if audit_cfg.include_sql else None
+        draft.objects = record.objects
+
     def _token_dialect(self, source: str | None) -> str:
         if source is not None:
             try:
@@ -943,23 +1012,13 @@ class Warded:
         source: str | None,
         limits: LimitsConfig,
     ) -> BoundQuery:
-        draft.mode = QueryMode.SQL
-        draft.pinned_source = source
         audit_cfg = self._config.project.audit
+        self._note_sql(draft, sql, source, limits)
         if len(sql) > limits.max_sql_chars:
-            draft.sql_fingerprint = _raw_fingerprint(sql)
             raise _invalid(
                 f"The SQL is longer than {limits.max_sql_chars} characters.",
                 max_sql_chars=limits.max_sql_chars,
             )
-        # Until the guard accepts the SQL, the audit record is built from its tokens, so
-        # a refused attempt is still fingerprinted and searchable by the names it wrote.
-        record = raw_sql_record(
-            sql, dialect=self._token_dialect(source), redact=audit_cfg.redact_literals
-        )
-        draft.sql_fingerprint = record.fingerprint
-        draft.sql = record.sql if audit_cfg.include_sql else None
-        draft.objects = record.objects
         dialect = CANONICAL_DIALECT
         if source is not None:
             dialect = self._pinned_source(ctx, source).dialect

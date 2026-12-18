@@ -369,6 +369,44 @@ def test_executor_respects_the_deadline(make_ctx: Ctx) -> None:
     assert exc.value.code is ErrorCode.TIMEOUT
 
 
+class _ValueConn:
+    name, dialect = "src", "duckdb"
+
+    def __init__(self, value: object) -> None:
+        self.value = value
+
+    def execute(self, sql: str, *, max_rows: int, timeout_s: float) -> FetchResult:
+        return FetchResult((RawColumn("x"),), [(1,), (self.value,)], False)
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["é" * 600, b"\x00" * 1_001, ["ab"] * 400, {"k": "v" * 1_000}, ("x", ["y" * 600, "z" * 600])],
+)
+def test_executor_refuses_values_above_max_value_bytes(make_ctx: Ctx, value: object) -> None:
+    ex = ExecutorImpl(
+        {"src": _ValueConn(value)},  # type: ignore[dict-item]
+        limits=LimitsConfig(max_value_bytes=1_000),
+        federation=FederationConfig(),
+        cache=TtlCache(ttl_s=60, max_entry_bytes=10_000_000),
+    )
+    with pytest.raises(WardedError) as exc:
+        ex.execute(_single_plan(PageSpec(0, 4, 100)), make_ctx("ada"))
+    assert exc.value.code is ErrorCode.RESULT_TOO_LARGE
+    assert exc.value.details == {"source": "src", "max_value_bytes": 1_000, "fragment": "f1"}
+
+
+@pytest.mark.parametrize("value", ["é" * 300, b"\x00" * 900, ["ab"] * 200, 10**30, None, 1.5])
+def test_executor_passes_values_within_max_value_bytes(make_ctx: Ctx, value: object) -> None:
+    ex = ExecutorImpl(
+        {"src": _ValueConn(value)},  # type: ignore[dict-item]
+        limits=LimitsConfig(max_value_bytes=1_000),
+        federation=FederationConfig(),
+    )
+    raw = ex.execute(_single_plan(PageSpec(0, 4, 100)), make_ctx("ada"))
+    assert raw.rows == [(1,), (value,)]
+
+
 # --------------------------------------------------------------------------- shaping
 
 

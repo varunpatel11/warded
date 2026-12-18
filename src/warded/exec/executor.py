@@ -11,6 +11,11 @@
 - Cache (optional): key ``sha256(source | fragment sql | config version)``; only
   fragment results are cached; identity and authorization are never cached. Different
   roles produce different governed SQL, hence different keys.
+- Value sizes: every value fetched from a source or the federation engine must fit
+  ``limits.max_value_bytes`` (RESULT_TOO_LARGE otherwise), so an oversized value is never
+  loaded into the federation engine, cached or shaped. This is a backstop behind the
+  guard's static bound (``warded.sql.sizes``): it stops a value leaving a backend, not
+  the backend building it. SQLite enforces the same limit itself (SQLITE_LIMIT_LENGTH).
 
 The page size of a final fragment is ``fragment.row_cap`` (the planner sets it from
 ``warded.plan.paging.page_take``); ``has_more`` and ``truncated`` come from
@@ -27,6 +32,8 @@ from collections.abc import Mapping, Sequence
 from concurrent.futures import FIRST_EXCEPTION, Future, ThreadPoolExecutor, wait
 from typing import Final
 
+from pydantic import JsonValue
+
 from warded.config.models import FederationConfig, LimitsConfig
 from warded.context import CallContext
 from warded.errors import ErrorCode, WardedError
@@ -36,11 +43,12 @@ from warded.ir import FetchResult, Fragment, FragmentStats, PageSpec, Plan, RawC
 from warded.plan.paging import page_flags, page_take
 from warded.types import DataType
 
-__all__ = ["ExecutorImpl"]
+__all__ = ["ExecutorImpl", "check_value_sizes", "value_bytes"]
 
 _MAX_PARALLEL_FRAGMENTS: Final = 4
 _UNAVAILABLE_RETRIES: Final = 2
 _RETRY_BASE_S: Final = 0.05
+_SCALAR_BYTES: Final = 16  # numbers, dates and other fixed-size values
 
 
 class _Outcome:
@@ -139,6 +147,7 @@ class ExecutorImpl:
             result = engine.run(
                 remainder_sql, max_rows=take, timeout_s=self._timeout(ctx, plan.page)
             )
+        check_value_sizes(result.rows, self._limits.max_value_bytes, source="federation")
         has_more, truncated = page_flags(
             plan.page, returned=len(result.rows), overflow=result.overflow
         )
@@ -212,6 +221,12 @@ class ExecutorImpl:
                 if ctx.remaining_s() <= pause:
                     raise
                 time.sleep(pause)
+        check_value_sizes(
+            result.rows,
+            self._limits.max_value_bytes,
+            source=fragment.source,
+            fragment=fragment.fragment_id,
+        )
         if self._cache is not None and key is not None:
             self._cache.put(key, result)
         return _Outcome(fragment, result, cached=False, age=None)
@@ -244,3 +259,44 @@ def _typed_columns(plan: Plan, outcome: _Outcome) -> list[tuple[RawColumn, DataT
     if not out:
         raise WardedError(ErrorCode.INTERNAL_ERROR, f"fragment {frag.fragment_id} has no columns")
     return out
+
+
+def value_bytes(value: object, limit: int) -> int:
+    """Approximate size of a fetched value in bytes: exact for text and binary values,
+    summed over lists, tuples and maps. Stops counting once the total passes ``limit``."""
+    if isinstance(value, str):
+        chars = len(value)
+        if chars > limit or 4 * chars <= limit:  # UTF-8 takes 1 to 4 bytes per character
+            return chars
+        return len(value.encode("utf-8", "surrogatepass"))
+    if isinstance(value, bytes | bytearray | memoryview):
+        return len(value)
+    if isinstance(value, list | tuple | set | frozenset | dict):
+        items = (x for pair in value.items() for x in pair) if isinstance(value, dict) else value
+        total = 0
+        for item in items:
+            total += value_bytes(item, limit - total) + 1
+            if total > limit:
+                break
+        return total
+    return _SCALAR_BYTES
+
+
+def check_value_sizes(
+    rows: Sequence[Sequence[object]], limit: int, *, source: str, fragment: str | None = None
+) -> None:
+    """RESULT_TOO_LARGE when a fetched value is larger than ``limit`` bytes."""
+    for row in rows:
+        for value in row:
+            if value is None or isinstance(value, bool | int | float):
+                continue
+            if value_bytes(value, limit) > limit:
+                details: dict[str, JsonValue] = {"source": source, "max_value_bytes": limit}
+                if fragment is not None:
+                    details["fragment"] = fragment
+                raise WardedError(
+                    ErrorCode.RESULT_TOO_LARGE,
+                    f"A value read from {source!r} is larger than max_value_bytes ({limit}).",
+                    hint="Select fewer or smaller values, or aggregate.",
+                    details=details,
+                )

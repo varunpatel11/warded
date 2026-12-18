@@ -9,8 +9,15 @@ import sqlglot
 
 from warded.errors import ErrorCode, WardedError
 from warded.sql import guard_sql
-from warded.sql.functions import ANONYMOUS_ALLOWED
-from warded.sql.sizes import MAX_DATA_UNITS, MAX_SIZED_ARGUMENT, oversized_value, tracked_name
+from warded.sql.functions import ANONYMOUS_ALLOWED, TYPED_ALLOWED
+from warded.sql.sizes import (
+    MAX_DATA_UNITS,
+    MAX_SIZED_ARGUMENT,
+    ROWS_PER_GROUP,
+    models_class,
+    oversized_value,
+    tracked_name,
+)
 
 
 def _refusal(sql: str, dialect: str = "duckdb") -> WardedError:
@@ -24,48 +31,81 @@ def _refusal(sql: str, dialect: str = "duckdb") -> WardedError:
 
 
 @pytest.mark.parametrize(
-    "sql",
+    ("sql", "size"),
     [
         # a value built in a CTE, a derived table or a VALUES list keeps its size
-        "WITH t AS (SELECT repeat('x', 1000000) AS s) SELECT length(repeat(s, 50)) AS n FROM t",
-        "SELECT length(repeat(s, 50)) AS n FROM (SELECT repeat('x', 1000000) AS s) t",
-        "SELECT length(repeat(t.s, 2)) AS n FROM (SELECT repeat('x', 600000) AS s) AS t",
-        "WITH t(a) AS (SELECT repeat('x', 600000)) SELECT a || a AS b FROM t",
-        "WITH t AS (SELECT * FROM (SELECT repeat('x', 600000) AS s)) SELECT s || s FROM t",
-        "SELECT a || a FROM (VALUES (repeat('x', 600000))) AS v(a)",
-        "SELECT (SELECT max(s) FROM (SELECT repeat('x', 600000) s)) || 'x' || "
-        "(SELECT max(s) FROM (SELECT repeat('x', 600000) s)) AS z",
-        "SELECT * FROM (SELECT repeat('x', 600000) AS a) v, LATERAL (SELECT v.a || v.a AS b) l",
-        "SELECT a FROM (SELECT repeat('x', 600000) a UNION ALL SELECT 'y') ORDER BY a || a",
-        "SELECT repeat('x', 600000) AS a, a || a AS b",  # DuckDB lateral column alias
+        (
+            "WITH t AS (SELECT repeat('x', 1000000) AS s) SELECT length(repeat(s, 50)) AS n FROM t",
+            50_000_000,
+        ),
+        ("SELECT length(repeat(s, 50)) AS n FROM (SELECT repeat('x', 1000000) AS s) t", 50_000_000),
+        (
+            "SELECT length(repeat(t.s, 2)) AS n FROM (SELECT repeat('x', 600000) AS s) AS t",
+            1_200_000,
+        ),
+        ("WITH t(a) AS (SELECT repeat('x', 600000)) SELECT a || a AS b FROM t", 1_200_000),
+        (
+            "WITH t AS (SELECT * FROM (SELECT repeat('x', 600000) AS s)) SELECT s || s FROM t",
+            1_200_000,
+        ),
+        ("SELECT a || a FROM (VALUES (repeat('x', 600000))) AS v(a)", 1_200_000),
+        (
+            "SELECT (SELECT max(s) FROM (SELECT repeat('x', 600000) s)) || 'x' || "
+            "(SELECT max(s) FROM (SELECT repeat('x', 600000) s)) AS z",
+            1_200_001,
+        ),
+        (
+            "SELECT * FROM (SELECT repeat('x', 600000) AS a) v, LATERAL (SELECT v.a || v.a AS b) l",
+            1_200_000,
+        ),
+        (
+            "SELECT a FROM (SELECT repeat('x', 600000) a UNION ALL SELECT 'y') ORDER BY a || a",
+            1_200_000,
+        ),
+        ("SELECT repeat('x', 600000) AS a, a || a AS b", 1_200_000),  # DuckDB lateral alias
         # a replacement multiplies a column built from literals
-        "SELECT length(s) FROM (SELECT replace(s, 'x', 'yyyyyyyyyy') s "
-        "FROM (SELECT repeat('x', 1000000) s))",
-        "SELECT length(regexp_replace(repeat('x', 100000), '.', 'yyyyyyyyyyyy', 'g')) AS n",
-        "SELECT length(array_to_string(string_split(repeat('a,', 400000), ','), "
-        "repeat('y', 100))) AS n",
+        (
+            "SELECT length(s) FROM (SELECT replace(s, 'x', 'yyyyyyyyyy') s "
+            "FROM (SELECT repeat('x', 1000000) s))",
+            10_000_000,
+        ),
+        (
+            "SELECT length(regexp_replace(repeat('x', 100000), '.', 'yyyyyyyyyyyy', 'g')) AS n",
+            1_300_013,
+        ),
+        (
+            "SELECT length(array_to_string(string_split(repeat('a,', 400000), ','), "
+            "repeat('y', 100))) AS n",
+            80_800_101,
+        ),
         # doubling through a chain of CTEs
-        "WITH a AS (SELECT repeat('x', 1000) s), b AS (SELECT s || s s FROM a), "
-        "c AS (SELECT s || s s FROM b), d AS (SELECT s || s s FROM c), "
-        "e AS (SELECT s || s s FROM d), f AS (SELECT s || s s FROM e), "
-        "g AS (SELECT s || s s FROM f), h AS (SELECT s || s s FROM g), "
-        "i AS (SELECT s || s s FROM h), j AS (SELECT s || s s FROM i), "
-        "k AS (SELECT s || s s FROM j) SELECT length(s) FROM k",
+        (
+            "WITH a AS (SELECT repeat('x', 1000) s), b AS (SELECT s || s s FROM a), "
+            "c AS (SELECT s || s s FROM b), d AS (SELECT s || s s FROM c), "
+            "e AS (SELECT s || s s FROM d), f AS (SELECT s || s s FROM e), "
+            "g AS (SELECT s || s s FROM f), h AS (SELECT s || s s FROM g), "
+            "i AS (SELECT s || s s FROM h), j AS (SELECT s || s s FROM i), "
+            "k AS (SELECT s || s s FROM j) SELECT length(s) FROM k",
+            1_024_000,
+        ),
         # encoders and casts compound when nested
-        "SELECT length(hex(hex(hex(hex(hex(repeat('x', 40000))))))) AS n",
-        "SELECT length(to_json(to_json(to_json(repeat('x', 30000))::VARCHAR)::VARCHAR)) AS n",
+        ("SELECT length(hex(hex(hex(hex(hex(repeat('x', 40000))))))) AS n", 1_280_000),
+        (
+            "SELECT length(to_json(to_json(to_json(repeat('x', 30000))::VARCHAR)::VARCHAR)) AS n",
+            1_080_000,
+        ),
         # a lambda that grows each element of a list
-        "SELECT list_transform(['a'], x -> repeat(x, 2000000)) AS l",
+        ("SELECT list_transform(['a'], x -> repeat(x, 2000000)) AS l", 2_000_000),
         # format widths and literal counts, as before
-        "SELECT length(repeat(repeat('x', 1000000), 1000000)) AS n",
-        "SELECT length(format('{:>200000000}', 1)) AS n",
+        ("SELECT length(repeat(repeat('x', 1000000), 1000000)) AS n", 1_000_000_000_000),
+        # the text, the width and one conversion's room
+        ("SELECT length(format('{:>200000000}', 1)) AS n", 13 + 200_000_000 + 400 + 1),
     ],
 )
-def test_values_built_anywhere_are_bounded(sql: str) -> None:
+def test_values_built_anywhere_are_bounded(sql: str, size: int) -> None:
     error = _refusal(sql)
     assert error.details["limit"] == MAX_SIZED_ARGUMENT
-    size = error.details["size"]
-    assert size is None or (isinstance(size, int) and size > MAX_SIZED_ARGUMENT)
+    assert error.details["size"] == size
 
 
 @pytest.mark.parametrize(
@@ -180,3 +220,106 @@ def test_the_bound_follows_the_binders_cte_scoping() -> None:
     )
     found = oversized_value(sqlglot.parse_one(as_cte, read="duckdb"), dialect="duckdb")
     assert found is not None and found.size == 2000 * 999
+
+
+# =========================================================================== review 3
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # an aggregate of an aggregate multiplies by the group size twice (security
+        # review 3: a string_agg over a string_agg kept the units of one value read)
+        "WITH l1 AS (SELECT string_agg(region) s FROM campaigns),"
+        " l2 AS (SELECT string_agg(l1.s) s FROM l1, campaigns) SELECT length(s) FROM l2",
+        "SELECT length(s) FROM (SELECT string_agg(s) s FROM (SELECT string_agg(name) s FROM c))",
+        "SELECT length(repeat(string_agg(c.name), 1000)) FROM campaigns c",
+        "SELECT length(list(l)) FROM (SELECT list(name) AS l FROM c GROUP BY region)",
+        # consumed inside the query, not only returned
+        "SELECT max(length(s)) FROM (SELECT string_agg(s) s FROM (SELECT string_agg(name) s"
+        " FROM c GROUP BY id) GROUP BY 1)",
+    ],
+)
+def test_aggregates_multiply_by_the_rows_of_their_group(sql: str) -> None:
+    error = _refusal(sql)
+    assert error.details["limit"] == MAX_DATA_UNITS
+    assert error.details["data_units"] == ROWS_PER_GROUP * ROWS_PER_GROUP
+
+
+def test_a_recursive_string_aggregate_has_no_bound() -> None:
+    error = _refusal(
+        "WITH RECURSIVE r(n, s) AS (SELECT 1, c.region FROM campaigns c WHERE c.id = 1"
+        " UNION ALL SELECT r.n + 1, string_agg(r.s) FROM r, (VALUES (1), (2)) v(x)"
+        " WHERE r.n < 60 GROUP BY r.n) SELECT max(n), max(length(s)) FROM r"
+    )
+    assert error.details["data_units"] == ROWS_PER_GROUP * ROWS_PER_GROUP
+
+
+@pytest.mark.parametrize(
+    ("dialect", "sql", "size"),
+    [
+        # positional arguments and SQLite's ',' and '!' flags carry widths too
+        ("sqlite", "SELECT printf('%1$2000000s', 'a') AS s", 11 + 2_000_000 + 400 + 1),
+        ("sqlite", "SELECT printf('%,2000000d', 1) AS s", 10 + 2_000_000 + 400 + 1),
+        ("sqlite", "SELECT printf('%!.2000000f', 1.5) AS s", 11 + 2_000_000 + 400 + 3),
+        ("duckdb", "SELECT printf('%1$2000000s', 'a') AS s", 11 + 2_000_000 + 400 + 1),
+        ("duckdb", "SELECT format('{0:>2000000}', 'a') AS s", 12 + 2_000_000 + 400 + 1),
+        ("duckdb", "SELECT format('{:*^2000000}', 'a') AS s", 12 + 2_000_000 + 400 + 1),
+        # a width of more digits than any bound is refused without parsing it
+        ("sqlite", "SELECT printf('%99999999999999999999s', 'a') AS s", None),
+    ],
+)
+def test_format_widths_are_read_in_every_syntax(dialect: str, sql: str, size: int | None) -> None:
+    error = _refusal(sql, dialect)
+    if size is None:
+        assert error.details["size"] > MAX_SIZED_ARGUMENT
+    else:
+        assert error.details["size"] == size
+
+
+@pytest.mark.parametrize(
+    ("dialect", "sql"),
+    [
+        ("sqlite", "SELECT printf('%', 1) AS s"),  # trailing %
+        ("sqlite", "SELECT printf('%y', 1) AS s"),  # unknown conversion
+        ("sqlite", "SELECT printf('%5l', 1) AS s"),  # length modifier without conversion
+        ("duckdb", "SELECT format('{', 1) AS s"),  # unclosed field
+        ("duckdb", "SELECT format('}', 1) AS s"),  # unmatched brace
+        ("duckdb", "SELECT format('{name}', 1) AS s"),  # named fields are not read
+        ("duckdb", "SELECT format('{:%Y-%m}', 1) AS s"),  # chrono specs are not read
+    ],
+)
+def test_a_format_string_the_parser_cannot_read_is_refused(dialect: str, sql: str) -> None:
+    error = _refusal(sql, dialect)
+    assert error.details["size"] is None
+    assert "format string cannot be read" in error.message
+
+
+@pytest.mark.parametrize(
+    ("dialect", "sql"),
+    [
+        (
+            "sqlite",
+            "SELECT printf('%5s|%-5s|%05.2f|%lld|%%|%q|%Q|%w|%z', 'a', 'b', 1.5, 2, 'c',"
+            " 'd', 'e', 'f') AS s",
+        ),
+        ("duckdb", "SELECT printf('%05d %x %e %c', 1, 255, 1.5, 65) AS s"),
+        ("duckdb", "SELECT format('{} {:>6} {:<{}} {{}} {0:.2f}', 1, 'a', 'b', 4) AS s"),
+    ],
+)
+def test_ordinary_format_strings_still_pass(dialect: str, sql: str) -> None:
+    guard_sql(sql, dialect=dialect, max_rows=1000)
+
+
+def test_a_function_without_a_size_rule_has_no_bound() -> None:
+    # Not reachable from the guard (the allow-list refuses it first), but the size model
+    # must refuse on its own rather than guess (security review 3).
+    tree = sqlglot.parse_one("SELECT approx_top_k(id, 10) AS t FROM c", read="duckdb")
+    found = oversized_value(tree, dialect="duckdb")
+    assert found is not None and found.size is None
+    assert "not modelled" in found.reason
+
+
+def test_every_allowed_typed_function_has_a_size_rule() -> None:
+    allowed = set().union(*TYPED_ALLOWED.values())
+    assert sorted(c.__name__ for c in allowed if not models_class(c)) == []

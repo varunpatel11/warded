@@ -1,18 +1,17 @@
 """Upper bounds on the size of every value a query builds. Owner: WP-2.
 
-The guard refuses SQL that could make a backend build a huge value (LIMIT_EXCEEDED). The
-backends do not stop this on their own: DuckDB's ``memory_limit`` does not bound the
-strings a scalar expression builds, and SQLite's length limit (``max_value_bytes``)
-stops a value only once it is built. So the bound is computed from the SQL alone, before
-anything runs.
+The guard refuses SQL that could make a backend build a huge value (LIMIT_EXCEEDED),
+from the SQL alone, before anything runs. This is defence in depth, not the guarantee:
+the bound cannot know how large stored values are or how many rows an aggregate really
+reads. What stops a query that gets past it is containment: every query runs in a
+sandbox worker with a memory limit and a hard deadline (``warded.exec.sandbox``).
 
 Model
 -----
 
 Every expression gets an upper bound ``Size(chars, data)``: its value holds at most
 ``chars`` characters that come from literals, plus ``data`` copies of values the query
-reads. A value read is a stored value (one column of one row) or, for a string or list
-aggregate, the values of one column over the rows the aggregate reads.
+reads. A value read is one stored value (one column of one row).
 
 - Literals count their length; NULL, booleans, numbers, dates and other fixed-size
   results count ``FIXED_CHARS``.
@@ -22,34 +21,37 @@ aggregate, the values of one column over the rows the aggregate reads.
   resolved exactly as the binder resolves them (``warded.sql.scoping``).
 - Builders add or multiply: concatenation adds its inputs; ``repeat`` multiplies by its
   count; ``lpad``/``rpad``/``space`` produce their length; ``format``/``printf`` add
-  their format text and widths; ``replace``/``regexp_replace`` multiply by the
-  replacement when it can be longer than the text it replaces; ``array_to_string`` and
-  ``list_aggregate`` multiply by their separator; ``list_transform`` multiplies by its
-  lambda when the lambda grows an element; encoders (``hex``, ``to_base64``,
-  ``to_json``, text casts, ...) multiply by a small constant. Counts, lengths, widths and
-  format strings must be literals.
-- String and list aggregates count their per-row literal text ``ROWS_PER_GROUP`` times
-  (a nominal group size); their data units are unchanged, since an aggregate of a
-  column is one value read.
-- A function whose size behaviour is not tracked counts ``UNKNOWN_GROWTH`` times its
-  inputs, so nesting unknown functions cannot grow a value without bound.
+  their format text, every literal width and precision and room for each conversion
+  (the format string is parsed completely, and one the parser cannot read is refused);
+  ``replace``/``regexp_replace`` multiply by the replacement when it can be longer than
+  the text it replaces; ``array_to_string`` and ``list_aggregate`` multiply by their
+  separator; ``list_transform`` multiplies by its lambda when the lambda grows an
+  element; encoders (``hex``, ``to_base64``, ``to_json``, text casts, ...) multiply by a
+  small constant. Counts, lengths, widths and format strings must be literals.
+- String and list aggregates multiply what one row contributes, literal text and data
+  units alike, by ``ROWS_PER_GROUP`` (a nominal group size). An aggregate of an
+  aggregate therefore multiplies twice, through any CTE, derived table or recursion.
+- A function without a size rule here has no bound and is refused: every function on an
+  allow-list of ``warded.sql.functions`` has a rule (a test checks it).
 - A recursive CTE is iterated to a fixed point: a recursive term that still grows a
-  column after ``_RECURSION_ROUNDS`` rounds (``s || s``, ``s || 'x'``, ``repeat(s, 2)``)
-  has no bound. Bounding the value in the term (``left(s || 'x', 100)``) is accepted.
+  column after ``_RECURSION_ROUNDS`` rounds (``s || s``, ``s || 'x'``, ``repeat(s, 2)``,
+  ``string_agg(s)``) has no bound. Bounding the value in the term
+  (``left(s || 'x', 100)``) is accepted.
 - Multiplying two sizes that both depend on the data has no bound; neither has a string
   or list aggregate used as a window function (it builds one aggregate per row).
 
-``oversized_value`` reports the first value whose bound exceeds ``MAX_SIZED_ARGUMENT``
-characters or ``MAX_DATA_UNITS`` data units, or that has no bound.
+Every node is checked, not only the values a query returns, so a value consumed inside
+the query (``length(string_agg(...))``) is bounded too. ``oversized_value`` reports the
+first value whose bound exceeds ``MAX_SIZED_ARGUMENT`` characters or ``MAX_DATA_UNITS``
+data units, or that has no bound.
 
 Not covered here (docs/DESIGN.md section 12.4): the size of the stored values and how
-many rows an aggregate reads. The row caps, the statement timeout and, on SQLite,
-``max_value_bytes`` bound those.
+many rows an aggregate reads. The sandbox's memory limit and deadline, the row caps, the
+statement timeout and ``max_value_bytes`` bound those.
 """
 
 from __future__ import annotations
 
-import re
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Final
@@ -65,9 +67,9 @@ __all__ = [
     "MAX_DATA_UNITS",
     "MAX_SIZED_ARGUMENT",
     "ROWS_PER_GROUP",
-    "UNKNOWN_GROWTH",
     "Oversized",
     "Size",
+    "models_class",
     "oversized_value",
     "tracked_name",
 ]
@@ -75,17 +77,17 @@ __all__ = [
 MAX_SIZED_ARGUMENT: Final = 1_000_000
 """Most characters from literals a value may hold, whatever the nesting or scope."""
 
-MAX_DATA_UNITS: Final = 1_000
-"""Most copies of values read (stored values or aggregates) a single value may hold."""
+MAX_DATA_UNITS: Final = 10_000
+"""Most copies of values read a single value may hold: one string or list aggregate
+(``ROWS_PER_GROUP`` rows) over an expression of up to ten values, never an aggregate of
+an aggregate."""
 
 ROWS_PER_GROUP: Final = 1_000
-"""Nominal rows a string or list aggregate concatenates, for its literal text."""
+"""Nominal rows a string or list aggregate concatenates. It multiplies both the literal
+text and the data units one row contributes."""
 
 FIXED_CHARS: Final = 64
 """Characters of a fixed-size result: a number, boolean, date, hash or UUID."""
-
-UNKNOWN_GROWTH: Final = 8
-"""Factor for a function whose size behaviour is not tracked."""
 
 _ROW_UNITS: Final = 64
 """Data units of a whole-row reference to a table (``SELECT t FROM t``)."""
@@ -94,6 +96,8 @@ _RECURSION_ROUNDS: Final = 4
 _TEXT_CAST_GROWTH: Final = 6  # a list, struct or blob rendered as text
 _JSON_GROWTH: Final = 6  # JSON escaping: a control character becomes \u00XX
 _DATE_FORMAT_GROWTH: Final = 16  # a format directive such as %A renders up to ~10 chars
+_CONVERSION_CHARS: Final = 400  # one printf conversion of a number: %f of 1e308 is 316
+_QUOTE_GROWTH: Final = 2  # SQLite %q/%Q/%w double every quote
 
 
 # =========================================================================== sizes
@@ -212,11 +216,168 @@ class _Outputs:
         return all(a.within(b) for a, b in zip(self.sizes, other.sizes, strict=True))
 
 
-# =========================================================================== size rules
+# =========================================================================== format strings
 
-_PRINTF_SPEC: Final = re.compile(r"%[-+ #0']*(\*|\d+)?(?:\.(\*|\d*))?[hlLqjzt]*[a-zA-Z%]")
-_FMT_FIELD: Final = re.compile(r"\{([^{}]*)\}")
-_DIGITS: Final = re.compile(r"\d+")
+_PRINTF_FLAGS: Final = frozenset("-+ #0',!")
+_PRINTF_LENGTHS: Final = ("hh", "ll", "h", "l", "L", "j", "z", "t")
+_PRINTF_CONVERSIONS: Final = frozenset("diouxXeEfFgGaAcspnqQwz")
+_PRINTF_QUOTING: Final = frozenset("qQw")
+_FMT_ALIGN: Final = frozenset("<>^=")
+_FMT_TYPES: Final = frozenset("aAbBcdeEfFgGosxXp?")
+_MAX_LITERAL_DIGITS: Final = 9  # a longer width is over any bound anyway
+
+
+@dataclass(frozen=True, slots=True)
+class _FormatSpec:
+    """What a format string adds to the values it formats."""
+
+    widths: int  # every literal width and precision, summed
+    conversions: int  # number of conversions (each formats one value)
+    dynamic: bool  # a width or precision is taken from an argument
+    quoting: bool  # a SQLite %q, %Q or %w conversion (doubles quotes)
+
+
+class _UnreadableError(Exception):
+    """A format string the parser cannot read completely."""
+
+
+class _Cursor:
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.i = 0
+
+    def peek(self, offset: int = 0) -> str:
+        j = self.i + offset
+        return self.text[j] if j < len(self.text) else ""
+
+    def digits(self) -> int | None:
+        """A run of digits as a number, or None when there is none."""
+        start = self.i
+        while self.peek().isdigit():
+            self.i += 1
+        run = self.text[start : self.i]
+        if not run:
+            return None
+        return int(run) if len(run) <= _MAX_LITERAL_DIGITS else MAX_SIZED_ARGUMENT + 1
+
+    def positional(self) -> None:
+        """Skip an argument index written as ``<digits>$`` (``%1$s``, ``%*2$d``)."""
+        start = self.i
+        if self.digits() is not None and self.peek() == "$":
+            self.i += 1
+            return
+        self.i = start
+
+
+def _printf_spec(text: str) -> _FormatSpec:
+    """Parse a printf format string (C, SQLite and DuckDB syntax) completely:
+    ``%[index$][flags][width|*[index$]][.precision|.*[index$]][length]conversion``.
+    Raises ``_UnreadableError`` for anything else, such as a trailing ``%`` or an unknown
+    conversion, so no width can hide in syntax the model does not read."""
+    cur = _Cursor(text)
+    widths = conversions = 0
+    dynamic = quoting = False
+    while cur.i < len(text):
+        if cur.peek() != "%":
+            cur.i += 1
+            continue
+        cur.i += 1
+        if cur.peek() == "%":
+            cur.i += 1
+            continue
+        cur.positional()
+        while cur.peek() and cur.peek() in _PRINTF_FLAGS:
+            cur.i += 1
+        for part in ("width", "precision"):
+            if part == "precision":
+                if cur.peek() != ".":
+                    break
+                cur.i += 1
+            if cur.peek() == "*":
+                cur.i += 1
+                cur.positional()
+                dynamic = True
+            else:
+                widths += cur.digits() or 0
+        for length in _PRINTF_LENGTHS:  # a length modifier only before a conversion
+            after = cur.i + len(length)
+            if (
+                text.startswith(length, cur.i)
+                and after < len(text)
+                and text[after] in _PRINTF_CONVERSIONS
+            ):
+                cur.i = after
+                break
+        conversion = cur.peek()
+        if not conversion or conversion not in _PRINTF_CONVERSIONS:
+            raise _UnreadableError(f"unknown conversion at position {cur.i}")
+        cur.i += 1
+        conversions += 1
+        quoting = quoting or conversion in _PRINTF_QUOTING
+    return _FormatSpec(widths, conversions, dynamic, quoting)
+
+
+def _fmt_spec(text: str) -> _FormatSpec:
+    """Parse a DuckDB ``format`` string ({fmt} brace syntax) completely:
+    ``{[index]}`` or ``{[index]:[[fill]align][sign][#][0][width][.precision][L][type]}``,
+    where width and precision may be ``{[index]}``; ``{{`` and ``}}`` are literal braces.
+    Raises ``_UnreadableError`` for anything else."""
+    cur = _Cursor(text)
+    widths = conversions = 0
+    dynamic = False
+    while cur.i < len(text):
+        char = cur.peek()
+        if char == "}":
+            if cur.peek(1) != "}":
+                raise _UnreadableError(f"unmatched '}}' at position {cur.i}")
+            cur.i += 2
+            continue
+        if char != "{":
+            cur.i += 1
+            continue
+        if cur.peek(1) == "{":
+            cur.i += 2
+            continue
+        cur.i += 1
+        cur.digits()  # an argument index
+        if cur.peek() == ":":
+            cur.i += 1
+            if cur.peek(1) and cur.peek(1) in _FMT_ALIGN and cur.peek() not in "{}":
+                cur.i += 2  # fill and align
+            elif cur.peek() and cur.peek() in _FMT_ALIGN:
+                cur.i += 1
+            if cur.peek() and cur.peek() in "+- ":
+                cur.i += 1
+            if cur.peek() == "#":
+                cur.i += 1
+            if cur.peek() == "0":
+                cur.i += 1
+            for part in ("width", "precision"):
+                if part == "precision":
+                    if cur.peek() != ".":
+                        break
+                    cur.i += 1
+                if cur.peek() == "{":
+                    cur.i += 1
+                    cur.digits()
+                    if cur.peek() != "}":
+                        raise _UnreadableError(f"unclosed width at position {cur.i}")
+                    cur.i += 1
+                    dynamic = True
+                else:
+                    widths += cur.digits() or 0
+            if cur.peek() == "L":
+                cur.i += 1
+            if cur.peek() and cur.peek() in _FMT_TYPES:
+                cur.i += 1
+        if cur.peek() != "}":
+            raise _UnreadableError(f"unreadable replacement field at position {cur.i}")
+        cur.i += 1
+        conversions += 1
+    return _FormatSpec(widths, conversions, dynamic, quoting=False)
+
+
+# =========================================================================== size rules
 
 
 def _classes(*names: str) -> tuple[type[exp.Expr], ...]:
@@ -249,8 +410,8 @@ _FIXED_NODES: Final = _classes(
     "BitwiseRightShift", "SafeDivide", "SafeAdd", "SafeSubtract", "SafeMultiply",
     # numeric and boolean functions and aggregates
     "Count", "Sum", "Avg", "Stddev", "StddevPop", "StddevSamp", "Variance", "VariancePop",
-    "Corr", "CovarPop", "CovarSamp", "ApproxDistinct", "ApproxQuantile", "PercentileCont",
-    "Quantile", "Length", "BitLength", "ArraySize", "Cardinality", "MapSize", "StrPosition",
+    "Corr", "CovarPop", "CovarSamp", "ApproxDistinct",
+    "Length", "BitLength", "ArraySize", "Cardinality", "MapSize", "StrPosition",
     "Levenshtein", "JarowinklerSimilarity", "Soundex", "Ascii", "Unicode", "Abs", "Round",
     "Floor", "Ceil", "Sqrt", "Cbrt", "Ln", "Log", "Exp", "Sign", "Rand", "Randn",
     "RowNumber", "Rank", "DenseRank", "PercentRank", "CumeDist", "Ntile", "RegexpLike",
@@ -264,6 +425,8 @@ _FIXED_NODES: Final = _classes(
     "Atanh", "Cos", "Cosh", "Cot", "Sin", "Sinh", "Tan", "Tanh", "Degrees", "Radians",
     "Factorial", "Trunc", "Kurtosis", "Skewness", "CountIf", "BitwiseAndAgg",
     "BitwiseOrAgg", "BitwiseXorAgg", "ByteLength", "FindInSet", "ApproxCountDistinct",
+    "Pi", "Grouping", "RegrSlope", "RegrIntercept", "RegrR2", "RegrCount", "RegrAvgx",
+    "RegrAvgy", "RegrSxx", "RegrSyy", "RegrSxy",
     # dates and times
     "DateDiff", "DateAdd", "DateSub", "DatetimeAdd", "DatetimeSub", "DatetimeDiff",
     "TimestampAdd", "TimestampSub", "TimestampDiff", "TimeAdd", "TimeSub", "TimeDiff",
@@ -339,6 +502,28 @@ _AGGREGATES: Final = _classes(
 """String and list aggregates (one value per group, built from every row)."""
 
 _JSON_AGGREGATES: Final = _classes("JSONArrayAgg", "JSONObjectAgg", "JSONBObjectAgg")
+
+_QUANTILES: Final = _classes("ApproxQuantile", "PercentileCont", "Quantile")
+"""Quantile aggregates: one number per quantile fraction written in the SQL (a fraction
+or a list of literal fractions)."""
+
+_BUILDERS: Final = _classes(
+    "Repeat", "Pad", "Space", "Format", "ConcatWs", "Replace", "RegexpReplace",
+    "ArrayToString", "Transform", "Substring", "Left", "Right", "Chr", "Case", "If", "Cast",
+    "TryCast",
+)  # fmt: skip
+"""Functions with a size rule of their own in ``_Sizer._function``."""
+
+
+def models_class(cls: type[exp.Expr]) -> bool:
+    """True when the size of the typed function ``cls`` is modelled here. A function
+    without a model is refused (no bound), so every allowed class must be modelled."""
+    groups = (
+        _PASS_THROUGH, _AGGREGATES, _QUANTILES, _BUILDERS, _FIXED_NODES, _PICK, _PART, _SUM,
+        _TO_TEXT, *(classes for classes, _ in _GROWTH),
+    )  # fmt: skip
+    return any(issubclass(cls, group) for group in groups)
+
 
 _NUMERIC_TYPES: Final = (
     exp.DataType.NUMERIC_TYPES | exp.DataType.TEMPORAL_TYPES | {exp.DataType.Type.BOOLEAN}
@@ -830,6 +1015,10 @@ class _Sizer:
                 return self._aggregate(node, self._of(value), self._of(node.args.get("separator")))
             factor = _JSON_GROWTH if isinstance(node, _JSON_AGGREGATES) else 1
             return self._aggregate(node, _sum(self._of(a) for a in args).times(factor), ZERO)
+        if isinstance(node, _QUANTILES):
+            fractions = [a for a in args if a is not node.this]
+            count = sum(1 for a in fractions for n in a.walk() if isinstance(n, exp.Literal))
+            return Size(FIXED_CHARS * max(1, count), 0)
         if isinstance(node, exp.Repeat):
             times = _literal_count(node.args.get("times"), "repeat count", node)
             return self._multiply(node, self._of(node.this), times)
@@ -838,7 +1027,8 @@ class _Sizer:
         if isinstance(node, exp.Space):
             return Size(_literal_count(node.this, "space count", node), 0)
         if isinstance(node, exp.Format):
-            return self._format(node, node.this, list(node.expressions))
+            style = "fmt" if node.args.get("is_fmt") else "printf"
+            return self._format(node, node.this, list(node.expressions), style=style)
         if isinstance(node, exp.ConcatWs):
             values = list(node.expressions)
             separator, rest = (values[0], values[1:]) if values else (None, [])
@@ -883,7 +1073,7 @@ class _Sizer:
             return self._to_text(node, node.args.get("format"), [node.this])
         if any(isinstance(a, exp.Lambda) for a in args):
             return self._other_lambda(node, args)
-        return _sum(self._of(a) for a in args).times(UNKNOWN_GROWTH)
+        raise _RefusedError(node, "the size of its result is not modelled")
 
     def _anonymous(self, node: exp.Expr, name: str, args: list[exp.Expr]) -> Size:
         def arg(i: int) -> exp.Expr | None:
@@ -927,7 +1117,9 @@ class _Sizer:
         if name == "space":
             return Size(_literal_count(arg(0), "space count", node), 0)
         if name in ("format", "printf"):
-            return self._format(node, arg(0), args[1:])
+            # An untyped format is printf syntax (SQLite's printf; SQLGlot types
+            # DuckDB's format and printf as ``exp.Format``).
+            return self._format(node, arg(0), args[1:], style="printf")
         if name in ("replace", "regexp_replace"):
             regex = name == "regexp_replace"
             return self._replace(node, arg(0), arg(1), arg(2), regex=regex)
@@ -935,7 +1127,7 @@ class _Sizer:
             return self._map_lambda(node, arg(0), arg(1))
         if any(isinstance(a, exp.Lambda) for a in args):
             return self._other_lambda(node, args)
-        return _sum(self._of(a) for a in args).times(UNKNOWN_GROWTH)
+        raise _RefusedError(node, "the size of its result is not modelled")
 
     # ------------------------------------------------------------------ builders
 
@@ -952,33 +1144,38 @@ class _Sizer:
                 "a string or list aggregate over a window builds one aggregate per row, so"
                 " the total size has no bound",
             )
-        per_row = value + separator
-        return Size(per_row.chars * ROWS_PER_GROUP, per_row.data)
+        # Every row of the group contributes its value: an aggregate of an aggregate (in a
+        # CTE, a derived table or a recursive term) multiplies by the group size twice.
+        return (value + separator).times(ROWS_PER_GROUP)
 
-    def _format(self, node: exp.Expr, fmt: exp.Expr | None, args: list[exp.Expr]) -> Size:
+    def _format(
+        self,
+        node: exp.Expr,
+        fmt: exp.Expr | None,
+        args: list[exp.Expr],
+        *,
+        style: str,
+    ) -> Size:
         text = _string_literal(fmt)
         if text is None:
             raise _RefusedError(node, "the format string must be a literal")
-        widths = 0
-        dynamic = False
-        for match in _PRINTF_SPEC.finditer(text):
-            for part in match.groups():
-                if part == "*":
-                    dynamic = True
-                elif part:
-                    widths += int(part)
-        for match in _FMT_FIELD.finditer(text):
-            spec = match.group(1).partition(":")[2]
-            widths += sum(int(d) for d in _DIGITS.findall(spec))
-        if "{" in "".join(m.group(1) for m in _FMT_FIELD.finditer(text)) or re.search(
-            r"\{[^{}]*:[^{}]*\{", text
-        ):
-            dynamic = True  # a width taken from an argument: {:>{}}
-        if dynamic:
+        try:
+            spec = _fmt_spec(text) if style == "fmt" else _printf_spec(text)
+        except _UnreadableError as error:
+            raise _RefusedError(node, f"its format string cannot be read ({error})") from None
+        widths = spec.widths
+        if spec.dynamic:
             if not all(isinstance(a, exp.Literal) for a in args):
                 raise _RefusedError(node, "a width taken from an argument must be a literal")
-            widths += sum(int(a.this) for a in args if not a.is_string and a.this.isdigit())
-        return Size(len(text) + widths, 0) + _sum(self._of(a) for a in args)
+            widths += sum(
+                int(a.this) if len(a.this) <= _MAX_LITERAL_DIGITS else MAX_SIZED_ARGUMENT + 1
+                for a in args
+                if not a.is_string and a.this.isdigit()
+            )
+        values = _sum(self._of(a) for a in args)
+        if spec.quoting:
+            values = values.times(_QUOTE_GROWTH)
+        return Size(len(text) + widths + spec.conversions * _CONVERSION_CHARS, 0) + values
 
     def _replace(
         self,

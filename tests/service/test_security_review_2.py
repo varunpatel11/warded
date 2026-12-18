@@ -14,10 +14,10 @@ import yaml
 from fastapi.testclient import TestClient
 from sqlglot.errors import OptimizeError
 
-from support.project import DEMO_TOKENS
+from support.project import DEMO_TOKENS, with_project
 from tests_paths import DEMO_DIR
 from warded.audit.sinks import MemorySink
-from warded.config import load_project
+from warded.config import LoadedConfig, load_project
 from warded.context import Credentials
 from warded.contracts import (
     DescribeRelationRequest,
@@ -443,3 +443,137 @@ def test_n1_fields_excluded_for_marketing_are_not_queryable(app: Warded) -> None
     assert found["semantic.default.commerce.orders.customer_id"] is False
     assert found["semantic.default.commerce.customers.id"] is False
     assert found["semantic.default.commerce.orders.id"] is True
+
+
+# =========================================================================== N2
+
+
+@pytest.mark.parametrize(
+    ("construct", "unpinned", "pinned"),
+    [
+        (
+            "LATERAL",
+            "SELECT c.id, x.n FROM shop.customers c, LATERAL (SELECT count(*) AS n"
+            " FROM shop.orders o WHERE o.customer_id = c.id) x ORDER BY c.id LIMIT 5",
+            "SELECT c.id, (SELECT count(*) FROM orders o WHERE o.customer_id = c.id) AS n"
+            " FROM customers c ORDER BY c.id LIMIT 5",
+        ),
+        (
+            "ASOF JOIN",
+            "SELECT o.id, c.id AS cid FROM shop.orders o ASOF JOIN shop.customers c"
+            " ON o.customer_id = c.id AND o.order_date >= c.signup_date ORDER BY o.id LIMIT 5",
+            "SELECT o.id, c.id AS cid FROM orders o JOIN customers c"
+            " ON o.customer_id = c.id AND o.order_date >= c.signup_date ORDER BY o.id LIMIT 5",
+        ),
+    ],
+)
+def test_n2_duckdb_only_constructs_run_in_the_federation_engine(
+    app: Warded, construct: str, unpinned: str, pinned: str
+) -> None:
+    result = app.query_sql(as_("ana"), QuerySqlRequest(sql=unpinned))
+    assert result.annotations.federated
+    assert any(construct in w for w in result.annotations.warnings)
+    assert result.rows == _rows(app, "ana", pinned, "shop")
+
+
+def test_n2_a_positional_join_runs_in_the_federation_engine(app: Warded) -> None:
+    result = app.query_sql(
+        as_("ana"),
+        QuerySqlRequest(
+            sql="SELECT c.id, o.id AS oid FROM shop.customers c POSITIONAL JOIN shop.orders o"
+            " ORDER BY c.id LIMIT 5"
+        ),
+    )
+    assert result.annotations.federated
+    assert any("POSITIONAL JOIN" in w for w in result.annotations.warnings)
+    first = _rows(app, "ana", "SELECT id FROM customers ORDER BY id LIMIT 5", "shop")
+    assert [[r[0]] for r in result.rows] == first
+
+
+def test_n2_a_whole_row_reference_carries_only_governed_values(app: Warded) -> None:
+    result = app.query_sql(
+        as_("ana"), QuerySqlRequest(sql="SELECT c FROM shop.customers c ORDER BY c.id LIMIT 3")
+    )
+    rows = [r[0] for r in result.rows]
+    assert all(isinstance(r, dict) and r["email"] == "***" for r in rows)
+    assert result.columns[0].masked and result.annotations.masked_columns == ["c"]
+    plain = _rows(app, "ana", "SELECT id, name FROM customers ORDER BY id LIMIT 3", "shop")
+    assert [[r["id"], r["name"]] for r in rows] == plain  # type: ignore[index]
+
+
+def test_n2_without_federation_the_construct_is_unsupported(
+    make_app: Make, demo_config: LoadedConfig
+) -> None:
+    app, _ = make_app(config=with_project(demo_config, federation={"enabled": False}))
+    error = _error(app, "ana", "SELECT c FROM shop.customers c LIMIT 1")
+    assert error.code is ErrorCode.UNSUPPORTED_SQL
+    assert error.details == {"construct": "whole-row reference", "source": "shop"}
+
+
+def test_n2_no_filter_is_pushed_below_an_asof_or_positional_join(app: Warded) -> None:
+    explained = app.explain_query(
+        as_("ana"),
+        ExplainQueryRequest(
+            sql="SELECT c.id FROM shop.customers c POSITIONAL JOIN shop.orders o"
+            " WHERE o.status = 'shipped' AND c.id > 3"
+        ),
+    )
+    assert explained.federated
+    for fragment in explained.fragments:  # each side is read whole, then joined by position
+        assert "shipped" not in fragment.sql and "> 3" not in fragment.sql
+        assert "WHERE" not in fragment.sql.split(") AS")[-1]
+
+
+@pytest.mark.parametrize(
+    ("sql", "rows"),
+    [
+        ("SELECT #1 FROM shop.customers ORDER BY 1 LIMIT 2", [[1], [2]]),
+        ("SELECT TRY_CAST(name AS INTEGER) AS n FROM shop.customers LIMIT 1", [[None]]),
+        ("SELECT count(*) AS n FROM (SELECT id FROM shop.customers USING SAMPLE 5 ROWS)", [[5]]),
+    ],
+)
+def test_n2_sql_the_source_cannot_run_as_written_runs_in_the_hub(
+    app: Warded, sql: str, rows: list[list[object]]
+) -> None:
+    result = app.query_sql(as_("ana"), QuerySqlRequest(sql=sql))
+    assert result.annotations.federated and result.rows == rows
+    assert any("federation engine" in w for w in result.annotations.warnings)
+
+
+def test_n2_without_federation_a_render_refusal_stays_unsupported(
+    make_app: Make, demo_config: LoadedConfig
+) -> None:
+    app, _ = make_app(config=with_project(demo_config, federation={"enabled": False}))
+    error = _error(app, "ana", "SELECT TRY_CAST(name AS INTEGER) AS n FROM shop.customers")
+    assert error.code is ErrorCode.UNSUPPORTED_SQL
+    assert error.details["dialect"] == "sqlite"
+
+
+@pytest.mark.parametrize(
+    ("sql", "dialect", "construct"),
+    [
+        ("SELECT c FROM t AS c", "postgres", "whole-row reference"),
+        ("SELECT #1 FROM t", "mysql", "positional column reference"),
+        ("SELECT a FROM t GROUP BY ALL", "postgres", "GROUP BY ALL"),
+        ("SELECT a FROM t ORDER BY ALL", "mysql", "ORDER BY ALL"),
+        ("SELECT a FROM t GROUP BY ROLLUP (a)", "mysql", "ROLLUP, CUBE or GROUPING SETS"),
+        ("SELECT a[1] FROM t", "mysql", "list or struct access"),
+        ("SELECT list_transform(a, x -> x + 1) FROM t", "postgres", "lambda"),
+        ("SELECT a FROM t UNION BY NAME SELECT a FROM u", "postgres", "set operation BY NAME"),
+        ("SELECT * FROM t ASOF JOIN u ON t.a >= u.a", "postgres", "ASOF JOIN"),
+        ("SELECT * FROM t, LATERAL (SELECT t.a) x", "postgres", None),
+        ("SELECT a FROM t GROUP BY ROLLUP (a)", "postgres", None),
+        ("SELECT a FROM t GROUP BY ALL", "snowflake", None),
+    ],
+)
+def test_n2_constructs_a_backend_cannot_run(sql: str, dialect: str, construct: str | None) -> None:
+    from warded.plan.planner import PlannerImpl
+    from warded.sql.qualify import qualify_columns
+    from warded.types import DataType
+
+    ast = sqlglot.parse_one(sql, read="duckdb")
+    if construct == "whole-row reference":  # SQLGlot marks one while qualifying
+        schema = {"t": [("a", DataType.INTEGER)]}
+        ast = qualify_columns(ast, schema=schema, denied={}, dialect="duckdb")
+    assert PlannerImpl._foreign_construct(ast, "duckdb", dialect) == construct
+    assert PlannerImpl._foreign_construct(ast, dialect, dialect) is None

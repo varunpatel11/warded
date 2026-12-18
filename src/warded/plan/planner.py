@@ -8,7 +8,11 @@ Steps (docs/DESIGN.md section 9.2):
 1. **Single source.** If every scan reads one source and the dialect profile supports
    every construct used (e.g. FULL OUTER JOIN), inline the governed scans
    (``warded.ir.inline_scans``), paginate the outermost query, render in the source's
-   dialect: one ``final`` fragment, no remainder.
+   dialect: one ``final`` fragment, no remainder. SQL written in another dialect
+   (unpinned SQL is DuckDB) runs whole on the source only if every function and every
+   construct exists there (``_foreign_function``, ``_foreign_construct``: LATERAL,
+   whole-row references, POSITIONAL and ASOF joins, BY NAME set operations and more);
+   otherwise it runs in the federation engine, or is refused where federation is off.
 2. **Cross-source.** Federation must be enabled and every scanned source must allow it
    (else CROSS_SOURCE_DENIED). Then, in order:
    a. every non-recursive CTE whose scans all come from one source (transitively through
@@ -109,6 +113,53 @@ _PUSHABLE_NODES: Final = (
 
 _UNSAFE_JOIN_SIDES: Final = frozenset({"RIGHT", "FULL"})
 _PLAIN_JOIN_KINDS: Final = frozenset({"", "INNER", "CROSS"})
+_ORDERED_JOIN_METHODS: Final = frozenset({"ASOF", "POSITIONAL"})
+"""Joins whose matches depend on the other rows of a side: no filter may be pushed."""
+
+_GROUP_BY_ALL: Final = frozenset({"duckdb", "snowflake", "databricks"})
+_NO_LATERAL: Final = frozenset({"sqlite"})
+_NO_GROUPING_SETS: Final = frozenset({"sqlite", "mysql"})
+_NO_QUANTIFIED: Final = frozenset({"sqlite"})
+_NO_NESTED: Final = frozenset({"sqlite", "mysql"})
+
+
+def _construct(node: exp.Expr, dialect: str) -> str | None:
+    """The name of a construct of canonical (DuckDB) SQL that the ``dialect`` backend
+    cannot run as rendered, or None. SQLGlot passes these through unchanged, so the
+    backend would reject the statement (security review 2, N2). Constructs SQLGlot knows
+    it cannot render are caught when the plan is rendered instead."""
+    found: str | None = None
+    if isinstance(node, exp.TableColumn):
+        found = "whole-row reference"
+    elif isinstance(node, exp.PositionalColumn):
+        found = "positional column reference"
+    elif isinstance(node, exp.Lambda):
+        found = "lambda"
+    elif isinstance(node, exp.Join):
+        method = str(node.args.get("method") or "").upper()
+        found = f"{method} JOIN" if method in _ORDERED_JOIN_METHODS else None
+    elif isinstance(node, exp.SetOperation) and node.args.get("by_name"):
+        found = "set operation BY NAME"
+    elif isinstance(node, exp.Group) and node.args.get("all") and dialect not in _GROUP_BY_ALL:
+        found = "GROUP BY ALL"
+    elif (
+        isinstance(node, exp.Ordered)
+        and isinstance(node.this, (exp.Var, exp.Column))
+        and node.this.name.upper() == "ALL"
+        and dialect not in _GROUP_BY_ALL
+    ):
+        found = "ORDER BY ALL"
+    elif isinstance(node, exp.Lateral) and dialect in _NO_LATERAL:
+        found = "LATERAL"
+    elif isinstance(node, (exp.Rollup, exp.Cube, exp.GroupingSets)):
+        found = "ROLLUP, CUBE or GROUPING SETS" if dialect in _NO_GROUPING_SETS else None
+    elif isinstance(node, (exp.Any, exp.All)) and dialect in _NO_QUANTIFIED:
+        found = "ANY or ALL over a subquery"
+    elif isinstance(node, (exp.Bracket, exp.Dot)) and dialect in _NO_NESTED:
+        found = "list or struct access"
+    elif isinstance(node, exp.DataType) and node.args.get("nested") and dialect in _NO_NESTED:
+        found = "list, struct or map type"
+    return found
 
 
 class _FragmentNames:
@@ -276,6 +327,10 @@ class _ColumnUse:
                 self.need_all.add(id(source))
             else:
                 self.needed.setdefault(id(source), set()).add(column.name)
+        for whole in scope.expression.find_all(exp.TableColumn):  # SELECT c FROM t AS c
+            source = _resolve_source(scope, whole.name)
+            if isinstance(source, exp.Table):
+                self.need_all.add(id(source))
         for star in scope.expression.find_all(exp.Star):
             parent = star.parent
             if isinstance(parent, exp.Column):
@@ -356,6 +411,18 @@ class PlannerImpl:
         return None
 
     @staticmethod
+    def _foreign_construct(ast: exp.Expr, written_in: str, dialect: str) -> str | None:
+        """A construct of ``ast`` (written in ``written_in``) that the ``dialect`` backend
+        cannot run, if any (see ``_construct``)."""
+        if written_in == dialect:
+            return None
+        for node in ast.walk():
+            found = _construct(node, dialect)
+            if found is not None:
+                return found
+        return None
+
+    @staticmethod
     def _scans_for(governed: GovernedQuery, dialect: str) -> Mapping[str, GovernedScan]:
         """The governed scans as a backend of ``dialect`` reads them (see the module
         docstring: restricted scans are read without indexes where the profile asks)."""
@@ -387,9 +454,41 @@ class PlannerImpl:
             (source,) = sources
             dialect = self._dialect(source)
             foreign = self._foreign_function(governed.ast, governed.bound.dialect, dialect)
-            if self._supports(governed.ast, dialect) and foreign is None:
-                return self._single(governed, page, ctx, source, warnings)
+            construct = self._foreign_construct(governed.ast, governed.bound.dialect, dialect)
             hub = self._federation.enabled and self._allows_federation(source)
+            if self._supports(governed.ast, dialect) and foreign is None and construct is None:
+                mark = len(warnings)
+                try:
+                    return self._single(governed, page, ctx, source, warnings)
+                except WardedError as error:
+                    # SQLGlot cannot render a construct for this backend. SQL written for
+                    # another dialect then runs in the federation engine, which speaks it.
+                    written_elsewhere = governed.bound.dialect != dialect
+                    if error.code is not ErrorCode.UNSUPPORTED_SQL or not written_elsewhere:
+                        raise
+                    if not hub:
+                        raise
+                    del warnings[mark:]
+                    warnings.append(
+                        f"Source {source!r} cannot run the query as written"
+                        f" ({error.details.get('construct', 'unsupported construct')});"
+                        " the query ran in the federation engine."
+                    )
+                    return self._federated(governed, page, ctx, warnings)
+            if construct is not None:
+                if not hub:
+                    raise WardedError(
+                        ErrorCode.UNSUPPORTED_SQL,
+                        f"Source {source!r} cannot run {construct} and the federation engine"
+                        " is not available for it.",
+                        hint="Pin the query to the source and write it in its own dialect.",
+                        details={"construct": construct, "source": source},
+                    )
+                warnings.append(
+                    f"Source {source!r} cannot run {construct}; the query ran in the"
+                    " federation engine."
+                )
+                return self._federated(governed, page, ctx, warnings)
             if foreign is not None:
                 if not hub:
                     raise WardedError(
@@ -544,6 +643,7 @@ class PlannerImpl:
             if single is not None and (
                 not self._supports(body, self._dialect(single))
                 or self._foreign_function(body, governed.bound.dialect, self._dialect(single))
+                or self._foreign_construct(body, governed.bound.dialect, self._dialect(single))
             ):
                 single = None
             by_name[key], deps[key], source_of[key] = cte, cte_deps, single
@@ -625,6 +725,8 @@ class PlannerImpl:
         joins = select.args.get("joins") or []
         if any((j.side or "").upper() in _UNSAFE_JOIN_SIDES for j in joins):
             return []
+        if any(str(j.args.get("method") or "").upper() in _ORDERED_JOIN_METHODS for j in joins):
+            return []  # filtering a side would change which rows an ASOF/POSITIONAL join pairs
         if join is not None and (
             (join.side or "") != "" or (join.kind or "").upper() not in _PLAIN_JOIN_KINDS
         ):

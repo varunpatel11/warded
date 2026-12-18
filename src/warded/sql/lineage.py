@@ -121,5 +121,28 @@ def column_lineage(
             out.append(ColumnLineage(name, data_type, fallback, "expression"))
             continue
         inputs, transform = _trace(root, dialect)
+        rows = _whole_rows(tree, index, schema)
+        if rows:  # a whole-row reference (SELECT c FROM t AS c) carries every column
+            inputs = tuple(dict.fromkeys([*inputs, *rows]))
+            transform = "expression" if transform == "direct" else transform
         out.append(ColumnLineage(name, data_type, inputs, transform))
     return out
+
+
+def _whole_rows(tree: exp.Query, index: int, schema: GovernedSchema) -> list[tuple[str, str]]:
+    """Leaves of the whole-row references in output ``index``: every governed column of
+    the scan a reference names, or of every scan when the name is not a scan's alias
+    (a CTE or derived table), so a masked-column flag errs on the side of "masked"."""
+    selects = tree.selects
+    if index >= len(selects):
+        return []
+    wholes = list(selects[index].find_all(exp.TableColumn))
+    if not wholes:
+        return []
+    scans = {t.alias_or_name: t.name for t in tree.find_all(exp.Table) if t.name in schema}
+    leaves: list[tuple[str, str]] = []
+    for whole in wholes:
+        names = [scans[whole.name]] if whole.name in scans else sorted(set(scans.values()))
+        for table in names:
+            leaves.extend((table[len(SCAN_TABLE_PREFIX) :], column) for column, _ in schema[table])
+    return leaves

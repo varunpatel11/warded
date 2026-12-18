@@ -626,17 +626,20 @@ def test_f1_spill_files_stay_in_the_workers_directory_and_under_the_cap(
     assert runtime.stat().st_mode & 0o777 == 0o700
     cwd = Path(os.readlink(f"/proc/{zygote.process.pid}/cwd"))  # the workers' too
     strays = [demo_data / "marketing.duckdb.tmp", cwd / ".tmp"]  # DuckDB's defaults
-    seen: dict[str, int] = {}
+    seen: set[str] = set()
+    peak = [0]  # the most spilled at any one time
     stray: set[str] = set()
     stop = threading.Event()
 
     def watch() -> None:
         while not stop.is_set():
+            total = 0
             for path in runtime.rglob("*"):
                 with contextlib.suppress(OSError):
                     if path.is_file():
-                        key = str(path.relative_to(runtime))
-                        seen[key] = max(seen.get(key, 0), path.stat().st_size)
+                        seen.add(str(path.relative_to(runtime)))
+                        total += path.stat().st_size
+            peak[0] = max(peak[0], total)
             stray.update(str(p) for p in strays if p.exists())
             time.sleep(0.005)
 
@@ -647,12 +650,15 @@ def test_f1_spill_files_stay_in_the_workers_directory_and_under_the_cap(
     finally:
         stop.set()
         watcher.join()
-    # The spill cap (32 MB), not the 256 MB worker limit, stopped it: DuckDB's own error.
+    # The spill cap, not the 256 MB worker limit, stopped it (DuckDB's own error). The
+    # worker's 32 MB are split over the DuckDB source and the federation engine.
     assert error.code is ErrorCode.RESULT_TOO_LARGE
     assert error.details["source"] == "marketing", error.details
+    sandbox = app._components.sandbox
+    assert sandbox is not None and sandbox._spec.config.project.limits.max_spill_mb == 16
     assert seen, "the query did not spill"
     assert all(re.fullmatch(r"worker-[^/]+/source-marketing/[^/]+", key) for key in seen), seen
-    assert sum(seen.values()) <= 32 * 1024 * 1024
+    assert 0 < peak[0] <= 16 * 1000 * 1000
     assert not stray
     app.close()
     assert list(runtime.glob("worker-*")) == []  # every worker's files are gone

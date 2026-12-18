@@ -250,20 +250,26 @@ class _NoIdentity:
 def _contained_config(config: LoadedConfig) -> LoadedConfig:
     """The configuration a sandbox worker runs: every DuckDB database it opens (a DuckDB
     source, the federation engine) may use at most half of ``limits.max_memory_mb``, so
-    DuckDB's own operators stop cleanly before the sandbox stops the worker."""
-    budget = max(64, config.project.limits.max_memory_mb // 2)
+    DuckDB's own operators stop cleanly before the sandbox stops the worker. The worker's
+    spill budget, ``limits.max_spill_mb``, is split evenly over those databases (each
+    DuckDB source and one federation engine), so a worker never fills more disk than
+    that, whichever of them spill (security review 4, F1)."""
+    limits = config.project.limits
+    budget = max(64, limits.max_memory_mb // 2)
     sources = [
         s.model_copy(update={"memory_limit_mb": min(s.memory_limit_mb, budget)})
         if isinstance(s, DuckDBSource)
         else s
         for s in config.sources.sources
     ]
+    databases = 1 + sum(isinstance(s, DuckDBSource) for s in sources)
     federation = config.project.federation
     project = config.project.model_copy(
         update={
             "federation": federation.model_copy(
                 update={"memory_limit_mb": min(federation.memory_limit_mb, budget)}
-            )
+            ),
+            "limits": limits.model_copy(update={"max_spill_mb": limits.max_spill_mb // databases}),
         }
     )
     return dataclasses.replace(

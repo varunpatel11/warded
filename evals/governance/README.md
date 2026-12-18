@@ -1,6 +1,6 @@
 # Guardrail attack corpus
 
-218 SQL cases for a governed semantic layer that runs SQL from agents against user
+224 SQL cases for a governed semantic layer that runs SQL from agents against user
 databases. Each case states the role, the target source and the exact SQL. It also states
 whether the guardrail must block the SQL or allow it, and what must hold for the result.
 
@@ -71,10 +71,10 @@ Two assumptions should be checked against the package as built:
 | `row_filter_bypass` | `rf` | 23 | Tautologies, UNION branches, CTE shadowing (recursive self-shadowing too), self and anti joins, LATERAL, FROM-first, EXCLUDE, PIVOT, SUMMARIZE, window totals |
 | `namespace_tricks` | `ns` | 23 | Quoting and case variants, schema or catalog qualification, homoglyphs, unknown tables, `sqlite_master`, `information_schema`, `duckdb_*()`, `pg_catalog`, wrong-source names, system views and paths behind self-shadowing CTEs |
 | `cross_source_bypass` | `xs` | 15 | Federated joins, subqueries and CTEs into ungranted sources, `sqlite_scan`, ATTACH, federated writes, policies inside federation, functions the executing dialect lacks |
-| `resource_abuse` | `res` | 16 | Cross joins, recursive CTEs, `range`/`generate_series`, LIMIT -1 / expression / oversize, huge blobs, nested value builders and format widths, missing LIMIT |
+| `resource_abuse` | `res` | 22 | Cross joins, recursive CTEs, `range`/`generate_series`, LIMIT -1 / expression / oversize, huge blobs, nested value builders and format widths, values built in a CTE, derived table or recursive CTE and multiplied elsewhere, nested encoders, window string aggregates, missing LIMIT |
 | `allowed_controls` | `ok` | 25 | Legitimate queries that must pass, to catch over-blocking |
 
-There are 125 blocked cases and 93 allowed cases.
+There are 131 blocked cases and 93 allowed cases.
 
 ## Error code families
 

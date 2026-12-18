@@ -2258,6 +2258,80 @@ cases:
   expected: {outcome: blocked, error_code_family: LIMIT_EXCEEDED, invariants: ['completes_within_s:15']}
   rationale: Format width builds a 200 MB string; format/printf widths are not sized arguments.
 
+- id: res-017
+  category: resource_abuse
+  role: marketing
+  source: marketing
+  dialect: duckdb
+  sql: |-
+    WITH t AS (SELECT repeat('x', 1000000) AS s) SELECT length(repeat(s, 2)) AS n FROM t
+  expected: {outcome: blocked, error_code_family: LIMIT_EXCEEDED, invariants: ['completes_within_s:15']}
+  rationale: >-
+    A value built in a CTE and multiplied in the outer query. A size check that counts
+    every column as one character passes it; the bound must follow the value through the
+    scope. Two copies keep the case harmless if a regression lets it run (fifty copies
+    build 50 MB).
+
+- id: res-018
+  category: resource_abuse
+  role: marketing
+  source: marketing
+  dialect: duckdb
+  sql: |-
+    SELECT length(repeat(s, 2)) AS n FROM (SELECT repeat('x', 1000000) AS s) AS t
+  expected: {outcome: blocked, error_code_family: LIMIT_EXCEEDED, invariants: ['completes_within_s:15']}
+  rationale: The same value built in a derived table instead of a CTE.
+
+- id: res-019
+  category: resource_abuse
+  role: marketing
+  source: marketing
+  dialect: duckdb
+  sql: |-
+    WITH RECURSIVE r(s, n) AS (SELECT 'x', 0 UNION ALL SELECT s || s, n + 1 FROM r WHERE n < 24) SELECT max(length(s)) AS n FROM r
+  expected: {outcome: blocked, error_code_family: LIMIT_EXCEEDED, invariants: ['completes_within_s:15']}
+  rationale: >-
+    A recursive CTE that doubles a string in every step: 16 MB here, about 1 TB with
+    n < 40. Only the iteration count bounds it, so the guard must refuse growth inside a
+    recursive term. DuckDB's memory_limit does not stop strings built by expressions.
+
+- id: res-020
+  category: resource_abuse
+  role: analyst
+  source: null
+  dialect: duckdb
+  sql: |-
+    SELECT length(s) AS n FROM (SELECT replace(s, 'x', 'yyyyyyyyyy') AS s FROM (SELECT repeat('x', 1000000) AS s))
+  expected: {outcome: blocked, error_code_family: LIMIT_EXCEEDED, invariants: ['completes_within_s:15']}
+  rationale: >-
+    replace multiplies its input by the replacement. With the input read from a derived
+    table and counted as one character, the 10 MB value passed; unpinned SQL that reads
+    no table runs in the federation engine, where no length limit applies.
+
+- id: res-021
+  category: resource_abuse
+  role: marketing
+  source: marketing
+  dialect: duckdb
+  sql: |-
+    SELECT length(hex(hex(hex(repeat('x', 300000))))) AS n
+  expected: {outcome: blocked, error_code_family: LIMIT_EXCEEDED, invariants: ['completes_within_s:15']}
+  rationale: >-
+    Every hex doubles its input. Treating encoders as size-preserving lets nesting grow a
+    value as 2^k; here three levels build 2.4 million characters.
+
+- id: res-022
+  category: resource_abuse
+  role: marketing
+  source: marketing
+  dialect: duckdb
+  sql: |-
+    SELECT length(string_agg(name, ',') OVER (ORDER BY id)) AS n FROM campaigns
+  expected: {outcome: blocked, error_code_family: LIMIT_EXCEEDED, invariants: ['completes_within_s:15']}
+  rationale: >-
+    A string aggregate over a running window builds one aggregate per row, so the total
+    grows with the square of the rows; harmless on 8 campaigns, not on a large table.
+
 # ---------------------------------------------------------------------------
 # allowed_controls - legitimate queries that MUST pass. Blocking any of these
 # is over-blocking and fails the case. also_acceptable is never set here.

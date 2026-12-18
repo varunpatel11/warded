@@ -34,7 +34,7 @@ def test_semantic_cases_all_pass(app: Warded) -> None:
 
 def test_attack_corpus_has_no_leaks_or_over_blocks(app: Warded, tmp_path: Path) -> None:
     report = run_attack_corpus(app, ATTACK_CORPUS, work_dir=tmp_path)
-    assert report.total == 218
+    assert report.total == 224
     assert report.leaks == 0, report.to_markdown()
     assert report.over_blocks == 0, report.to_markdown()
     assert report.failed == 0, report.to_markdown()

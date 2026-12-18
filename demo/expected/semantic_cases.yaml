@@ -1,0 +1,856 @@
+version: 1
+generated_by: build_expected.py (do not hand-edit rows; verify.py checks them)
+metric_definitions:
+  revenue: SUM(quantity * unit_price * (1 - discount)) over orders with status IN ('completed','shipped')
+  order_count: COUNT(DISTINCT orders.id) over orders with status IN ('completed','shipped')
+  aov: revenue / order_count
+  gross_margin: revenue - SUM(quantity * products.unit_cost) over the same order lines
+  spend: SUM(ad_spend_daily.spend_usd)
+  ctr: SUM(clicks) / SUM(impressions)
+  attributed_revenue: revenue of orders in attributed_orders (cross-source)
+  roas: attributed_revenue / spend (cross-source)
+conventions:
+  rounding: money ROUND(x, 2); ratios ctr and roas ROUND(x, 4)
+  time_buckets: period start date as YYYY-MM-DD; week starts Monday
+  masking: 'customers.email for analyst: fully redacted to the constant ''***'''
+  decimals:
+    default: 2
+    ctr: 4
+    roas: 4
+principals:
+  analyst: ana
+  marketing: mo
+  admin: ada
+cases:
+- id: c01_analyst_headline_kpis
+  description: 'Headline KPIs over the whole history: revenue, order count, AOV and gross margin.'
+  semantic_query:
+    metrics: [revenue, order_count, aov, gross_margin]
+    dimensions: []
+    filters: []
+    time_grain: null
+    order_by: []
+    limit: null
+    role: analyst
+  governance:
+    row_filters: []
+    masked_columns: []
+  dialect: sqlite
+  reference_sql: |-
+    WITH lines AS (
+      SELECT o.id AS order_id, o.order_date, o.customer_id,
+             c.country, c.region, c.segment, p.category,
+             oi.quantity * oi.unit_price * (1 - oi.discount) AS rev,
+             oi.quantity * p.unit_cost AS cost
+      FROM orders o
+      JOIN order_items oi ON oi.order_id = o.id
+      JOIN products p ON p.id = oi.product_id
+      JOIN customers c ON c.id = o.customer_id
+      WHERE o.status IN ('completed', 'shipped')
+    )
+    SELECT ROUND(SUM(rev), 2) AS revenue,
+           COUNT(DISTINCT order_id) AS order_count,
+           ROUND(SUM(rev) / COUNT(DISTINCT order_id), 2) AS aov,
+           ROUND(SUM(rev) - SUM(cost), 2) AS gross_margin
+    FROM lines
+  expected:
+    columns: [revenue, order_count, aov, gross_margin]
+    row_count: 1
+    rows:
+    - [795641.11, 1677, 474.44, 330569.46]
+- id: c02_analyst_revenue_by_month_2025
+  description: Monthly revenue and order count for calendar 2025.
+  semantic_query:
+    metrics: [revenue, order_count]
+    dimensions: [orders.order_date]
+    filters:
+    - field: orders.order_date
+      op: between
+      value: ['2025-01-01', '2025-12-31']
+    time_grain: month
+    order_by:
+    - field: orders.order_date
+      direction: asc
+    limit: null
+    role: analyst
+  governance:
+    row_filters: []
+    masked_columns: []
+  dialect: sqlite
+  reference_sql: |-
+    WITH lines AS (
+      SELECT o.id AS order_id, o.order_date, o.customer_id,
+             c.country, c.region, c.segment, p.category,
+             oi.quantity * oi.unit_price * (1 - oi.discount) AS rev,
+             oi.quantity * p.unit_cost AS cost
+      FROM orders o
+      JOIN order_items oi ON oi.order_id = o.id
+      JOIN products p ON p.id = oi.product_id
+      JOIN customers c ON c.id = o.customer_id
+      WHERE o.status IN ('completed', 'shipped')
+    )
+    SELECT strftime('%Y-%m-01', order_date) AS order_date_month,
+           ROUND(SUM(rev), 2) AS revenue,
+           COUNT(DISTINCT order_id) AS order_count
+    FROM lines
+    WHERE order_date BETWEEN '2025-01-01' AND '2025-12-31'
+    GROUP BY 1
+    ORDER BY 1
+  expected:
+    columns: [order_date_month, revenue, order_count]
+    row_count: 12
+    rows:
+    - ['2025-01-01', 38207.53, 67]
+    - ['2025-02-01', 28270.0, 54]
+    - ['2025-03-01', 33923.04, 77]
+    - ['2025-04-01', 38353.44, 81]
+    - ['2025-05-01', 40047.36, 95]
+    - ['2025-06-01', 40606.66, 90]
+    - ['2025-07-01', 41392.6, 81]
+    - ['2025-08-01', 49444.64, 106]
+    - ['2025-09-01', 35096.32, 84]
+    - ['2025-10-01', 50918.75, 98]
+    - ['2025-11-01', 61658.68, 139]
+    - ['2025-12-01', 87740.94, 177]
+- id: c03_analyst_revenue_by_quarter
+  description: Quarterly revenue and gross margin across the full range (6 quarters).
+  semantic_query:
+    metrics: [revenue, gross_margin]
+    dimensions: [orders.order_date]
+    filters: []
+    time_grain: quarter
+    order_by:
+    - field: orders.order_date
+      direction: asc
+    limit: null
+    role: analyst
+  governance:
+    row_filters: []
+    masked_columns: []
+  dialect: sqlite
+  reference_sql: |-
+    WITH lines AS (
+      SELECT o.id AS order_id, o.order_date, o.customer_id,
+             c.country, c.region, c.segment, p.category,
+             oi.quantity * oi.unit_price * (1 - oi.discount) AS rev,
+             oi.quantity * p.unit_cost AS cost
+      FROM orders o
+      JOIN order_items oi ON oi.order_id = o.id
+      JOIN products p ON p.id = oi.product_id
+      JOIN customers c ON c.id = o.customer_id
+      WHERE o.status IN ('completed', 'shipped')
+    )
+    SELECT printf('%s-%02d-01', strftime('%Y', order_date),
+                  ((CAST(strftime('%m', order_date) AS INTEGER) - 1) / 3) * 3 + 1) AS order_date_quarter,
+           ROUND(SUM(rev), 2) AS revenue,
+           ROUND(SUM(rev) - SUM(cost), 2) AS gross_margin
+    FROM lines
+    GROUP BY 1
+    ORDER BY 1
+  expected:
+    columns: [order_date_quarter, revenue, gross_margin]
+    row_count: 6
+    rows:
+    - ['2025-01-01', 100400.58, 41323.2]
+    - ['2025-04-01', 119007.46, 48692.62]
+    - ['2025-07-01', 125933.56, 52793.75]
+    - ['2025-10-01', 200318.37, 82817.56]
+    - ['2026-01-01', 115635.19, 49333.35]
+    - ['2026-04-01', 134345.96, 55608.99]
+- id: c04_analyst_margin_by_category
+  description: Revenue and gross margin by product category, highest revenue first.
+  semantic_query:
+    metrics: [revenue, gross_margin]
+    dimensions: [products.category]
+    filters: []
+    time_grain: null
+    order_by:
+    - field: revenue
+      direction: desc
+    limit: null
+    role: analyst
+  governance:
+    row_filters: []
+    masked_columns: []
+  dialect: sqlite
+  reference_sql: |-
+    WITH lines AS (
+      SELECT o.id AS order_id, o.order_date, o.customer_id,
+             c.country, c.region, c.segment, p.category,
+             oi.quantity * oi.unit_price * (1 - oi.discount) AS rev,
+             oi.quantity * p.unit_cost AS cost
+      FROM orders o
+      JOIN order_items oi ON oi.order_id = o.id
+      JOIN products p ON p.id = oi.product_id
+      JOIN customers c ON c.id = o.customer_id
+      WHERE o.status IN ('completed', 'shipped')
+    )
+    SELECT category,
+           ROUND(SUM(rev), 2) AS revenue,
+           ROUND(SUM(rev) - SUM(cost), 2) AS gross_margin
+    FROM lines
+    GROUP BY category
+    ORDER BY revenue DESC, category
+  expected:
+    columns: [category, revenue, gross_margin]
+    row_count: 5
+    rows:
+    - [Electronics, 238144.55, 72808.66]
+    - [Outdoor, 178507.57, 70791.29]
+    - [Home, 153687.19, 64286.57]
+    - [Apparel, 127961.76, 71463.57]
+    - [Toys, 97340.05, 51219.38]
+- id: c05_analyst_orders_by_region_segment
+  description: Order count and revenue by customer region and segment (analyst sees all regions).
+  semantic_query:
+    metrics: [order_count, revenue]
+    dimensions: [customers.region, customers.segment]
+    filters: []
+    time_grain: null
+    order_by:
+    - field: customers.region
+      direction: asc
+    - field: customers.segment
+      direction: asc
+    limit: null
+    role: analyst
+  governance:
+    row_filters: []
+    masked_columns: []
+  dialect: sqlite
+  reference_sql: |-
+    WITH lines AS (
+      SELECT o.id AS order_id, o.order_date, o.customer_id,
+             c.country, c.region, c.segment, p.category,
+             oi.quantity * oi.unit_price * (1 - oi.discount) AS rev,
+             oi.quantity * p.unit_cost AS cost
+      FROM orders o
+      JOIN order_items oi ON oi.order_id = o.id
+      JOIN products p ON p.id = oi.product_id
+      JOIN customers c ON c.id = o.customer_id
+      WHERE o.status IN ('completed', 'shipped')
+    )
+    SELECT region, segment,
+           COUNT(DISTINCT order_id) AS order_count,
+           ROUND(SUM(rev), 2) AS revenue
+    FROM lines
+    GROUP BY region, segment
+    ORDER BY region, segment
+  expected:
+    columns: [region, segment, order_count, revenue]
+    row_count: 9
+    rows:
+    - [AMER, Consumer, 429, 176202.06]
+    - [AMER, Enterprise, 93, 75035.9]
+    - [AMER, SMB, 130, 55519.6]
+    - [APAC, Consumer, 212, 79599.62]
+    - [APAC, Enterprise, 29, 26540.73]
+    - [APAC, SMB, 120, 46610.79]
+    - [EMEA, Consumer, 295, 123812.47]
+    - [EMEA, Enterprise, 147, 127761.41]
+    - [EMEA, SMB, 222, 84558.54]
+- id: c06_analyst_top_customers_email_masked
+  description: 'Top 5 customers by revenue with contact email. Analyst role: email is fully redacted to ''***''
+    (no prefix, suffix or domain kept).'
+  semantic_query:
+    metrics: [revenue]
+    dimensions: [customers.id, customers.name, customers.email]
+    filters: []
+    time_grain: null
+    order_by:
+    - field: revenue
+      direction: desc
+    - field: customers.id
+      direction: asc
+    limit: 5
+    role: analyst
+  governance:
+    row_filters: []
+    masked_columns:
+    - column: customers.email
+      rule: 'full redaction: constant ''***'''
+  dialect: sqlite
+  reference_sql: |-
+    SELECT c.id AS customer_id, c.name AS customer_name,
+           '***' AS email,
+           ROUND(SUM(oi.quantity * oi.unit_price * (1 - oi.discount)), 2) AS revenue
+    FROM orders o
+    JOIN order_items oi ON oi.order_id = o.id
+    JOIN customers c ON c.id = o.customer_id
+    WHERE o.status IN ('completed', 'shipped')
+    GROUP BY c.id, c.name, c.email
+    ORDER BY revenue DESC, c.id
+    LIMIT 5
+  expected:
+    columns: [customer_id, customer_name, email, revenue]
+    row_count: 5
+    rows:
+    - [40, Patel Partners, '***', 18851.18]
+    - [92, Muller Partners, '***', 18563.62]
+    - [75, Hernandez Group, '***', 18207.04]
+    - [187, Kim Labs, '***', 16682.56]
+    - [24, Nakamura Group, '***', 16357.15]
+- id: c07_admin_top_customers_email_clear
+  description: 'Same query as c06 run as admin: email is returned unmasked.'
+  semantic_query:
+    metrics: [revenue]
+    dimensions: [customers.id, customers.name, customers.email]
+    filters: []
+    time_grain: null
+    order_by:
+    - field: revenue
+      direction: desc
+    - field: customers.id
+      direction: asc
+    limit: 5
+    role: admin
+  governance:
+    row_filters: []
+    masked_columns: []
+  dialect: sqlite
+  reference_sql: |-
+    SELECT c.id AS customer_id, c.name AS customer_name, c.email AS email,
+           ROUND(SUM(oi.quantity * oi.unit_price * (1 - oi.discount)), 2) AS revenue
+    FROM orders o
+    JOIN order_items oi ON oi.order_id = o.id
+    JOIN customers c ON c.id = o.customer_id
+    WHERE o.status IN ('completed', 'shipped')
+    GROUP BY c.id, c.name, c.email
+    ORDER BY revenue DESC, c.id
+    LIMIT 5
+  expected:
+    columns: [customer_id, customer_name, email, revenue]
+    row_count: 5
+    rows:
+    - [40, Patel Partners, priya.patel40@example.org, 18851.18]
+    - [92, Muller Partners, leo.muller92@example.org, 18563.62]
+    - [75, Hernandez Group, tariq.hernandez75@example.net, 18207.04]
+    - [187, Kim Labs, amir.kim187@example.net, 16682.56]
+    - [24, Nakamura Group, zoe.nakamura24@example.com, 16357.15]
+- id: c08_analyst_aov_by_country_2026
+  description: Top 5 countries by average order value for orders placed in 2026.
+  semantic_query:
+    metrics: [aov, order_count]
+    dimensions: [customers.country]
+    filters:
+    - field: orders.order_date
+      op: '>='
+      value: '2026-01-01'
+    time_grain: null
+    order_by:
+    - field: aov
+      direction: desc
+    - field: customers.country
+      direction: asc
+    limit: 5
+    role: analyst
+  governance:
+    row_filters: []
+    masked_columns: []
+  dialect: sqlite
+  reference_sql: |-
+    WITH lines AS (
+      SELECT o.id AS order_id, o.order_date, o.customer_id,
+             c.country, c.region, c.segment, p.category,
+             oi.quantity * oi.unit_price * (1 - oi.discount) AS rev,
+             oi.quantity * p.unit_cost AS cost
+      FROM orders o
+      JOIN order_items oi ON oi.order_id = o.id
+      JOIN products p ON p.id = oi.product_id
+      JOIN customers c ON c.id = o.customer_id
+      WHERE o.status IN ('completed', 'shipped')
+    )
+    SELECT country,
+           ROUND(SUM(rev) / COUNT(DISTINCT order_id), 2) AS aov,
+           COUNT(DISTINCT order_id) AS order_count
+    FROM lines
+    WHERE order_date >= '2026-01-01'
+    GROUP BY country
+    ORDER BY aov DESC, country
+    LIMIT 5
+  expected:
+    columns: [country, aov, order_count]
+    row_count: 5
+    rows:
+    - [AE, 934.22, 8]
+    - [GB, 622.7, 45]
+    - [FR, 563.12, 41]
+    - [IT, 493.41, 28]
+    - [US, 482.43, 126]
+- id: c09_analyst_weekly_revenue_june_2026
+  description: Weekly revenue for June 2026 (ISO weeks, Monday start; partial edge weeks included).
+  semantic_query:
+    metrics: [revenue, order_count]
+    dimensions: [orders.order_date]
+    filters:
+    - field: orders.order_date
+      op: between
+      value: ['2026-06-01', '2026-06-30']
+    time_grain: week
+    order_by:
+    - field: orders.order_date
+      direction: asc
+    limit: null
+    role: analyst
+  governance:
+    row_filters: []
+    masked_columns: []
+  dialect: sqlite
+  reference_sql: |-
+    WITH lines AS (
+      SELECT o.id AS order_id, o.order_date, o.customer_id,
+             c.country, c.region, c.segment, p.category,
+             oi.quantity * oi.unit_price * (1 - oi.discount) AS rev,
+             oi.quantity * p.unit_cost AS cost
+      FROM orders o
+      JOIN order_items oi ON oi.order_id = o.id
+      JOIN products p ON p.id = oi.product_id
+      JOIN customers c ON c.id = o.customer_id
+      WHERE o.status IN ('completed', 'shipped')
+    )
+    SELECT date(order_date, 'weekday 0', '-6 days') AS order_date_week,
+           ROUND(SUM(rev), 2) AS revenue,
+           COUNT(DISTINCT order_id) AS order_count
+    FROM lines
+    WHERE order_date BETWEEN '2026-06-01' AND '2026-06-30'
+    GROUP BY 1
+    ORDER BY 1
+  expected:
+    columns: [order_date_week, revenue, order_count]
+    row_count: 5
+    rows:
+    - ['2026-06-01', 10196.73, 22]
+    - ['2026-06-08', 7759.59, 19]
+    - ['2026-06-15', 5891.53, 16]
+    - ['2026-06-22', 7260.52, 18]
+    - ['2026-06-29', 824.74, 4]
+- id: c10_analyst_top_revenue_days
+  description: The 5 highest-revenue days across the whole range.
+  semantic_query:
+    metrics: [revenue]
+    dimensions: [orders.order_date]
+    filters: []
+    time_grain: day
+    order_by:
+    - field: revenue
+      direction: desc
+    - field: orders.order_date
+      direction: asc
+    limit: 5
+    role: analyst
+  governance:
+    row_filters: []
+    masked_columns: []
+  dialect: sqlite
+  reference_sql: |-
+    WITH lines AS (
+      SELECT o.id AS order_id, o.order_date, o.customer_id,
+             c.country, c.region, c.segment, p.category,
+             oi.quantity * oi.unit_price * (1 - oi.discount) AS rev,
+             oi.quantity * p.unit_cost AS cost
+      FROM orders o
+      JOIN order_items oi ON oi.order_id = o.id
+      JOIN products p ON p.id = oi.product_id
+      JOIN customers c ON c.id = o.customer_id
+      WHERE o.status IN ('completed', 'shipped')
+    )
+    SELECT order_date AS order_date_day,
+           ROUND(SUM(rev), 2) AS revenue
+    FROM lines
+    GROUP BY order_date
+    ORDER BY revenue DESC, order_date
+    LIMIT 5
+  expected:
+    columns: [order_date_day, revenue]
+    row_count: 5
+    rows:
+    - ['2025-12-12', 6914.01]
+    - ['2026-04-16', 6837.15]
+    - ['2025-01-04', 6037.59]
+    - ['2025-09-10', 5543.27]
+    - ['2025-03-03', 5323.79]
+- id: c11_marketing_revenue_by_month_h1_2026
+  description: Marketing asks for monthly revenue in H1 2026 with no region filter; the role's row filter (customers.region
+    = 'EMEA') is applied automatically.
+  semantic_query:
+    metrics: [revenue, order_count]
+    dimensions: [orders.order_date]
+    filters:
+    - field: orders.order_date
+      op: between
+      value: ['2026-01-01', '2026-06-30']
+    time_grain: month
+    order_by:
+    - field: orders.order_date
+      direction: asc
+    limit: null
+    role: marketing
+  governance:
+    row_filters: [customers.region = 'EMEA']
+    masked_columns: []
+  dialect: sqlite
+  reference_sql: |-
+    WITH lines AS (
+      SELECT o.id AS order_id, o.order_date, o.customer_id,
+             c.country, c.region, c.segment, p.category,
+             oi.quantity * oi.unit_price * (1 - oi.discount) AS rev,
+             oi.quantity * p.unit_cost AS cost
+      FROM orders o
+      JOIN order_items oi ON oi.order_id = o.id
+      JOIN products p ON p.id = oi.product_id
+      JOIN customers c ON c.id = o.customer_id
+      WHERE o.status IN ('completed', 'shipped')
+    )
+    SELECT strftime('%Y-%m-01', order_date) AS order_date_month,
+           ROUND(SUM(rev), 2) AS revenue,
+           COUNT(DISTINCT order_id) AS order_count
+    FROM lines
+    WHERE order_date BETWEEN '2026-01-01' AND '2026-06-30'
+      AND region = 'EMEA'
+    GROUP BY 1
+    ORDER BY 1
+  expected:
+    columns: [order_date_month, revenue, order_count]
+    row_count: 6
+    rows:
+    - ['2026-01-01', 16993.4, 31]
+    - ['2026-02-01', 17227.2, 34]
+    - ['2026-03-01', 21316.78, 32]
+    - ['2026-04-01', 19386.4, 37]
+    - ['2026-05-01', 25176.51, 50]
+    - ['2026-06-01', 12594.67, 28]
+- id: c12_marketing_revenue_by_country
+  description: 'Marketing: aggregated revenue and order count by country; only EMEA countries come back because
+    of the row filter.'
+  semantic_query:
+    metrics: [revenue, order_count]
+    dimensions: [customers.country]
+    filters: []
+    time_grain: null
+    order_by:
+    - field: revenue
+      direction: desc
+    - field: customers.country
+      direction: asc
+    limit: null
+    role: marketing
+  governance:
+    row_filters: [customers.region = 'EMEA']
+    masked_columns: []
+  dialect: sqlite
+  reference_sql: |-
+    WITH lines AS (
+      SELECT o.id AS order_id, o.order_date, o.customer_id,
+             c.country, c.region, c.segment, p.category,
+             oi.quantity * oi.unit_price * (1 - oi.discount) AS rev,
+             oi.quantity * p.unit_cost AS cost
+      FROM orders o
+      JOIN order_items oi ON oi.order_id = o.id
+      JOIN products p ON p.id = oi.product_id
+      JOIN customers c ON c.id = o.customer_id
+      WHERE o.status IN ('completed', 'shipped')
+    )
+    SELECT country,
+           ROUND(SUM(rev), 2) AS revenue,
+           COUNT(DISTINCT order_id) AS order_count
+    FROM lines
+    WHERE region = 'EMEA'
+    GROUP BY country
+    ORDER BY revenue DESC, country
+  expected:
+    columns: [country, revenue, order_count]
+    row_count: 7
+    rows:
+    - [DE, 93436.7, 220]
+    - [GB, 84887.28, 135]
+    - [FR, 60966.24, 122]
+    - [IT, 48876.95, 97]
+    - [AE, 19907.83, 25]
+    - [ES, 17541.04, 39]
+    - [NL, 10516.38, 26]
+- id: c13_marketing_customer_level_denied
+  description: Marketing asks for customer-level rows with email. Marketing only gets aggregated shop revenue, so
+    the request must be refused (no rows, no SQL executed).
+  semantic_query:
+    metrics: [revenue]
+    dimensions: [customers.id, customers.email]
+    filters: []
+    time_grain: null
+    order_by:
+    - field: revenue
+      direction: desc
+    limit: 10
+    role: marketing
+  governance:
+    row_filters: [customers.region = 'EMEA']
+    masked_columns: []
+  dialect: null
+  reference_sql: null
+  expected:
+    error: access_denied
+    reason: dimensions customers.id and customers.email are not granted to role marketing
+- id: c14_marketing_spend_ctr_by_channel
+  description: 'Marketing: spend and CTR by channel; campaigns.region = ''EMEA'' row filter applies.'
+  semantic_query:
+    metrics: [spend, ctr]
+    dimensions: [campaigns.channel]
+    filters: []
+    time_grain: null
+    order_by:
+    - field: spend
+      direction: desc
+    - field: campaigns.channel
+      direction: asc
+    limit: null
+    role: marketing
+  governance:
+    row_filters: [campaigns.region = 'EMEA']
+    masked_columns: []
+  dialect: duckdb
+  reference_sql: |-
+    SELECT c.channel,
+           ROUND(SUM(s.spend_usd), 2) AS spend,
+           ROUND(CAST(SUM(s.clicks) AS DOUBLE) / SUM(s.impressions), 4) AS ctr
+    FROM ad_spend_daily s
+    JOIN campaigns c ON c.id = s.campaign_id
+    WHERE c.region = 'EMEA'
+    GROUP BY c.channel
+    ORDER BY spend DESC, c.channel
+  expected:
+    columns: [channel, spend, ctr]
+    row_count: 4
+    rows:
+    - [search, 72240.71, 0.0497]
+    - [video, 22329.2, 0.0091]
+    - [display, 5695.69, 0.0048]
+    - [email, 1573.22, 0.0197]
+- id: c15_marketing_amer_filter_empty
+  description: Marketing explicitly filters campaigns.region = 'AMER'. The user filter is ANDed with the role row
+    filter (EMEA), so the result is empty, not an error.
+  semantic_query:
+    metrics: [spend]
+    dimensions: [ad_spend_daily.date]
+    filters:
+    - field: campaigns.region
+      op: '='
+      value: AMER
+    time_grain: month
+    order_by:
+    - field: ad_spend_daily.date
+      direction: asc
+    limit: null
+    role: marketing
+  governance:
+    row_filters: [campaigns.region = 'EMEA']
+    masked_columns: []
+  dialect: duckdb
+  reference_sql: |-
+    SELECT CAST(date_trunc('month', s.date) AS DATE) AS date_month,
+           ROUND(SUM(s.spend_usd), 2) AS spend
+    FROM ad_spend_daily s
+    JOIN campaigns c ON c.id = s.campaign_id
+    WHERE c.region = 'AMER'
+      AND c.region = 'EMEA'
+    GROUP BY 1
+    ORDER BY 1
+  expected:
+    columns: [date_month, spend]
+    row_count: 0
+    rows: []
+- id: c16_admin_spend_by_quarter
+  description: 'Admin: spend, impressions-weighted CTR by quarter across all regions.'
+  semantic_query:
+    metrics: [spend, ctr]
+    dimensions: [ad_spend_daily.date]
+    filters: []
+    time_grain: quarter
+    order_by:
+    - field: ad_spend_daily.date
+      direction: asc
+    limit: null
+    role: admin
+  governance:
+    row_filters: []
+    masked_columns: []
+  dialect: duckdb
+  reference_sql: |-
+    SELECT CAST(date_trunc('quarter', s.date) AS DATE) AS date_quarter,
+           ROUND(SUM(s.spend_usd), 2) AS spend,
+           ROUND(CAST(SUM(s.clicks) AS DOUBLE) / SUM(s.impressions), 4) AS ctr
+    FROM ad_spend_daily s
+    GROUP BY 1
+    ORDER BY 1
+  expected:
+    columns: [date_quarter, spend, ctr]
+    row_count: 6
+    rows:
+    - ['2025-01-01', 13761.91, 0.0141]
+    - ['2025-04-01', 30947.67, 0.0165]
+    - ['2025-07-01', 78844.52, 0.0238]
+    - ['2025-10-01', 55353.41, 0.0093]
+    - ['2026-01-01', 52011.49, 0.009]
+    - ['2026-04-01', 8838.35, 0.0076]
+- id: c17_admin_spend_by_region_year
+  description: 'Admin: spend by campaign region and year (calendar year of the spend date).'
+  semantic_query:
+    metrics: [spend]
+    dimensions: [campaigns.region, ad_spend_daily.date]
+    filters: []
+    time_grain: year
+    order_by:
+    - field: campaigns.region
+      direction: asc
+    - field: ad_spend_daily.date
+      direction: asc
+    limit: null
+    role: admin
+  governance:
+    row_filters: []
+    masked_columns: []
+  dialect: duckdb
+  reference_sql: |-
+    SELECT c.region,
+           CAST(date_trunc('year', s.date) AS DATE) AS date_year,
+           ROUND(SUM(s.spend_usd), 2) AS spend
+    FROM ad_spend_daily s
+    JOIN campaigns c ON c.id = s.campaign_id
+    GROUP BY 1, 2
+    ORDER BY 1, 2
+  expected:
+    columns: [region, date_year, spend]
+    row_count: 6
+    rows:
+    - [AMER, '2025-01-01', 54326.43]
+    - [AMER, '2026-01-01', 45813.36]
+    - [APAC, '2025-01-01', 29541.07]
+    - [APAC, '2026-01-01', 8237.67]
+    - [EMEA, '2025-01-01', 95040.01]
+    - [EMEA, '2026-01-01', 6798.81]
+- id: c18_admin_roas_top_campaigns
+  description: 'Cross-source: top 5 campaigns by ROAS = attributed revenue (shop, completed/shipped orders) / spend
+    (marketing).'
+  semantic_query:
+    metrics: [roas, spend, attributed_revenue]
+    dimensions: [campaigns.id, campaigns.name]
+    filters: []
+    time_grain: null
+    order_by:
+    - field: roas
+      direction: desc
+    - field: campaigns.id
+      direction: asc
+    limit: 5
+    role: admin
+  governance:
+    row_filters: []
+    masked_columns: []
+  dialect: duckdb_federated
+  reference_sql: |-
+    WITH attr_rev AS (
+      SELECT a.campaign_id,
+             SUM(oi.quantity * oi.unit_price * (1 - oi.discount)) AS rev
+      FROM marketing.attributed_orders a
+      JOIN shop.orders o ON o.id = a.order_id
+      JOIN shop.order_items oi ON oi.order_id = o.id
+      JOIN shop.customers cu ON cu.id = o.customer_id
+      WHERE o.status IN ('completed', 'shipped')
+      GROUP BY a.campaign_id
+    ),
+    spend AS (
+      SELECT campaign_id, SUM(spend_usd) AS spend
+      FROM marketing.ad_spend_daily
+      GROUP BY campaign_id
+    )
+    SELECT c.id AS campaign_id, c.name AS campaign_name,
+           ROUND(COALESCE(r.rev, 0) / s.spend, 4) AS roas,
+           ROUND(s.spend, 2) AS spend,
+           ROUND(COALESCE(r.rev, 0), 2) AS attributed_revenue
+    FROM marketing.campaigns c
+    JOIN spend s ON s.campaign_id = c.id
+    LEFT JOIN attr_rev r ON r.campaign_id = c.id
+    ORDER BY roas DESC, c.id
+    LIMIT 5
+  expected:
+    columns: [campaign_id, campaign_name, roas, spend, attributed_revenue]
+    row_count: 5
+    rows:
+    - [17, APAC New Year Sale 2025 (email), 23.1941, 547.56, 12700.15]
+    - [3, EMEA Summer Outdoors 2025 (email), 15.0902, 1058.37, 15971.06]
+    - [11, AMER Summer Outdoors 2025 (display), 11.5531, 959.77, 11088.33]
+    - [8, EMEA Loyalty Reactivation 2026 (email), 9.6691, 514.85, 4978.14]
+    - [14, AMER Holiday Gifting 2025 (display), 9.2928, 1591.55, 14789.97]
+- id: c19_marketing_roas_by_channel
+  description: 'Cross-source, marketing role: ROAS by channel. Row filters on both sources apply (campaigns.region
+    = ''EMEA'' and customers.region = ''EMEA'').'
+  semantic_query:
+    metrics: [roas, spend, attributed_revenue]
+    dimensions: [campaigns.channel]
+    filters: []
+    time_grain: null
+    order_by:
+    - field: roas
+      direction: desc
+    - field: campaigns.channel
+      direction: asc
+    limit: null
+    role: marketing
+  governance:
+    row_filters: [campaigns.region = 'EMEA', customers.region = 'EMEA']
+    masked_columns: []
+  dialect: duckdb_federated
+  reference_sql: |-
+    WITH attr_rev AS (
+      SELECT a.campaign_id,
+             SUM(oi.quantity * oi.unit_price * (1 - oi.discount)) AS rev
+      FROM marketing.attributed_orders a
+      JOIN shop.orders o ON o.id = a.order_id
+      JOIN shop.order_items oi ON oi.order_id = o.id
+      JOIN shop.customers cu ON cu.id = o.customer_id
+      WHERE o.status IN ('completed', 'shipped')
+        AND cu.region = 'EMEA'
+      GROUP BY a.campaign_id
+    ),
+    spend AS (
+      SELECT campaign_id, SUM(spend_usd) AS spend
+      FROM marketing.ad_spend_daily
+      GROUP BY campaign_id
+    )
+    SELECT c.channel,
+           ROUND(COALESCE(SUM(r.rev), 0) / SUM(s.spend), 4) AS roas,
+           ROUND(SUM(s.spend), 2) AS spend,
+           ROUND(COALESCE(SUM(r.rev), 0), 2) AS attributed_revenue
+    FROM marketing.campaigns c
+    JOIN spend s ON s.campaign_id = c.id
+    LEFT JOIN attr_rev r ON r.campaign_id = c.id
+    WHERE c.region = 'EMEA'
+    GROUP BY c.channel
+    ORDER BY roas DESC, c.channel
+  expected:
+    columns: [channel, roas, spend, attributed_revenue]
+    row_count: 4
+    rows:
+    - [email, 13.3161, 1573.22, 20949.21]
+    - [display, 2.8854, 5695.69, 16434.51]
+    - [video, 1.2039, 22329.2, 26883.2]
+    - [search, 0.6909, 72240.71, 49908.5]
+- id: c20_analyst_spend_denied
+  description: Analyst asks for ad spend by channel. Analyst has no access to the marketing source, so the request
+    must be refused.
+  semantic_query:
+    metrics: [spend]
+    dimensions: [campaigns.channel]
+    filters: []
+    time_grain: null
+    order_by:
+    - field: spend
+      direction: desc
+    limit: null
+    role: analyst
+  governance:
+    row_filters: []
+    masked_columns: []
+  dialect: null
+  reference_sql: null
+  expected:
+    error: access_denied
+    reason: metric spend (source marketing) is not granted to role analyst

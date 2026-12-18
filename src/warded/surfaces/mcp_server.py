@@ -57,7 +57,7 @@ from warded.errors import ErrorCode, WardedError
 from warded.service import Warded
 from warded.types import Surface
 
-__all__ = ["TOOL_ANNOTATIONS", "build_mcp_server", "run_http", "run_stdio"]
+__all__ = ["TOOL_ANNOTATIONS", "build_http_app", "build_mcp_server", "run_http", "run_stdio"]
 
 logger = logging.getLogger("warded.mcp")
 
@@ -196,12 +196,23 @@ def run_stdio(app: Warded, *, local_subject: str) -> None:
     server.run("stdio")
 
 
-def run_http(app: Warded, *, host: str, port: int, path: str = "/mcp") -> None:
-    """Streamable HTTP, ``stateless_http=True``, ``json_response=True``."""
-    import uvicorn
-
+def build_http_app(app: Warded, *, host: str = "127.0.0.1", path: str = "/mcp") -> Any:
+    """The Streamable HTTP application (``stateless_http=True``, ``json_response=True``).
+    A request body over ``limits.max_request_bytes`` gets 413 from the SDK's own body
+    limit before it is parsed."""
     server = build_mcp_server(app)
-    starlette_app = server.streamable_http_app(
-        streamable_http_path=path, json_response=True, stateless_http=True, host=host
+    return server.streamable_http_app(
+        streamable_http_path=path,
+        json_response=True,
+        stateless_http=True,
+        host=host,
+        max_request_body_size=app.config.project.limits.request_body_limit,
     )
-    uvicorn.run(starlette_app, host=host, port=port, log_level="warning")
+
+
+def run_http(app: Warded, *, host: str, port: int, path: str = "/mcp") -> None:
+    """Serve ``build_http_app`` with the HTTP limits of ``warded.surfaces.serving``."""
+    from warded.surfaces.serving import serve
+
+    http_app = build_http_app(app, host=host, path=path)
+    serve(http_app, host=host, port=port, server=app.config.project.server, log_level="warning")

@@ -145,6 +145,13 @@ class LimitsConfig(_Cfg):
     cache_ttl_s: float = Field(default=0.0, ge=0, description="0 disables the fragment cache.")
     cache_max_entry_bytes: int = Field(default=5_000_000, ge=0)
     max_sql_chars: int = Field(default=100_000, ge=100)
+    max_request_bytes: int | None = Field(
+        default=None,
+        ge=1_024,
+        description="Largest HTTP request body the REST API and MCP over HTTP accept; a"
+        " larger one is refused with 413 before it is read. Unset: the larger of 1 MiB and"
+        " 8 x max_sql_chars.",
+    )
     sandbox: bool = Field(
         default=True,
         description="Run query_sql, query_semantic and explain_query in sandbox worker"
@@ -164,6 +171,15 @@ class LimitsConfig(_Cfg):
         if not self.default_page_size <= self.max_page_size <= self.max_rows:
             raise ValueError("need default_page_size <= max_page_size <= max_rows")
         return self
+
+    @property
+    def request_body_limit(self) -> int:
+        """``max_request_bytes``, or its default: the larger of 1 MiB and 8 bytes per
+        character of ``max_sql_chars`` (JSON may escape a character as ``\\uXXXX``, and
+        a request can carry a cursor beside its SQL)."""
+        if self.max_request_bytes is not None:
+            return self.max_request_bytes
+        return max(1 << 20, 8 * self.max_sql_chars)
 
 
 class FederationConfig(_Cfg):
@@ -187,6 +203,13 @@ class ServerConfig(_Cfg):
     port: int = Field(default=8790, ge=1, le=65535)
     mcp_path: str = "/mcp"
     rest_prefix: str = "/v1"
+    max_connections: int = Field(
+        default=64,
+        ge=1,
+        description="Most HTTP connections the REST API or MCP over HTTP serves at once;"
+        " beyond it a request is answered 503 at once. Together with max_request_bytes it"
+        " bounds the memory that request bodies can hold.",
+    )
 
 
 class SearchConfig(_Cfg):

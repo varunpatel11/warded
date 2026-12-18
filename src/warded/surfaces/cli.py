@@ -544,16 +544,15 @@ def serve_rest(
     port: Annotated[int | None, typer.Option()] = None,
 ) -> None:
     """Serve the REST API."""
-    import uvicorn
-
-    from warded.surfaces import rest  # FastAPI stays out of plain CLI calls
+    from warded.surfaces import rest, serving  # FastAPI stays out of plain CLI calls
 
     with _open(_state(ctx)) as warded:
         server = warded.config.project.server
-        uvicorn.run(
+        serving.serve(
             rest.create_app(warded),
             host=host or server.host,
             port=port or server.port,
+            server=server,
             log_level="info",
         )
 

@@ -180,6 +180,20 @@
           "title": "Max Page Size",
           "type": "integer"
         },
+        "max_request_bytes": {
+          "anyOf": [
+            {
+              "minimum": 1024,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Largest HTTP request body the REST API and MCP over HTTP accept; a larger one is refused with 413 before it is read. Unset: the larger of 1 MiB and 8 x max_sql_chars.",
+          "title": "Max Request Bytes"
+        },
         "max_rows": {
           "default": 10000,
           "description": "Hard cap on rows across all pages.",
@@ -241,6 +255,13 @@
           "default": "127.0.0.1",
           "title": "Host",
           "type": "string"
+        },
+        "max_connections": {
+          "default": 64,
+          "description": "Most HTTP connections the REST API or MCP over HTTP serves at once; beyond it a request is answered 503 at once. Together with max_request_bytes it bounds the memory that request bodies can hold.",
+          "minimum": 1,
+          "title": "Max Connections",
+          "type": "integer"
         },
         "mcp_path": {
           "default": "/mcp",

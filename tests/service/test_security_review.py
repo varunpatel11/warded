@@ -318,8 +318,15 @@ def test_f6_cross_source_explain_hides_only_the_hidden_side(app: Warded) -> None
             semantic=SemanticQuerySpec(metrics=["roas"], dimensions=["campaigns.channel"])
         ),
     )
-    by_source = {f.source: f.sql for f in roas.fragments}
-    assert "main.campaigns" in by_source["marketing"] or "campaigns" in by_source["marketing"]
+    hidden = "-- hidden: reads relations your role cannot discover"
+    marketing = [f.sql for f in roas.fragments if f.source == "marketing"]
+    shop = [f.sql for f in roas.fragments if f.source == "shop"]
+    assert len(marketing) == 3 and len(shop) == 2
+    # mo may discover marketing: its fragments are shown whole, with the EMEA row rule
+    assert all("FROM main.campaigns AS __warded_t WHERE" in sql for sql in marketing)
+    assert all("__warded_t.region = 'EMEA'" in sql for sql in marketing)
+    # ... but not shop: those fragments, and the remainder joining them, are hidden
+    assert shop == [hidden, hidden] and roas.remainder_sql == hidden
     assert "main.orders" not in roas.model_dump_json()
 
 

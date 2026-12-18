@@ -7,6 +7,8 @@ F1. DuckDB spills only into a sandbox worker's private directory, at most
     limits.max_spill_mb, and nothing is left behind however the worker stops.
 F3. A PIVOT or UNPIVOT statement nested in a query, and any assertion SQLGlot's own
     analysis fails on caller SQL, end in UNSUPPORTED_SQL, never INTERNAL_ERROR.
+F5. The deadline starts when the call enters, and starting a worker is bounded by it and
+    by the memory limit.
 F6. The zygote stops when the last sandbox closes.
 """
 
@@ -42,7 +44,7 @@ from warded.audit.sinks import MemorySink
 from warded.config import LoadedConfig
 from warded.config.models import DuckDBSource, FederationConfig, LimitsConfig
 from warded.connectors import create_connector
-from warded.context import Credentials
+from warded.context import CallContext, Credentials
 from warded.contracts import ExplainQueryRequest, QuerySqlRequest
 from warded.errors import ErrorCode, WardedError
 from warded.exec.federation import FederationEngine
@@ -690,17 +692,23 @@ def test_f1_a_stopped_or_killed_worker_leaves_no_spill_files(
 
 
 _SERVER_DIES = """
-import json, os, signal, sys
+import json, os, signal, sys, threading, time
 from warded.context import Credentials
-from warded.contracts import QuerySqlRequest
+from warded.contracts import ExplainQueryRequest
 from warded.sandbox import _Zygote
 from warded.service import Warded
 from warded.types import Surface
 
 app = Warded.from_project(sys.argv[1], environ={})
 who = Credentials(surface=Surface.PYTHON, local_subject="ada")
-app.query_sql(who, QuerySqlRequest(sql="SELECT 1 AS x"))
-worker = next(iter(app._components.sandbox._idle))
+sql = "SELECT 1 AS x WHERE 1 IN (" + ",".join(["1"] * 45000) + ")"
+call = lambda: app.explain_query(who, ExplainQueryRequest(sql=sql))
+threading.Thread(target=call, daemon=True).start()
+sandbox = app._components.sandbox
+while not sandbox._busy:
+    time.sleep(0.01)
+time.sleep(0.3)  # the worker is analysing the SQL: about 3 s more
+worker = next(iter(sandbox._busy))
 print(json.dumps({
     "runtime": str(_Zygote._runtime), "spill": str(worker.spill),
     "zygote": _Zygote._shared.process.pid, "worker": worker.pid,
@@ -712,19 +720,24 @@ os.kill(os.getpid(), signal.SIGKILL)
 @pytest.mark.skipif(not Path("/proc/self").exists(), reason="needs /proc")
 def test_f1_the_zygote_cleans_up_when_the_server_dies(tmp_path: Path, demo_data: Path) -> None:
     project = _project_copy(tmp_path)
-    died = subprocess.run(
+    server = subprocess.Popen(
         [sys.executable, "-c", _SERVER_DIES, str(project / "warded.yaml")],
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
         text=True,
-        timeout=120,
         cwd=project,
     )
-    assert died.returncode == -signal.SIGKILL, died.stderr
-    facts = json.loads(died.stdout.strip().splitlines()[-1])
+    out, _ = server.communicate(timeout=120)
+    assert server.returncode == -signal.SIGKILL
+    died = time.monotonic()
+    facts = json.loads(out.strip().splitlines()[-1])
     runtime, spill = Path(facts["runtime"]), Path(facts["spill"])
     assert spill.parent == runtime
-    _wait_until(lambda: not runtime.exists(), timeout=15)
+    # The zygote stops the busy worker (its analysis had seconds left), removes the
+    # runtime directory and exits.
     _wait_until(lambda: not Path(f"/proc/{facts['worker']}").exists(), timeout=15)
+    assert time.monotonic() - died < 1.5
+    _wait_until(lambda: not runtime.exists(), timeout=15)
     _wait_until(lambda: not Path(f"/proc/{facts['zygote']}").exists(), timeout=15)
 
 
@@ -781,3 +794,98 @@ def test_f1_duckdb_spills_only_where_it_is_told(
         assert engine.run(settings, max_rows=1, timeout_s=10).rows[0][0] == ""
     assert not (tmp_path / ".tmp").exists() and not (tmp_path / "m.duckdb.tmp").exists()
     assert sorted(p.name for p in worker_dir.iterdir()) == []  # DuckDB removed its own
+
+
+# =========================================================================== F5
+
+
+class _SlowResolver:
+    """Fault injection: identity resolution that takes ``delay`` seconds."""
+
+    def __init__(self, inner: Any, delay: float) -> None:
+        self.inner, self.delay = inner, delay
+
+    def resolve(self, credentials: Credentials) -> Any:
+        time.sleep(self.delay)
+        return self.inner.resolve(credentials)
+
+
+def test_f5_the_deadline_counts_from_the_calls_entry(
+    make_app: Make, demo_config: LoadedConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, sink = make_app(config=with_project(demo_config, limits={"request_timeout_s": 1.0}))
+    sandbox = app._components.sandbox
+    assert sandbox is not None
+    seen: list[CallContext] = []
+    real_run = sandbox.run
+
+    def spy(tool: str, request: Any, ctx: CallContext) -> Any:
+        seen.append(ctx)
+        return real_run(tool, request, ctx)
+
+    monkeypatch.setattr(sandbox, "run", spy)
+    real = app._resolver
+    app._resolver = _SlowResolver(real, 0.3)  # type: ignore[assignment]
+    entered = time.monotonic()
+    assert _rows(app, "ada", "SELECT 1 AS x") == [[1]]
+    (ctx,) = seen
+    # the clock started before identity was resolved, and the budget is the configured one
+    assert entered <= ctx.started_at < entered + 0.3
+    assert ctx.deadline == pytest.approx(ctx.started_at + 1.0)
+    # a call that spends its whole budget before the body is refused, and audited
+    app._resolver = _SlowResolver(real, 1.1)  # type: ignore[assignment]
+    error = _error(app, "ada", "SELECT 1 AS x")
+    assert (error.code, error.details) == (ErrorCode.TIMEOUT, {"stage": "request"})
+    assert len(seen) == 1  # no worker was asked
+    event = sink.events[-1]
+    assert event.error_code is ErrorCode.TIMEOUT and event.principal is not None
+
+
+@contextmanager
+def _stand_in_workers(monkeypatch: pytest.MonkeyPatch, script: str) -> Iterator[list[Any]]:
+    """Workers that never report ready: ``_Zygote.fork`` starts ``script`` instead."""
+    started: list[subprocess.Popen[bytes]] = []
+    peers: list[socket.socket] = []
+
+    def fork(self: Any, payload: bytes, *, deadline: float) -> tuple[int, socket.socket]:
+        ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        peers.append(theirs)  # kept open: the stand-in never answers, never hangs up
+        process = subprocess.Popen([sys.executable, "-c", script])
+        started.append(process)
+        return process.pid, ours
+
+    monkeypatch.setattr(_Zygote, "fork", fork)
+    try:
+        yield started
+    finally:
+        for process in started:
+            process.kill()
+            process.wait()
+        for peer in peers:
+            peer.close()
+
+
+@pytest.mark.skipif(not Path("/proc/self").exists(), reason="needs /proc")
+def test_f5_starting_a_worker_is_bounded_by_the_deadline_and_the_memory_limit(
+    make_app: Make, demo_config: LoadedConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, sink = make_app(config=with_project(demo_config, limits={"request_timeout_s": 0.5}))
+    with _stand_in_workers(monkeypatch, "import time; time.sleep(60)") as started:
+        entered = time.monotonic()
+        error = _error(app, "ada", "SELECT 1 AS x")
+        elapsed = time.monotonic() - entered
+        assert (error.code, error.details) == (ErrorCode.TIMEOUT, {"stage": "sandbox"})
+        assert elapsed < 0.5 + 0.5 + 2.0  # the deadline and the grace, not 60 s
+        assert started[0].poll() is not None  # the stand-in was stopped
+    assert sink.events[-1].error_code is ErrorCode.TIMEOUT
+    roomy, _ = make_app(config=with_project(demo_config, limits={"request_timeout_s": 30}))
+    sandbox = roomy._components.sandbox
+    assert sandbox is not None
+    monkeypatch.setattr(sandbox, "_rss_limit", 64 * 1024 * 1024)
+    grows = "import time; ballast = b'x' * (160 << 20); time.sleep(60)"
+    with _stand_in_workers(monkeypatch, grows) as started:
+        entered = time.monotonic()
+        error = _error(roomy, "ada", "SELECT 1 AS x")
+        assert error.code is ErrorCode.INTERNAL_ERROR
+        assert time.monotonic() - entered < 10  # stopped by the watchdog, not the deadline
+        assert started[0].poll() is not None

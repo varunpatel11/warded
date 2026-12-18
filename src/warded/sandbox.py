@@ -87,9 +87,11 @@ __all__ = [
     "Sandbox",
     "SandboxSpec",
     "error_to_json",
+    "exited",
     "keep_zygote",
     "memory_enforced",
     "memory_error",
+    "start_time",
     "supported",
     "worker_main",
 ]
@@ -135,6 +137,28 @@ def _proc_stat(pid: int) -> tuple[int, int] | None:
         return None
 
 
+def start_time(pid: int) -> int | None:
+    """The ``/proc`` start time of process ``pid`` (None without ``/proc``): with the pid,
+    it names one process, never a later one that reused the pid."""
+    stat = _proc_stat(pid)
+    return stat[0] if stat is not None else None
+
+
+def exited(pid: int, started: int | None) -> bool:
+    """True when process ``pid`` (started at ``started``, its ``/proc`` start time) has
+    exited: no longer listed, a zombie, or the pid now belongs to another process. Where
+    there is no ``/proc``, there is no telling, and the answer is True."""
+    try:
+        with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace") as fh:
+            text = fh.read()
+        fields = text[text.rindex(")") + 2 :].split()
+        if started is not None and int(fields[19]) != started:
+            return True
+        return fields[0] in ("Z", "X")  # state: zombie or dead
+    except (OSError, ValueError, IndexError):
+        return True
+
+
 # =========================================================================== spec
 
 
@@ -172,6 +196,10 @@ class _WorkerLostError(Exception):
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
         self.reason = reason  # "timeout", "memory", "died"
+
+
+class _DeadlineError(Exception):
+    """The call's deadline passed while it waited for the zygote."""
 
 
 def _recv_exact(sock: socket.socket, size: int) -> bytes:
@@ -274,20 +302,25 @@ class _Zygote:
             ours.close()
             raise
 
-    def fork(self, payload: bytes) -> tuple[int, socket.socket]:
-        """A new worker: its pid and the server's end of its socket."""
+    def fork(self, payload: bytes, *, deadline: float) -> tuple[int, socket.socket]:
+        """A new worker: its pid and the server's end of its socket. Waiting for another
+        fork to finish, and the exchange itself, end at ``deadline`` (the call's, plus the
+        grace): a zygote that does not answer by then is stopped and restarted later."""
+        if not self._lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            raise _DeadlineError
         ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
-            with self._lock:
-                socket.send_fds(self._sock, [_HEADER.pack(len(payload))], [theirs.fileno()])
-                self._sock.sendall(payload)
-                (pid,) = _PID.unpack(_recv_exact(self._sock, _PID.size))
+            self._sock.settimeout(min(_START_TIMEOUT_S, max(0.001, deadline - time.monotonic())))
+            socket.send_fds(self._sock, [_HEADER.pack(len(payload))], [theirs.fileno()])
+            self._sock.sendall(payload)
+            (pid,) = _PID.unpack(_recv_exact(self._sock, _PID.size))
         except OSError:
             ours.close()
             with contextlib.suppress(OSError):
                 self.process.kill()
             raise
         finally:
+            self._lock.release()
             theirs.close()
         return pid, ours
 
@@ -320,38 +353,38 @@ class _Worker:
     the zygote, so it is identified by its pid and its start time (or a pidfd), never by
     the pid alone: the server never signals a process that merely reused the pid."""
 
-    def __init__(self, spec: SandboxSpec) -> None:
+    def __init__(self, spec: SandboxSpec, *, deadline: float, rss_limit: int | None) -> None:
+        """Start a worker for a call whose deadline is ``deadline``: starting counts against
+        it (plus the grace), and the memory watchdog runs from the start (security review
+        4, F5). Past the deadline the call ends with TIMEOUT; a worker that cannot start,
+        or outgrows ``rss_limit`` while it builds its components, with INTERNAL_ERROR."""
+        start_by = min(time.monotonic() + _START_TIMEOUT_S, deadline + _GRACE_S)
         self.spill: Path | None = None  # removed once the worker has exited (``kill``)
         try:
             zygote = _Zygote.shared()
             if spec.config.project.limits.max_spill_mb > 0:
                 self.spill = Path(tempfile.mkdtemp(prefix="worker-", dir=zygote.runtime))
                 spec = dataclasses.replace(spec, spill_dir=str(self.spill))
-            self.pid, sock = zygote.fork(pickle.dumps(spec))
-        except OSError as exc:
+            self.pid, sock = zygote.fork(pickle.dumps(spec), deadline=start_by)
+        except (OSError, _DeadlineError) as exc:
             if self.spill is not None:
                 shutil.rmtree(self.spill, ignore_errors=True)
-            raise WardedError(
-                ErrorCode.INTERNAL_ERROR, f"sandbox worker did not start ({exc})"
-            ) from None
+            raise _start_error(type(exc).__name__, start_by) from None
         self.conn = Connection(sock.detach())
-        stat = _proc_stat(self.pid)
-        self._started = stat[0] if stat is not None else None
+        self._started = start_time(self.pid)
         self._pidfd: int | None = None
         if hasattr(os, "pidfd_open"):
             with contextlib.suppress(OSError):
                 self._pidfd = os.pidfd_open(self.pid)
         self._gone = False
         try:
-            ready = self._receive(time.monotonic() + _START_TIMEOUT_S, rss_limit=None)
+            ready = self._receive(start_by, rss_limit=rss_limit)
         except _WorkerLostError as lost:
-            self.kill()
-            raise WardedError(
-                ErrorCode.INTERNAL_ERROR, f"sandbox worker did not start ({lost.reason})"
-            ) from None
+            self.kill(wait=True)
+            raise _start_error(lost.reason, start_by) from None
         message = json.loads(ready)
         if not message.get("ready"):
-            self.kill()
+            self.kill(wait=True)
             raise WardedError(
                 ErrorCode.INTERNAL_ERROR, f"sandbox worker failed: {message.get('error')}"
             )
@@ -396,10 +429,9 @@ class _Worker:
                 return not select.select([self._pidfd], [], [], 0)[0]
             except (OSError, ValueError):
                 return False
-        stat = _proc_stat(self.pid)
-        if stat is None:
-            return not memory_enforced()
-        return self._started is None or stat[0] == self._started
+        if not memory_enforced():
+            return True
+        return not exited(self.pid, self._started)
 
     def rss(self) -> int | None:
         """The worker's resident memory, or None when it cannot be read or the pid now
@@ -443,6 +475,23 @@ class _Worker:
         return cleanup
 
 
+def _start_error(reason: str, start_by: float) -> WardedError:
+    """Why a worker did not start, as the call's error: TIMEOUT once the call's time is
+    up, else INTERNAL_ERROR (logged)."""
+    if time.monotonic() >= start_by:
+        logger.warning("sandbox worker did not start before the deadline (%s)", reason)
+        return WardedError(
+            ErrorCode.TIMEOUT,
+            "The query ran past its time limit while a sandbox worker started.",
+            details={"stage": "sandbox"},
+        )
+    if reason == "memory":
+        logger.error("sandbox worker exceeded max_memory_mb while it started")
+    else:
+        logger.error("sandbox worker did not start (%s)", reason)
+    return WardedError(ErrorCode.INTERNAL_ERROR, f"sandbox worker did not start ({reason})")
+
+
 def _remove_when_gone(pid: int, started: int | None, pidfd: int | None, path: Path) -> None:
     """Wait (at most ``_EXIT_WAIT_S``) until a stopped worker has exited, then remove its
     spill directory: a process that has exited writes nothing more. The pidfd (or the
@@ -457,8 +506,7 @@ def _remove_when_gone(pid: int, started: int | None, pidfd: int | None, path: Pa
                 except (OSError, ValueError):
                     break
             else:
-                stat = _proc_stat(pid)
-                if stat is None or (started is not None and stat[0] != started):
+                if exited(pid, started):
                     break
                 time.sleep(0.01)
     finally:
@@ -529,14 +577,14 @@ class Sandbox:
                 self._cleanups = [t for t in self._cleanups if t.is_alive()]
                 self._cleanups.append(cleanup)
 
-    def _acquire(self) -> _Worker:
+    def _acquire(self, deadline: float) -> _Worker:
         """An idle worker that is still alive (a dead one is cleared away: the kernel's
-        OOM killer picks workers first), else a new one."""
+        OOM killer picks workers first), else a new one started within ``deadline``."""
         while (idle := self._take(None)) is not None:
             if idle.alive():
                 return idle
             self._retire(idle)  # gone already: close its socket, remove its spill files
-        worker = self._take(_Worker(self._spec))
+        worker = self._take(_Worker(self._spec, deadline=deadline, rss_limit=self._rss_limit))
         if worker is None:  # pragma: no cover - _take returns the worker it is given
             raise WardedError(ErrorCode.INTERNAL_ERROR, "no sandbox worker")
         return worker
@@ -556,7 +604,7 @@ class Sandbox:
         """Run one query tool call in a worker. The worker's own errors come back in the
         ``Outcome``; a worker that runs out of memory or time, or dies, is killed and the
         call ends with RESULT_TOO_LARGE, TIMEOUT or INTERNAL_ERROR."""
-        worker = self._acquire()
+        worker = self._acquire(ctx.deadline)
         try:
             payload = _call_payload(tool, request, ctx)  # after the worker start, if any
             reply = worker.call(

@@ -8,8 +8,9 @@ Per call, every method follows the same frame:
 1. ``query_id = new_query_id()``; start an ``AuditEvent`` draft.
 2. Authenticate: ``IdentityResolver.resolve(credentials)`` (UNAUTHENTICATED).
 3. Role: ``PolicyEngine.active_role(principal, request.role)`` (ROLE_NOT_ASSIGNED).
-4. Build ``CallContext`` with the deadline from ``limits.request_timeout_s`` (or the
-   role's limits).
+4. Build ``CallContext`` with the deadline ``limits.request_timeout_s`` after the call
+   entered the frame (step 1), so recording the SQL and resolving identity count
+   against it; a call already past it ends with TIMEOUT (``details.stage: request``).
 5. Admission (query and explain tools): global and per-principal semaphores, never
    blocking: when full, raise BUSY with ``retry_after_s``.
 6. Tool body (below).
@@ -835,9 +836,14 @@ class Warded:
     ) -> R:
         """Run one tool call in the frame. ``sql`` is the caller's SQL, recorded from its
         tokens before anything else, so a call refused before the body (bad credentials,
-        an unknown role, a full budget) is still fingerprinted in the audit record."""
+        an unknown role, a full budget) is still fingerprinted in the audit record.
+
+        The deadline (``limits.request_timeout_s``) starts when the call enters, so the
+        time spent recording the SQL and resolving identity counts against it, as does
+        starting a sandbox worker (security review 4, F5)."""
         query_id = new_query_id()
         started = time.monotonic()
+        deadline = started + self._config.project.limits.request_timeout_s
         draft = _AuditDraft()
         principal: Principal | None = None
         active: str | None = None
@@ -848,15 +854,21 @@ class Warded:
                 self._note_sql(draft, sql, source, self._config.project.limits)
             principal = self._resolver.resolve(credentials)
             active = self._policy.active_role(principal, role)
-            limits = self.limits_for(active)
             ctx = CallContext(
                 query_id=query_id,
                 principal=principal,
                 role=active,
                 surface=credentials.surface,
                 tool=tool,
-                deadline=time.monotonic() + limits.request_timeout_s,
+                deadline=deadline,
+                started_at=started,
             )
+            if ctx.remaining_s() <= 0:
+                raise WardedError(
+                    ErrorCode.TIMEOUT,
+                    "The request ran past its time limit before it could start.",
+                    details={"stage": "request"},
+                )
             with self._admit(ctx) if admit else nullcontext():
                 result = body(ctx, draft)
         except WardedError as exc:

@@ -12,9 +12,9 @@ Unlike ``multiprocessing``'s forkserver it does not re-run the server's ``__main
 module in each worker, so an embedding script needs no ``if __name__ == "__main__"``
 guard. The kernel reaps the workers (SIGCHLD is ignored). Each worker exits when the
 server closes its socket. The zygote exits when the server closes the zygote's socket,
-or dies: it then stops the workers still running (by pidfd, where Linux has them) and
-removes the runtime directory, so a server killed mid-query leaves no spill files
-behind.
+or dies: it then stops the workers still running (by pidfd where Python has them, else
+by pid while ``/proc`` shows the pid still names the worker) and removes the runtime
+directory, so a server killed mid-query leaves no spill files behind.
 """
 
 from __future__ import annotations
@@ -45,35 +45,64 @@ def _recv_exact(sock: socket.socket, size: int) -> bytes | None:
     return b"".join(chunks)
 
 
-def _track(children: list[int], pid: int) -> list[int]:
-    """The pidfds of the workers still running, the new one ``pid`` included."""
-    if not hasattr(os, "pidfd_open"):
-        return children
-    running: list[int] = []
-    exited = set(select.select(children, [], [], 0)[0]) if children else set()
-    for fd in children:
-        if fd in exited:
-            os.close(fd)
+Child = tuple[int, int | None, int | None]
+"""A worker: its pid, its ``/proc`` start time and its pidfd (None where unavailable)."""
+
+
+def _gone(child: Child) -> bool:
+    from warded.sandbox import exited
+
+    pid, started, pidfd = child
+    if pidfd is not None:
+        try:
+            return bool(select.select([pidfd], [], [], 0)[0])
+        except (OSError, ValueError):
+            return True
+    return exited(pid, started)
+
+
+def _close(child: Child) -> None:
+    if child[2] is not None:
+        with contextlib.suppress(OSError):
+            os.close(child[2])
+
+
+def _track(children: list[Child], pid: int) -> list[Child]:
+    """The workers still running, the new one ``pid`` included."""
+    from warded.sandbox import start_time
+
+    running: list[Child] = []
+    for child in children:
+        if _gone(child):
+            _close(child)
         else:
-            running.append(fd)
-    with contextlib.suppress(OSError):
-        running.append(os.pidfd_open(pid))
+            running.append(child)
+    pidfd: int | None = None
+    if hasattr(os, "pidfd_open"):
+        with contextlib.suppress(OSError):
+            pidfd = os.pidfd_open(pid)
+    running.append((pid, start_time(pid), pidfd))
     return running
 
 
-def _stop(children: list[int]) -> None:
-    """Stop the workers still running and wait (briefly) until they have exited."""
-    for fd in children:
+def _stop(children: list[Child]) -> None:
+    """Stop the workers still running and wait (briefly) until they have exited. Without
+    a pidfd a worker is signalled only while its pid still names it (start time)."""
+    for child in children:
+        pid, started, pidfd = child
         with contextlib.suppress(OSError):
-            signal.pidfd_send_signal(fd, signal.SIGKILL)
+            if pidfd is not None:
+                signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+            elif started is not None and not _gone(child):
+                os.kill(pid, signal.SIGKILL)
     pending = list(children)
     deadline = time.monotonic() + _STOP_WAIT_S
     while pending and time.monotonic() < deadline:
-        exited = set(select.select(pending, [], [], 0.05)[0])
-        pending = [fd for fd in pending if fd not in exited]
-    for fd in children:
-        with contextlib.suppress(OSError):
-            os.close(fd)
+        pending = [child for child in pending if not _gone(child)]
+        if pending:
+            time.sleep(0.02)
+    for child in children:
+        _close(child)
 
 
 def main() -> None:
@@ -84,7 +113,7 @@ def main() -> None:
     import warded.service  # noqa: F401 - preload: a worker is a fork, not a cold start
     from warded.sandbox import worker_main
 
-    children: list[int] = []
+    children: list[Child] = []
     try:
         control.sendall(b"R")  # ready: the server waits for this before its first fork
     except OSError:
@@ -107,9 +136,8 @@ def main() -> None:
             pid = os.fork()
             if pid == 0:  # the worker
                 control.close()
-                for fd in children:
-                    with contextlib.suppress(OSError):
-                        os.close(fd)
+                for child in children:
+                    _close(child)
                 signal.signal(signal.SIGCHLD, signal.SIG_DFL)
                 code = 0
                 try:

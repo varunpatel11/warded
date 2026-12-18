@@ -158,13 +158,13 @@ def test_stdout_sink_and_builder(tmp_path: Path, capsys: pytest.CaptureFixture[s
 
 def test_literals_are_redacted_and_fingerprints_group_by_shape() -> None:
     a = sqlglot.parse_one(
-        "SELECT name FROM customers WHERE email = 'a@b.c' AND id IN (1, 2) AND x > -3.5 LIMIT 10"
+        "SELECT name FROM customers WHERE email = 'a@example.com' AND id IN (1, 2) AND x > -3.5 LIMIT 10"
     )
     b = sqlglot.parse_one(
-        "select name from customers where email='z@y.x' and id in (7, 8) and x > -1 limit 99"
+        "select name from customers where email='z@example.org' and id in (7, 8) and x > -1 limit 99"
     )
     redacted = redact_literals(a, dialect="sqlite")
-    assert "a@b.c" not in redacted and "3.5" not in redacted
+    assert "a@example.com" not in redacted and "3.5" not in redacted
     assert (
         redacted == "SELECT name FROM customers WHERE email = ? AND id IN (?, ?) AND x > -? LIMIT ?"
     )

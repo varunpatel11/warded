@@ -226,8 +226,8 @@ def test_every_table_becomes_a_scan_reference() -> None:
 
 
 def test_hash_matches_python_on_duckdb_and_sqlite_udf() -> None:
-    q = exp.select(hash_text(exp.Literal.string("a@b.c")).as_("h"))
-    expected = hashlib.sha256(b"a@b.c").hexdigest()
+    q = exp.select(hash_text(exp.Literal.string("a@example.com")).as_("h"))
+    expected = hashlib.sha256(b"a@example.com").hexdigest()
     assert duckdb.connect().execute(render(q, dialect="duckdb")).fetchone() == (expected,)
     conn = sqlite3.connect(":memory:")
     conn.create_function(SQLITE_HASH_UDF, 1, lambda v: hashlib.sha256(str(v).encode()).hexdigest())

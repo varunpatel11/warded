@@ -69,10 +69,10 @@ ORDER_ROWS = [
     (7, 13, "shipped"),
 ]
 CUSTOMER_ROWS = [
-    (10, "a@x.org", "EMEA"),
-    (11, "b@x.org", "AMER"),
-    (12, "c@x.org", "EMEA"),
-    (13, "d@x.org", "APAC"),
+    (10, "a@example.org", "EMEA"),
+    (11, "b@example.org", "AMER"),
+    (12, "c@example.org", "EMEA"),
+    (13, "d@example.org", "APAC"),
 ]
 ATTR_ROWS = [(1, 1), (3, 1), (5, 2), (6, 1), (99, 2)]
 CAMPAIGN_ROWS = [(1, "EMEA", "search"), (2, "AMER", "social")]
@@ -452,7 +452,7 @@ def test_masks_and_row_rules_survive_the_split(conns: dict[str, _Conn], make_ctx
     plan, result = run(g, conns, make_ctx("ada"))
     shop = next(f for f in plan.fragments if f.source == "shop")
     assert "'***' AS email" in shop.sql and "region = 'EMEA'" in shop.sql
-    assert "a@x.org" not in str(result.rows)
+    assert "a@example.org" not in str(result.rows)
     assert result.annotations.masked_columns == ["email"]
     assert result.annotations.filtered and result.annotations.row_rules_applied == ["emea_only"]
     # The fragment itself only ever yields masked, EMEA-filtered customer rows.
@@ -627,7 +627,7 @@ def test_unpinned_sql_with_a_function_the_source_lacks_runs_in_the_hub(
     assert plan.federated and plan.remainder_sql is not None
     assert any("regexp_extract" in w for w in plan.warnings)
     _, result = run(g, conns, make_ctx("ada"))
-    assert [r[0] for r in result.rows] == ["@x.org"] * 4
+    assert [r[0] for r in result.rows] == ["@example.org"] * 4
     with pytest.raises(WardedError) as exc:
         planner(federation=False).plan(g, PageSpec(0, 100, 1000), make_ctx("ada"))
     assert exc.value.code is ErrorCode.FUNCTION_DENIED

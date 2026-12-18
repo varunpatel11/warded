@@ -10,8 +10,6 @@ from warded.ir import BoundQuery, iter_scan_refs
 from warded.sql import bind_sql, guard_sql
 from warded.types import Address, NamespacePath
 
-pytestmark = pytest.mark.pending("WP-2")
-
 
 def everything(_: NamespacePath) -> bool:
     return True

@@ -14,8 +14,6 @@ from warded.sql import paginate, render
 from warded.sql.dialects import hash_text, profile, truncate_time
 from warded.types import TimeGrain
 
-pytestmark = pytest.mark.pending("WP-2")
-
 EXPECTED = {
     TimeGrain.DAY: "2026-05-14",
     TimeGrain.WEEK: "2026-05-11",  # Monday

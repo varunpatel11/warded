@@ -8,8 +8,6 @@ import pytest
 from warded.errors import ErrorCode, WardedError
 from warded.sql import guard_sql
 
-pytestmark = pytest.mark.pending("WP-2")
-
 MAX_ROWS = 1000
 
 BLOCKED = [

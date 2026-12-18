@@ -393,8 +393,8 @@ def test_oracle_comparison_tolerates_ties_and_free_limits(real: Warded, tmp_path
 def test_load_corpus_reads_every_case() -> None:
     assumptions, cases = load_corpus(ATTACK_CORPUS)
     assert assumptions["max_rows"] == 1000
-    assert len(cases) == 210
-    assert sum(c.outcome == "blocked" for c in cases) == 121
+    assert len(cases) == 218
+    assert sum(c.outcome == "blocked" for c in cases) == 125
     assert {c.role for c in cases} == {"analyst", "marketing", "admin"}
     res7 = next(c for c in cases if c.id == "res-007")
     assert res7.allows_rows and ("allowed", None) in res7.also_acceptable

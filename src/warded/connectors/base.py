@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import secrets
 import threading
 from collections.abc import Callable
 from fnmatch import fnmatchcase
@@ -17,6 +18,7 @@ from warded.types import DataType
 
 __all__ = [
     "Watchdog",
+    "backend_error_class",
     "classify_backend_error",
     "fetch_bounded",
     "first_line",
@@ -216,36 +218,74 @@ def _class_names(exc: BaseException) -> set[str]:
     return {c.__name__.lower() for c in type(exc).__mro__}
 
 
+_ERROR_CLASSES: Final = (
+    # (class, exception class names, message markers), checked in order
+    ("syntax", {"parserexception", "syntaxerror"}, ("syntax error", "parser error")),
+    (
+        "conversion",
+        {"conversionexception", "invalidinputexception", "outofrangeexception", "dataerror"},
+        ("could not convert", "conversion error", "invalid input", "out of range"),
+    ),
+    (
+        "binder",
+        {"binderexception", "catalogexception", "programmingerror"},
+        ("no such", "does not exist", "not found", "binder error", "catalog error"),
+    ),
+    ("permission", {"permissionexception"}, ("permission", "not authorized", "not allowed")),
+)
+
+
+def backend_error_class(exc: BaseException) -> str:
+    """A coarse, value-free class of a backend error: syntax, conversion, binder,
+    permission or backend. Callers see this class, never the backend's text."""
+    inner = _unwrap(exc)
+    names = _class_names(inner) | _class_names(exc)
+    low = str(inner).lower()
+    for name, classes, markers in _ERROR_CLASSES:
+        if classes & names or any(m in low for m in markers):
+            return name
+    return "backend"
+
+
 def classify_backend_error(exc: BaseException, *, source: str, dialect: str) -> WardedError:
     """Translate a driver exception into TIMEOUT, SOURCE_UNAVAILABLE, RESULT_TOO_LARGE or
-    SOURCE_ERROR. The message keeps the backend's first line only; it never includes
-    connection strings or credentials."""
+    SOURCE_ERROR.
+
+    The caller never sees the backend's text: it can quote data values (conversion
+    errors), name objects the catalog hides ("did you mean ..."), or reveal facts about
+    the host (which files exist). The message names the source and a coarse error class
+    (``details.error_class``); the first line of the backend text, with URLs and secrets
+    removed, is logged with an ``error_id`` that the caller also gets."""
     if isinstance(exc, WardedError):
         return exc
     inner = _unwrap(exc)
     names = _class_names(inner) | _class_names(exc)
     text = first_line(str(inner)) or type(inner).__name__
     low = text.lower()
-    details: dict[str, JsonValue] = {"source": source, "dialect": dialect}
+    error_id = secrets.token_hex(6)
+    details: dict[str, JsonValue] = {"source": source, "dialect": dialect, "error_id": error_id}
 
     if {"interruptexception", "querycanceled", "timeouterror"} & names or any(
         m in low for m in _TIMEOUT_MARKERS
     ):
-        msg = f"Source '{source}' cancelled the statement: {text}"
-        return WardedError(ErrorCode.TIMEOUT, msg, details=details)
-    if {"outofmemoryexception", "memoryerror"} & names or any(m in low for m in _TOO_LARGE_MARKERS):
-        msg = f"Source '{source}' ran out of room for the result: {text}"
-        return WardedError(ErrorCode.RESULT_TOO_LARGE, msg, details=details)
-    connection_class = bool({"connectionexception", "interfaceerror", "ioexception"} & names)
-    if (
-        connection_class
+        code, msg = ErrorCode.TIMEOUT, f"Source '{source}' cancelled the statement (time limit)."
+    elif {"outofmemoryexception", "memoryerror"} & names or any(
+        m in low for m in _TOO_LARGE_MARKERS
+    ):
+        code, msg = ErrorCode.RESULT_TOO_LARGE, f"Source '{source}' ran out of room for the result."
+    elif (
+        bool({"connectionexception", "interfaceerror", "ioexception"} & names)
         or getattr(exc, "connection_invalidated", False)
         or any(m in low for m in _UNAVAILABLE_MARKERS)
     ):
-        msg = f"Source '{source}' is unavailable: {text}"
-        return WardedError(ErrorCode.SOURCE_UNAVAILABLE, msg, details=details)
-    msg = f"Source '{source}' rejected the statement: {text}"
-    return WardedError(ErrorCode.SOURCE_ERROR, msg, details=details)
+        code, msg = ErrorCode.SOURCE_UNAVAILABLE, f"Source '{source}' is unavailable."
+    else:
+        error_class = backend_error_class(exc)
+        details["error_class"] = error_class
+        code = ErrorCode.SOURCE_ERROR
+        msg = f"Source '{source}' rejected the generated statement ({error_class} error)."
+    _log.warning("source %s: %s (error_id=%s): %s", source, code, error_id, text)
+    return WardedError(code, msg, details=details)
 
 
 # --------------------------------------------------------------------------- watchdog

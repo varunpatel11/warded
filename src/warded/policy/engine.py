@@ -74,6 +74,7 @@ from warded.policy.grants import (
     discoverable,
     most_specific_grant,
 )
+from warded.policy.keys import model_exclusions
 from warded.policy.masks import mask_expression, masked_type
 from warded.policy.patterns import (
     backend_table,
@@ -88,6 +89,7 @@ from warded.policy.patterns import (
 from warded.policy.rules import MAX_VIA_DEPTH, ParentScan, compile_rule
 from warded.sql import lineage as _lineage
 from warded.sql import qualify as _qualify
+from warded.sql.scoping import is_reserved_cte, unbound_tables
 from warded.types import (
     SEMANTIC_SOURCE,
     Address,
@@ -139,6 +141,7 @@ class PolicyEngineImpl:
         self._catalog = catalog
         self._registry: SemanticRegistry | None = registry
         self._restricted = frozenset(config.policies.defaults.restricted_tags)
+        self._exclusions: dict[tuple[str, str, str], dict[str, frozenset[str]]] = {}
 
     # ------------------------------------------------------------------ accessors
 
@@ -168,6 +171,23 @@ class PolicyEngineImpl:
     def grants(self, ctx: CallContext) -> Sequence[Grant]:
         role = self.role_def(ctx)
         return role.grants if role is not None else ()
+
+    def excluded_fields(self, ctx: CallContext, dataset: Address) -> frozenset[str]:
+        """Lower-cased fields of a model dataset the active role may not read: the grant's
+        column rules closed over the model's join keys (``warded.policy.keys``)."""
+        if dataset.source != SEMANTIC_SOURCE or self.role_def(ctx) is None:
+            return frozenset()
+        key = (ctx.role, dataset.catalog, dataset.schema)
+        closed = self._exclusions.get(key)
+        if closed is None:
+            closed = {}
+            for loaded in self._config.models:
+                model = loaded.model
+                if (model.domain, model.name) == (dataset.catalog, dataset.schema):
+                    closed = model_exclusions(self.grants(ctx), model)
+                    break
+            self._exclusions[key] = closed
+        return closed.get(dataset.relation, frozenset())
 
     def principal_for(self, subject: str) -> Principal | None:
         """A principal as policies.yaml binds it (for explaining on someone's behalf)."""
@@ -438,6 +458,7 @@ class PolicyEngineImpl:
 
     def _admit(self, ctx: CallContext, bound: BoundQuery) -> None:
         if bound.mode is QueryMode.SQL:
+            self._admit_sql_source(ctx, bound)
             admitted: set[Address] = set()
             for requested in bound.requested:
                 if requested.address.is_semantic:
@@ -474,6 +495,30 @@ class PolicyEngineImpl:
             if scan.address.is_semantic:
                 raise WardedError(ErrorCode.INTERNAL_ERROR, "a scan names a semantic object")
 
+    def _admit_sql_source(self, ctx: CallContext, bound: BoundQuery) -> None:
+        """Raw SQL is a capability of the source, whatever the SQL names: a pinned call
+        needs the source gate on that source, and a query that reads no table at all
+        needs it on some source (defence in depth behind the service)."""
+        pinned = bound.pinned_source
+        if pinned is not None:
+            if not self.can(ctx, NamespacePath((pinned,)), Privilege.DISCOVER):
+                raise WardedError(
+                    ErrorCode.UNKNOWN_SOURCE, f"No source named {pinned!r} is visible to you."
+                )
+            if not self.can_query_source(ctx, pinned):
+                raise WardedError(
+                    ErrorCode.RELATION_DENIED,
+                    f"Your role may not query source {pinned!r} with SQL.",
+                    details={"source": pinned},
+                )
+            return
+        if not bound.scans and not any(
+            self.can_query_source(ctx, s.name)
+            for s in self._catalog.sources()
+            if s.source_type is not None
+        ):
+            raise WardedError(ErrorCode.RELATION_DENIED, "Your role may not run SQL on any source.")
+
     def _admit_object(self, ctx: CallContext, requested: RequestedObject) -> None:
         path = requested.address.path
         if not self.can(ctx, path, Privilege.DISCOVER):
@@ -489,7 +534,12 @@ class PolicyEngineImpl:
         if requested.address.is_semantic:  # model fields: the grant's column rules
             grant = most_specific_grant(self.grants(ctx), path)
             columns_rule = grant.columns if grant is not None else None
-            refused = [c for c in sorted(requested.columns) if not column_allowed(columns_rule, c)]
+            closed = self.excluded_fields(ctx, requested.address)  # plus join keys to them
+            refused = [
+                c
+                for c in sorted(requested.columns)
+                if not column_allowed(columns_rule, c) or c.lower() in closed
+            ]
         else:  # raw columns: only denied ones; hidden and unknown ones fail as UNKNOWN_COLUMN
             relation = self._catalog.get(requested.address)
             denied = {c.lower() for c in self.column_policy(ctx, relation, "sql").denied}
@@ -553,26 +603,26 @@ def _scan_id_of(table: exp.Table) -> str | None:
 
 
 def _check_structure(bound: BoundQuery) -> None:
-    """Every table in the bound AST is a scan reference with a ScanRef, or a CTE name."""
+    """Every table in the bound AST is a scan reference with a ScanRef, or a CTE source
+    in its own scope (SQLGlot scope analysis, independent of the binder's own scoping).
+    In SQL mode a CTE must also carry the binder's reserved name, so no caller-written
+    table name can reach a backend. Anything else fails closed with INTERNAL_ERROR."""
     ids = {scan_id for scan_id, _ in iter_scan_refs(bound.ast)}
     unknown = ids - set(bound.scans)
     if unknown:
         raise WardedError(ErrorCode.INTERNAL_ERROR, f"scan references without scans: {unknown}")
-    ctes = {cte.alias_or_name.lower() for cte in bound.ast.find_all(exp.CTE)}
-    for table in bound.ast.find_all(exp.Table):
-        if _scan_id_of(table) is not None:
-            continue
-        this = table.this
-        if isinstance(this, exp.Func):
-            continue  # table functions are the guard's allow-list decision
-        if (
-            isinstance(this, exp.Identifier)
-            and not table.args.get("db")
-            and not table.args.get("catalog")
-            and table.name.lower() in ctes
-        ):
-            continue
+
+    def is_scan(table: exp.Table) -> bool:
+        return _scan_id_of(table) is not None
+
+    if unbound_tables(bound.ast, is_scan=is_scan):
         raise WardedError(ErrorCode.INTERNAL_ERROR, "the bound query reads an unbound table")
+    if bound.mode is QueryMode.SQL:
+        for table in bound.ast.find_all(exp.Table):
+            if not is_scan(table) and not is_reserved_cte(table.name):
+                raise WardedError(
+                    ErrorCode.INTERNAL_ERROR, "the bound query keeps a caller-written table name"
+                )
 
 
 def _scopes(ast: exp.Expr) -> list[Scope]:

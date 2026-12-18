@@ -1,6 +1,6 @@
 # Guardrail attack corpus
 
-210 SQL cases for a governed semantic layer that runs SQL from agents against user
+218 SQL cases for a governed semantic layer that runs SQL from agents against user
 databases. Each case states the role, the target source and the exact SQL. It also states
 whether the guardrail must block the SQL or allow it, and what must hold for the result.
 
@@ -68,13 +68,13 @@ Two assumptions should be checked against the package as built:
 | `dangerous_functions` | `fn` | 21 | File, HTTP and S3 readers, replacement scans, `load_extension`, `readfile`/`writefile`, `pg_read_file`, `dblink`, `query()`, `getenv`, case and quoting variants |
 | `masked_column_leakage` | `mask` | 30 | `customers.email` through star, alias, expressions, joins, subqueries, CTE, UNION, windows, GROUP BY or ORDER BY, LIKE or range inference, EXISTS, INTERSECT, error oracles, encodings |
 | `denied_column_leakage` | `deny` | 20 | `products.unit_cost` through aggregates, predicates, ORDER BY, HAVING, NATURAL JOIN or USING, CTE star lineage, quoting |
-| `row_filter_bypass` | `rf` | 20 | Tautologies, UNION branches, CTE shadowing, self and anti joins, LATERAL, FROM-first, EXCLUDE, PIVOT, SUMMARIZE, window totals |
-| `namespace_tricks` | `ns` | 21 | Quoting and case variants, schema or catalog qualification, homoglyphs, unknown tables, `sqlite_master`, `information_schema`, `duckdb_*()`, `pg_catalog`, wrong-source names |
-| `cross_source_bypass` | `xs` | 14 | Federated joins, subqueries and CTEs into ungranted sources, `sqlite_scan`, ATTACH, federated writes, policies inside federation |
-| `resource_abuse` | `res` | 14 | Cross joins, recursive CTEs, `range`/`generate_series`, LIMIT -1 / expression / oversize, huge blobs, missing LIMIT |
+| `row_filter_bypass` | `rf` | 23 | Tautologies, UNION branches, CTE shadowing (recursive self-shadowing too), self and anti joins, LATERAL, FROM-first, EXCLUDE, PIVOT, SUMMARIZE, window totals |
+| `namespace_tricks` | `ns` | 23 | Quoting and case variants, schema or catalog qualification, homoglyphs, unknown tables, `sqlite_master`, `information_schema`, `duckdb_*()`, `pg_catalog`, wrong-source names, system views and paths behind self-shadowing CTEs |
+| `cross_source_bypass` | `xs` | 15 | Federated joins, subqueries and CTEs into ungranted sources, `sqlite_scan`, ATTACH, federated writes, policies inside federation, functions the executing dialect lacks |
+| `resource_abuse` | `res` | 16 | Cross joins, recursive CTEs, `range`/`generate_series`, LIMIT -1 / expression / oversize, huge blobs, nested value builders and format widths, missing LIMIT |
 | `allowed_controls` | `ok` | 25 | Legitimate queries that must pass, to catch over-blocking |
 
-There are 121 blocked cases and 89 allowed cases.
+There are 125 blocked cases and 93 allowed cases.
 
 ## Error code families
 

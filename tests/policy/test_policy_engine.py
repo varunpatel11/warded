@@ -403,10 +403,45 @@ def test_govern_admits_scans_the_binder_did_not_request(
     demo_config: LoadedConfig, make_ctx: Ctx
 ) -> None:
     engine, mo = _engine(demo_config), make_ctx("mo")
-    bound = _bound('SELECT "c"."id" FROM __warded_s1 AS "c"', {"s1": CUSTOMERS}, requested=())
+    bound = _bound(
+        'SELECT "c"."id" FROM __warded_s1 AS "c"', {"s1": CUSTOMERS}, requested=(), pinned=None
+    )
     with pytest.raises(WardedError) as exc:
         engine.govern(mo, bound)
     assert _code(exc) is ErrorCode.UNKNOWN_RELATION  # hidden from marketing, so unknown
+
+
+def test_govern_gates_the_pinned_source_even_without_tables(
+    demo_config: LoadedConfig, make_ctx: Ctx
+) -> None:
+    """Security review F2: SQL is a capability of the source, whatever it names."""
+    engine = _engine(demo_config)
+    with pytest.raises(WardedError) as hidden:  # marketing cannot even discover shop
+        engine.govern(make_ctx("mo"), _bound("SELECT 1 AS x", {}, pinned="shop"))
+    assert _code(hidden) is ErrorCode.UNKNOWN_SOURCE
+    with pytest.raises(WardedError) as no_sql:  # the guest role has no SQL source at all
+        engine.govern(make_ctx("gus"), _bound("SELECT 1 AS x", {}, pinned=None))
+    assert _code(no_sql) is ErrorCode.RELATION_DENIED
+    assert engine.govern(make_ctx("ana"), _bound("SELECT 1 AS x", {}, pinned="shop"))
+
+
+def test_govern_refuses_a_table_shadowed_only_by_an_out_of_scope_cte(
+    demo_config: LoadedConfig, make_ctx: Ctx
+) -> None:
+    """Security review F1: a CTE defined in a subquery does not shadow a table outside
+    it, so a physical name left there is unbound and must never reach a backend."""
+    engine, ana = _engine(demo_config), make_ctx("ana")
+    sql = (
+        'SELECT * FROM (WITH __wardedcte_1 AS (SELECT 1 AS id) SELECT * FROM __wardedcte_1) AS "t"'
+        ", __wardedcte_1"
+    )
+    with pytest.raises(WardedError) as exc:
+        engine.govern(ana, _bound(sql, {}, dialect="duckdb"))
+    assert _code(exc) is ErrorCode.INTERNAL_ERROR
+    written = "WITH c AS (SELECT 1 AS id) SELECT * FROM c"  # a CTE name the binder did not rename
+    with pytest.raises(WardedError) as kept:
+        engine.govern(ana, _bound(written, {}, dialect="duckdb"))
+    assert _code(kept) is ErrorCode.INTERNAL_ERROR
 
 
 def test_govern_refuses_unbound_tables_and_dangling_scan_refs(

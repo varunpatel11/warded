@@ -42,6 +42,7 @@ docs/BUILD-PLAN.md section 12) or injected as a ``WardedComponents`` (tests, emb
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import secrets
@@ -54,11 +55,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, NoReturn, TypeVar
 
+import sqlglot
+import sqlglot.errors
 from pydantic import BaseModel, JsonValue, ValidationError
 from sqlglot import exp
 
 from warded.audit.events import AuditEvent, AuditFragment, AuditPrincipal
-from warded.audit.sinks import build_sink, redact_literals, sql_fingerprint
+from warded.audit.sinks import build_sink, raw_sql_record, redact_literals, sql_fingerprint
 from warded.catalog import build_catalog, build_physical
 from warded.config.loader import LoadedConfig, load_project
 from warded.config.models import LimitsConfig
@@ -669,6 +672,17 @@ class Warded:
                 result = body(ctx, draft)
         except WardedError as exc:
             error = exc
+            if exc.code is ErrorCode.INTERNAL_ERROR:  # its text is for the log only
+                logger.error("internal error in %s (query_id=%s): %s", tool, query_id, exc)
+                error = WardedError(ErrorCode.INTERNAL_ERROR)
+            elif "error_id" in exc.details:  # a backend error: tie its log line to the call
+                logger.info(
+                    "%s in %s (query_id=%s, error_id=%s)",
+                    exc.code,
+                    tool,
+                    query_id,
+                    exc.details["error_id"],
+                )
         except Exception:
             logger.exception("internal error in %s (query_id=%s)", tool, query_id)
             error = WardedError(ErrorCode.INTERNAL_ERROR)
@@ -873,6 +887,36 @@ class Warded:
             )
         return self._catalog.source(source)
 
+    def _token_dialect(self, source: str | None) -> str:
+        if source is not None:
+            try:
+                return self._catalog.source(source).dialect
+            except WardedError:
+                pass
+        return CANONICAL_DIALECT
+
+    def _sql_gate(self, ctx: CallContext, source: str | None) -> None:
+        """SQL is a capability of the source, checked before anything is parsed: a
+        pinned call needs the source gate on that source (``discover`` alone is not
+        enough, even for SQL that names no table); an unpinned call needs it on at least
+        one source. Tables named in the SQL are gated again by the binder and govern."""
+        if source is not None:
+            if not self._policy.can_query_source(ctx, source):
+                raise WardedError(
+                    ErrorCode.RELATION_DENIED,
+                    f"Your role may not query source {source!r} with SQL.",
+                    hint="Call explain_grants on the source, or use a semantic metric.",
+                    details={"source": source},
+                )
+            return
+        physical = [s.name for s in self._catalog.sources() if s.source_type is not None]
+        if not any(self._policy.can_query_source(ctx, name) for name in physical):
+            raise WardedError(
+                ErrorCode.RELATION_DENIED,
+                "Your role may not run SQL on any source.",
+                hint="Use query_semantic with a metric your role may query.",
+            )
+
     def _prepare_sql(
         self,
         ctx: CallContext,
@@ -883,16 +927,26 @@ class Warded:
     ) -> BoundQuery:
         draft.mode = QueryMode.SQL
         draft.pinned_source = source
+        audit_cfg = self._config.project.audit
         if len(sql) > limits.max_sql_chars:
+            draft.sql_fingerprint = _raw_fingerprint(sql)
             raise _invalid(
                 f"The SQL is longer than {limits.max_sql_chars} characters.",
                 max_sql_chars=limits.max_sql_chars,
             )
+        # Until the guard accepts the SQL, the audit record is built from its tokens, so
+        # a refused attempt is still fingerprinted and searchable by the names it wrote.
+        record = raw_sql_record(
+            sql, dialect=self._token_dialect(source), redact=audit_cfg.redact_literals
+        )
+        draft.sql_fingerprint = record.fingerprint
+        draft.sql = record.sql if audit_cfg.include_sql else None
+        draft.objects = record.objects
         dialect = CANONICAL_DIALECT
         if source is not None:
             dialect = self._pinned_source(ctx, source).dialect
+        self._sql_gate(ctx, source)
         ast = self._components.guard(sql, dialect=dialect, max_rows=limits.max_rows)
-        audit_cfg = self._config.project.audit
         draft.sql_fingerprint = sql_fingerprint(ast, dialect=dialect)
         if audit_cfg.include_sql:
             draft.sql = (
@@ -989,36 +1043,60 @@ class Warded:
         governed: GovernedQuery,
         plan: Plan,
     ) -> ExplainQueryResponse:
+        # Explain shows only what the caller may discover. A scan that reads a relation
+        # the caller cannot discover (a metric's physical tables, a via rule's parent)
+        # keeps its row rule names, but not its SQL, predicate or backend names; a hidden
+        # relation is shown as the model dataset that reads it (security review F6).
+        hidden = self._hidden_scans(ctx, governed)
+        unseen: set[Address] = set().union(*hidden.values()) if hidden else set()
+        fields_of = self._fields_by_physical(ctx, bound) if unseen else {}
+        hidden_text = "-- hidden: reads relations your role cannot discover"
+
+        def shown(address: Address) -> str:
+            if address not in unseen:
+                return str(address)
+            return str(fields_of[address][0]) if address in fields_of else "(not discoverable)"
+
         fragments = [
             FragmentView(
                 id=f.fragment_id,
                 source=f.source,
                 dialect=f.dialect,
-                sql=f.sql,
+                sql=hidden_text if hidden.keys() & set(f.scan_ids) else f.sql,
                 row_cap=None if f.final else f.row_cap,
             )
             for f in plan.fragments
         ]
-        policies = [
-            ScanPolicyView(
-                relation=str(scan.address),
-                row_rules=[r.name for r in scan.policy.row_rules],
-                row_predicate=(
-                    scan.policy.row_predicate.sql(dialect=CANONICAL_DIALECT)
-                    if scan.policy.row_predicate is not None
-                    else None
-                ),
-                masked_columns={m.column: m.kind for m in scan.policy.masks.values()},
-                hidden_column_count=scan.policy.hidden_column_count,
+        policies: list[ScanPolicyView] = []
+        for scan_id, scan in sorted(governed.scans.items()):
+            own = scan.address not in unseen
+            predicate = scan.policy.row_predicate
+            policies.append(
+                ScanPolicyView(
+                    relation=shown(scan.address),
+                    row_rules=[r.name for r in scan.policy.row_rules],
+                    row_predicate=(
+                        predicate.sql(dialect=CANONICAL_DIALECT)
+                        if predicate is not None and scan_id not in hidden
+                        else None
+                    ),
+                    masked_columns=(
+                        {m.column: m.kind for m in scan.policy.masks.values()} if own else {}
+                    ),
+                    hidden_column_count=scan.policy.hidden_column_count if own else 0,
+                )
             )
-            for _, scan in sorted(governed.scans.items())
-        ]
         lineage = [
             LineageView(
-                output=o.name, inputs=list(o.lineage), masked=o.masked, transform=o.transform
+                output=o.name,
+                inputs=_visible_inputs(o.lineage, unseen, fields_of),
+                masked=o.masked,
+                transform=o.transform,
             )
             for o in plan.output
         ]
+        warnings = [_redact_addresses(w, unseen, shown) for w in plan.warnings]
+        remainder = plan.remainder_sql if not hidden else hidden_text
         columns = [
             ResultColumn(name=o.name, type=o.data_type, masked=o.masked) for o in plan.output
         ]
@@ -1043,13 +1121,61 @@ class Warded:
             federated=plan.federated,
             input_sql=bound.input_sql,
             fragments=fragments,
-            remainder_sql=plan.remainder_sql,
+            remainder_sql=remainder if plan.remainder_sql is not None else None,
             policies=policies,
             lineage=lineage,
             output_columns=columns,
-            warnings=list(plan.warnings),
+            warnings=warnings,
             next_steps=steps,
         )
+
+    def _hidden_scans(self, ctx: CallContext, governed: GovernedQuery) -> dict[str, set[Address]]:
+        """Scan id -> the relations its governed select reads that the caller cannot
+        discover (the scanned relation itself, or a ``via`` parent). Empty for callers
+        with ``explain_any``."""
+        if self._policy.can(ctx, NamespacePath(), Privilege.EXPLAIN_ANY):
+            return {}
+        out: dict[str, set[Address]] = {}
+        for scan_id, scan in governed.scans.items():
+            reads = {scan.address} | self._backend_reads(scan.source, scan.select)
+            unseen = {a for a in reads if not self._policy.can(ctx, a.path, Privilege.DISCOVER)}
+            if unseen:
+                out[scan_id] = unseen
+        return out
+
+    def _backend_reads(self, source: str, select: exp.Expr) -> set[Address]:
+        """Catalog addresses of the backend tables a governed select reads."""
+        names = {tuple(p.name.lower() for p in table.parts) for table in select.find_all(exp.Table)}
+        return {
+            rel.address
+            for rel in self._catalog.relations(source=source)
+            if tuple(p.lower() for p in rel.backend_name) in names
+        }
+
+    def _fields_by_physical(
+        self, ctx: CallContext, bound: BoundQuery
+    ) -> dict[Address, tuple[Address, dict[str, str]]]:
+        """Physical relation -> (the discoverable dataset of the query's model that reads
+        it, its plain-column fields by lower-cased column)."""
+        if bound.semantic is None:
+            return {}
+        model = bound.semantic.model
+        out: dict[Address, tuple[Address, dict[str, str]]] = {}
+        for rel in self._registry.relations():
+            if rel.kind is not RelationKind.MODEL or rel.address.path.parent() != model:
+                continue
+            if not self._policy.can(ctx, rel.address.path, Privilege.DISCOVER):
+                continue
+            view = self._registry.dataset(rel.address)
+            if view.physical in out:
+                continue
+            columns: dict[str, str] = {}
+            for view_field in view.fields:
+                column = _plain_column(view_field.expression_sql)
+                if column is not None:
+                    columns.setdefault(column.lower(), view_field.name)
+            out[view.physical] = (rel.address, columns)
+        return out
 
     # ---------------------------------------------------------------- discovery
 
@@ -1385,6 +1511,10 @@ def _spec_of(request: QuerySemanticRequest) -> SemanticQuerySpec:
     )
 
 
+def _raw_fingerprint(sql: str) -> str:
+    return "sha256-raw:" + hashlib.sha256(sql.encode("utf-8", "surrogatepass")).hexdigest()
+
+
 def _validation_error(exc: ValidationError) -> WardedError:
     errors: list[JsonValue] = [
         {"loc": ".".join(str(p) for p in e["loc"]) or "(root)", "msg": e["msg"], "type": e["type"]}
@@ -1414,6 +1544,42 @@ def _record_governed(draft: _AuditDraft, governed: GovernedQuery) -> None:
             for m in s.policy.masks.values()
         ]
     )
+
+
+def _visible_inputs(
+    inputs: Sequence[str],
+    unseen: set[Address],
+    fields_of: Mapping[Address, tuple[Address, dict[str, str]]],
+) -> list[str]:
+    """Lineage inputs, with columns of relations the caller cannot discover shown as the
+    dataset fields that read them (or left out when no discoverable field does)."""
+    unseen_text = {str(a): a for a in unseen}
+    out: list[str] = []
+    for ref in inputs:
+        relation, _, column = ref.rpartition(".")
+        address = unseen_text.get(relation)
+        if address is None:
+            out.append(ref)
+            continue
+        dataset, columns = fields_of.get(address, (None, {}))
+        field = columns.get(column.lower())
+        if dataset is not None and field is not None:
+            out.append(f"{dataset}.{field}")
+    return list(dict.fromkeys(out))
+
+
+def _plain_column(expression_sql: str) -> str | None:
+    try:
+        node = sqlglot.parse_one(expression_sql, read=CANONICAL_DIALECT)
+    except sqlglot.errors.ParseError:
+        return None
+    return node.name if isinstance(node, exp.Column) else None
+
+
+def _redact_addresses(text: str, hidden: set[Address], shown: Callable[[Address], str]) -> str:
+    for address in sorted(hidden, key=lambda a: -len(str(a))):
+        text = text.replace(str(address), shown(address))
+    return text
 
 
 def _unresolved_names(exc: WardedError, spec: SemanticQuerySpec) -> list[str]:

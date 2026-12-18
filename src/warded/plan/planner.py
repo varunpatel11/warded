@@ -2,7 +2,9 @@
 
 Steps (docs/DESIGN.md section 9.2):
 
-0. ``warded.ir.verify_seal(governed)``: fail closed on any change since govern.
+0. ``warded.ir.verify_seal(governed)``: fail closed on any change since govern; then
+   check that every table is a scan reference with a governed scan or a CTE in scope
+   (reserved CTE names in SQL mode), so no unbound name can reach a backend.
 1. **Single source.** If every scan reads one source and the dialect profile supports
    every construct used (e.g. FULL OUTER JOIN), inline the governed scans
    (``warded.ir.inline_scans``), paginate the outermost query, render in the source's
@@ -42,6 +44,7 @@ Invariants kept here (never relaxed):
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import replace
 from typing import Final
@@ -54,6 +57,7 @@ from warded.context import CallContext
 from warded.errors import ErrorCode, WardedError
 from warded.interfaces import Catalog
 from warded.ir import (
+    SCAN_TABLE_PREFIX,
     Fragment,
     GovernedQuery,
     GovernedScan,
@@ -67,6 +71,8 @@ from warded.ir import (
 from warded.plan.paging import page_take
 from warded.sql.dialects import profile
 from warded.sql.render import paginate, render
+from warded.sql.scoping import is_reserved_cte, unbound_tables
+from warded.types import QueryMode
 
 __all__ = ["HUB_DIALECT", "PlannerImpl"]
 
@@ -137,6 +143,57 @@ def _table_names(ast: exp.Expr) -> set[str]:
 
 def _has_full_join(ast: exp.Expr) -> bool:
     return any((j.side or "").upper() == "FULL" for j in ast.find_all(exp.Join))
+
+
+_CALL: Final = re.compile(r"\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+_WORD_OPERATOR: Final = re.compile(r"l\s+([A-Za-z_]+)\s+r")
+_FUNCTION_OPERATORS: Final = frozenset({"regexp", "match"})
+"""Operators a backend implements by calling a function (SQLite's ``x REGEXP y`` calls
+``regexp(y, x)``, which only exists when the application registers it)."""
+
+
+def _rendered_function(node: exp.Expr, dialect: str) -> str | None:
+    """The lower-cased name of the function a node renders to in ``dialect``: a call's
+    name, or a function-backed operator (``REGEXP``). None for other operators and
+    keyword forms (``AND``, ``CASE``, ``x -> y``)."""
+    if isinstance(node, exp.Anonymous):
+        return node.name.lower()
+    if isinstance(node, exp.Binary):  # render the operator alone, not its operands
+        shell = node.copy()
+        shell.set("this", exp.column("l"))
+        shell.set("expression", exp.column("r"))
+        text = shell.sql(dialect=dialect)
+        word = _WORD_OPERATOR.fullmatch(text)
+        if word is not None:
+            name = word.group(1).lower()
+            return name if name in _FUNCTION_OPERATORS else None
+    else:
+        text = node.sql(dialect=dialect)
+    match = _CALL.match(text)
+    return match.group(1).lower() if match else None
+
+
+def _assert_bound(governed: GovernedQuery) -> None:
+    """Defence in depth behind govern: every table of the governed AST is a scan
+    reference with a governed scan, or a CTE source in its own scope (and in SQL mode a
+    CTE carries the binder's reserved name). Any other table would reach a backend
+    ungoverned, so the plan fails closed."""
+
+    def is_scan(table: exp.Table) -> bool:
+        name = table.name
+        return (
+            name.startswith(SCAN_TABLE_PREFIX)
+            and not table.args.get("db")
+            and not table.args.get("catalog")
+            and name[len(SCAN_TABLE_PREFIX) :] in governed.scans
+        )
+
+    if unbound_tables(governed.ast, is_scan=is_scan):
+        raise WardedError(ErrorCode.INTERNAL_ERROR, "the governed query reads an unbound table")
+    if governed.bound.mode is QueryMode.SQL and any(
+        not is_scan(t) and not is_reserved_cte(t.name) for t in governed.ast.find_all(exp.Table)
+    ):
+        raise WardedError(ErrorCode.INTERNAL_ERROR, "the governed query keeps a written table name")
 
 
 def _is_ordered(governed: GovernedQuery) -> bool:
@@ -283,6 +340,22 @@ class PlannerImpl:
         return profile(dialect).supports_full_outer_join or not _has_full_join(ast)
 
     @staticmethod
+    def _foreign_function(ast: exp.Expr, written_in: str, dialect: str) -> str | None:
+        """A function of ``ast`` (written in ``written_in``) that the ``dialect`` backend
+        does not implement once rendered, if any. The guard checked the function against
+        the dialect the SQL was written in; a single-source plan runs it elsewhere
+        (security review F7), so it runs whole there only when every function exists."""
+        prof = profile(dialect)
+        if written_in == dialect or prof.functions is None:
+            return None
+        prepared = prof.prepare(ast)
+        for node in prepared.find_all(exp.Func, exp.Binary):
+            name = _rendered_function(node, prof.name)
+            if name is not None and name not in prof.functions:
+                return name
+        return None
+
+    @staticmethod
     def _scans_for(governed: GovernedQuery, dialect: str) -> Mapping[str, GovernedScan]:
         """The governed scans as a backend of ``dialect`` reads them (see the module
         docstring: restricted scans are read without indexes where the profile asks)."""
@@ -297,6 +370,7 @@ class PlannerImpl:
 
     def plan(self, governed: GovernedQuery, page: PageSpec, ctx: CallContext) -> Plan:
         verify_seal(governed)
+        _assert_bound(governed)
         warnings: list[str] = []
         if page.offset > 0 and not _is_ordered(governed):
             warnings.append(
@@ -311,9 +385,26 @@ class PlannerImpl:
             return self._hub_only(governed, page, ctx, warnings)
         if len(sources) == 1:
             (source,) = sources
-            if self._supports(governed.ast, self._dialect(source)):
+            dialect = self._dialect(source)
+            foreign = self._foreign_function(governed.ast, governed.bound.dialect, dialect)
+            if self._supports(governed.ast, dialect) and foreign is None:
                 return self._single(governed, page, ctx, source, warnings)
-            if not (self._federation.enabled and self._allows_federation(source)):
+            hub = self._federation.enabled and self._allows_federation(source)
+            if foreign is not None:
+                if not hub:
+                    raise WardedError(
+                        ErrorCode.FUNCTION_DENIED,
+                        f"Source {source!r} has no function {foreign!r} and the federation"
+                        " engine is not available for it.",
+                        hint="Pin the query to the source and use its own functions.",
+                        details={"function": foreign, "source": source},
+                    )
+                warnings.append(
+                    f"Source {source!r} has no function {foreign!r}; the query ran in the"
+                    " federation engine."
+                )
+                return self._federated(governed, page, ctx, warnings)
+            if not hub:
                 raise WardedError(
                     ErrorCode.UNSUPPORTED_SQL,
                     f"Source {source!r} cannot run FULL OUTER JOIN and the federation engine"
@@ -450,7 +541,10 @@ class PlannerImpl:
                 sources.add(dep_source if dep_source is not None else "\x00not-pushable")
             pushable = len(sources) == 1 and "\x00not-pushable" not in sources
             single = next(iter(sources)) if pushable else None
-            if single is not None and not self._supports(body, self._dialect(single)):
+            if single is not None and (
+                not self._supports(body, self._dialect(single))
+                or self._foreign_function(body, governed.bound.dialect, self._dialect(single))
+            ):
                 single = None
             by_name[key], deps[key], source_of[key] = cte, cte_deps, single
 

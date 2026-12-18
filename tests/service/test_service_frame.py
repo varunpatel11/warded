@@ -144,7 +144,11 @@ def test_guard_refusals_are_audited(make_app: MakeApp) -> None:
         ErrorCode.WRITE_DENIED,
         lambda: app.query_sql(as_("ana"), QuerySqlRequest(sql="DELETE FROM orders", source="shop")),
     )
-    assert sink.events[-1].outcome == "denied" and sink.events[-1].sql is None
+    event = sink.events[-1]
+    assert event.outcome == "denied" and event.objects == ["orders"]
+    # refused before parsing: the record comes from the tokens (security review F8)
+    assert event.sql == "DELETE FROM orders"
+    assert event.sql_fingerprint is not None and event.sql_fingerprint.startswith("sha256-tokens:")
 
 
 def test_marketing_cannot_read_shop_with_sql(make_app: MakeApp) -> None:
@@ -303,15 +307,24 @@ def test_explain_shows_fragments_policies_and_lineage(make_app: MakeApp) -> None
         as_("mo"), ExplainQueryRequest(semantic=SemanticQuerySpec(metrics=["revenue"]))
     )
     assert exp_.mode is QueryMode.SEMANTIC and not exp_.federated
+    # mo cannot discover shop: its scans show as the datasets that read them, with the
+    # names of the row rules but no predicates or backend SQL (security review F6)
     rules = {p.relation: p.row_rules for p in exp_.policies}
     assert rules == {
-        "shop.default.main.order_items": ["region_order_items"],
-        "shop.default.main.orders": ["region_orders"],
+        "semantic.default.commerce.order_items": ["region_order_items"],
+        "semantic.default.commerce.orders": ["region_orders"],
     }
-    assert all(p.row_predicate and "'EMEA'" in p.row_predicate for p in exp_.policies)
+    assert all(p.row_predicate is None for p in exp_.policies)
+    assert "main.orders" not in exp_.fragments[0].sql
     assert [line.output for line in exp_.lineage] == ["revenue"]
+    own = app.explain_query(
+        as_("mo"), ExplainQueryRequest(sql="SELECT id FROM campaigns", source="marketing")
+    )
+    (policy,) = own.policies  # a relation mo may discover: the predicate is shown
+    assert policy.relation == "marketing.default.main.campaigns"
+    assert policy.row_predicate is not None and "'EMEA'" in policy.row_predicate
     assert exp_.next_steps[0].tool == "query_semantic"
-    event = sink.events[-1]
+    event = sink.events[-2]
     assert event.row_rules == ["region_order_items", "region_orders"]
     assert event.rows_returned is None
 

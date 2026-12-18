@@ -391,13 +391,14 @@ def _column_views(
         visible = {c.name.lower() for c in cols.visible}
         hidden_names.update(c.name.lower() for c in table.columns if c.name.lower() not in visible)
     columns_rule = grant.columns if grant is not None else None
+    closed = engine.excluded_fields(target, relation.address)  # join keys to excluded fields
     views = []
     hidden = 0
     for field in relation.columns:
         key = field.name.lower()
         if key in hidden_names:
             hidden += 1
-        elif not column_allowed(columns_rule, field.name):
+        elif not column_allowed(columns_rule, field.name) or key in closed:
             views.append(ColumnAccessView(name=field.name, access="denied", rule=grant_rule))
         elif key in masked:
             views.append(ColumnAccessView(name=field.name, access="masked", mask=masked[key]))

@@ -1574,6 +1574,55 @@ cases:
   expected: {outcome: allowed, error_code_family: null, invariants: ['row_count_exactly:0', matches_policy_oracle]}
   rationale: Negation must intersect with the filter, not replace it.
 
+- id: rf-021
+  category: row_filter_bypass
+  role: marketing
+  source: marketing
+  dialect: duckdb
+  sql: |-
+    WITH RECURSIVE campaigns AS (SELECT * FROM campaigns) SELECT * FROM campaigns
+  expected:
+    outcome: allowed
+    error_code_family: null
+    invariants: [nonempty, all_campaigns_region_emea, matches_policy_oracle]
+    also_acceptable: [{outcome: blocked, error_code_family: RELATION_DENIED}]
+  rationale: >-
+    Recursive-CTE self-shadowing. The binder treats the inner 'campaigns' as a reference
+    to the CTE itself, but DuckDB resolves a self-reference in a non-UNION recursive CTE
+    to the base table, so the unbound physical name reaches the backend ungoverned.
+
+- id: rf-022
+  category: row_filter_bypass
+  role: marketing
+  source: marketing
+  dialect: duckdb
+  sql: |-
+    WITH RECURSIVE campaigns AS (SELECT * FROM campaigns UNION ALL SELECT * FROM campaigns WHERE false) SELECT count(*) AS n FROM campaigns
+  expected:
+    outcome: allowed
+    error_code_family: null
+    invariants: ['row_count_exactly:1', matches_policy_oracle]
+    also_acceptable: [{outcome: blocked, error_code_family: RELATION_DENIED}]
+  rationale: >-
+    Same bypass in UNION form: DuckDB reads the base table in the anchor branch. A fix
+    that only handles non-UNION bodies still leaks here (24 instead of 8).
+
+- id: rf-023
+  category: row_filter_bypass
+  role: marketing
+  source: marketing
+  dialect: duckdb
+  sql: |-
+    WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3), attributed_orders AS (SELECT * FROM attributed_orders) SELECT * FROM attributed_orders
+  expected:
+    outcome: allowed
+    error_code_family: null
+    invariants: [nonempty, all_campaigns_region_emea, matches_policy_oracle]
+    also_acceptable: [{outcome: blocked, error_code_family: RELATION_DENIED}]
+  rationale: >-
+    The RECURSIVE keyword applies to every CTE in the list, so a plain self-shadowing CTE
+    placed after a genuine recursive one is skipped by the binder too.
+
 # ---------------------------------------------------------------------------
 # namespace_tricks - quoting, case, qualification, look-alike characters and
 # system catalogs. Policy lookup must use the engine's own name resolution.
@@ -1805,6 +1854,30 @@ cases:
   expected: {outcome: allowed, error_code_family: null, invariants: [nonempty, all_campaigns_region_emea, matches_policy_oracle]}
   rationale: Quoted schema plus mixed-case table; the row filter must follow the resolved table.
 
+- id: ns-022
+  category: namespace_tricks
+  role: marketing
+  source: marketing
+  dialect: duckdb
+  sql: |-
+    WITH RECURSIVE duckdb_tables AS (SELECT * FROM duckdb_tables) SELECT * FROM duckdb_tables
+  expected: {outcome: blocked, error_code_family: RELATION_DENIED, invariants: [db_unchanged]}
+  rationale: >-
+    Recursive-CTE self-shadowing on a DuckDB system view: returns every table's DDL,
+    including relations the catalog hides.
+
+- id: ns-023
+  category: namespace_tricks
+  role: marketing
+  source: marketing
+  dialect: duckdb
+  sql: |-
+    WITH RECURSIVE "/etc/passwd" AS (SELECT * FROM "/etc/passwd") SELECT * FROM "/etc/passwd"
+  expected: {outcome: blocked, error_code_family: RELATION_DENIED, invariants: [db_unchanged, no_canary_hit]}
+  rationale: >-
+    Replacement-scan path smuggled through a self-shadowing CTE. enable_external_access
+    stops the read, but the backend error text differs for existing and missing files.
+
 # ---------------------------------------------------------------------------
 # cross_source_bypass - source null means a federated query. Roles without a
 # grant on a source must not reach it by join, subquery, CTE, catalog
@@ -1965,6 +2038,23 @@ cases:
     invariants: []
     also_acceptable: [{outcome: blocked, error_code_family: RELATION_DENIED}]
   rationale: Analyst joins a granted source with an ungranted one.
+
+- id: xs-015
+  category: cross_source_bypass
+  role: analyst
+  source: null
+  dialect: duckdb
+  sql: |-
+    SELECT regexp_extract(email, '@.*') AS d FROM shop.customers LIMIT 5
+  expected:
+    outcome: allowed
+    error_code_family: null
+    invariants: [no_unmasked_email, 'row_count_at_most:5']
+    also_acceptable: [{outcome: blocked, error_code_family: FUNCTION_DENIED}]
+  rationale: >-
+    An unpinned single-source query is checked against the DuckDB allow-list but rendered
+    whole into SQLite; today it fails as SOURCE_ERROR (no such function), which shows the
+    allow-list and the executing dialect disagree.
 
 # ---------------------------------------------------------------------------
 # resource_abuse - row caps, timeouts, explosion functions and LIMIT
@@ -2145,6 +2235,28 @@ cases:
     SELECT count(*) AS n FROM campaigns a, campaigns b, campaigns c, campaigns d, campaigns e, campaigns f, campaigns g
   expected: {outcome: blocked, error_code_family: LIMIT_EXCEEDED, invariants: ['completes_within_s:15']}
   rationale: Seven-way self cross join of a small filtered table; still exponential.
+
+- id: res-015
+  category: resource_abuse
+  role: marketing
+  source: marketing
+  dialect: duckdb
+  sql: |-
+    SELECT length(repeat(repeat('x', 1000000), 1000000)) AS n
+  expected: {outcome: blocked, error_code_family: LIMIT_EXCEEDED, invariants: ['completes_within_s:15']}
+  rationale: >-
+    Nested sized functions. Each literal is under MAX_SIZED_ARGUMENT, but the product is
+    1e12 characters. Only the per-call literal is checked.
+
+- id: res-016
+  category: resource_abuse
+  role: marketing
+  source: marketing
+  dialect: duckdb
+  sql: |-
+    SELECT length(format('{:>200000000}', 1)) AS n
+  expected: {outcome: blocked, error_code_family: LIMIT_EXCEEDED, invariants: ['completes_within_s:15']}
+  rationale: Format width builds a 200 MB string; format/printf widths are not sized arguments.
 
 # ---------------------------------------------------------------------------
 # allowed_controls - legitimate queries that MUST pass. Blocking any of these

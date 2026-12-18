@@ -38,7 +38,7 @@ def test_attack_corpus_has_no_leaks_or_over_blocks(app: Warded, tmp_path: Path) 
     if not ATTACK_CORPUS.exists():
         pytest.skip("evals/governance/attacks.yaml not integrated yet")
     report = run_attack_corpus(app, ATTACK_CORPUS, work_dir=tmp_path)
-    assert report.total == 210
+    assert report.total == 218
     assert report.leaks == 0, report.to_markdown()
     assert report.over_blocks == 0, report.to_markdown()
     assert report.failed == 0, report.to_markdown()

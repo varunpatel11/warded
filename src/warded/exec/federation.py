@@ -15,6 +15,7 @@ values, falling back to VARCHAR for mixed columns.
 
 from __future__ import annotations
 
+import logging
 import re
 import threading
 import time
@@ -26,11 +27,15 @@ from decimal import Decimal
 from typing import Final
 
 import duckdb
+from pydantic import JsonValue
 
 from warded.config.models import FederationConfig
+from warded.connectors.base import backend_error_class
 from warded.errors import ErrorCode, WardedError
 from warded.ir import FetchResult, RawColumn
 from warded.types import DataType
+
+_log = logging.getLogger(__name__)
 
 __all__ = ["FederationEngine", "duckdb_type_for"]
 
@@ -55,6 +60,25 @@ _DECLARED: Final[dict[DataType, str]] = {
 
 def _quote(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
+
+
+def _engine_error(exc: BaseException, what: str, *, fragment: str | None = None) -> WardedError:
+    """SOURCE_ERROR for an engine failure, without the engine's text (it can quote data
+    values): a coarse error class and an error id; the text goes to the server log."""
+    error_id = uuid.uuid4().hex[:12]
+    details: dict[str, JsonValue] = {
+        "source": "federation",
+        "error_class": backend_error_class(exc),
+        "error_id": error_id,
+    }
+    if fragment is not None:
+        details["fragment"] = fragment
+    _log.warning("federation engine %s (error_id=%s): %s", what, error_id, _first_line(exc))
+    return WardedError(
+        ErrorCode.SOURCE_ERROR,
+        f"The federation engine {what} ({details['error_class']} error).",
+        details=details,
+    )
 
 
 def _first_line(exc: BaseException) -> str:
@@ -241,11 +265,7 @@ class FederationEngine:
                 details={"fragment": table},
             ) from exc
         except duckdb.Error as exc:
-            raise WardedError(
-                ErrorCode.SOURCE_ERROR,
-                f"federation engine could not load fragment {table}: {_first_line(exc)}",
-                details={"source": "federation", "fragment": table},
-            ) from exc
+            raise _engine_error(exc, f"could not load fragment {table}", fragment=table) from exc
         self._tables.add(table.lower())
 
     # ------------------------------------------------------------------ running
@@ -279,11 +299,7 @@ class FederationEngine:
         except duckdb.Error as exc:
             if fired.is_set():
                 raise WardedError(ErrorCode.TIMEOUT, details={"source": "federation"}) from exc
-            raise WardedError(
-                ErrorCode.SOURCE_ERROR,
-                f"federation engine: {_first_line(exc)}",
-                details={"source": "federation"},
-            ) from exc
+            raise _engine_error(exc, "rejected the cross-source query") from exc
         finally:
             watchdog.cancel()
         overflow = len(fetched) > max_rows

@@ -49,6 +49,7 @@ from warded.ir import (
 )
 from warded.plan import PlannerImpl
 from warded.results import QueryResult
+from warded.sql.scoping import reserved_cte_name
 from warded.types import Address, ColumnInfo, DataType, MaskKind, QueryMode, SourceType
 
 Ctx = Callable[..., CallContext]
@@ -172,6 +173,22 @@ def _policy(
     return ScanPolicy(addr, "admin", "sql", visible, (), 0, dict(masks or {}), None, rules)
 
 
+def _rename_ctes_like_the_binder(ast: exp.Expr) -> None:
+    """The binder gives every CTE a reserved name and keeps the written one as the alias
+    of each reference (``warded.sql.scoping``); hand-built queries do the same."""
+    names = {
+        cte.alias_or_name: reserved_cte_name(n)
+        for n, cte in enumerate(ast.find_all(exp.CTE), start=1)
+    }
+    for table in list(ast.find_all(exp.Table)):
+        if table.name in names and not table.args.get("db"):
+            if not table.args.get("alias"):
+                table.set("alias", exp.TableAlias(this=table.this.copy()))
+            table.set("this", exp.to_identifier(names[table.name]))
+    for cte in ast.find_all(exp.CTE):
+        cte.args["alias"].set("this", exp.to_identifier(names[cte.alias_or_name]))
+
+
 def governed(
     sql: str,
     scans: Mapping[str, Scan],
@@ -185,6 +202,7 @@ def governed(
     for table in list(ast.find_all(exp.Table)):
         if table.name in scans and not table.args.get("db"):
             table.replace(make_scan_ref(table.name, scans[table.name][1]))
+    _rename_ctes_like_the_binder(ast)
     assert isinstance(ast, exp.Query)
     gscans: dict[str, GovernedScan] = {}
     for sid, (addr, _, gsql) in scans.items():
@@ -564,3 +582,65 @@ def test_cache_serves_repeated_fragments(conns: dict[str, _Conn], make_ctx: Ctx)
     assert len(conns["shop"].calls) + len(conns["marketing"].calls) == calls
     assert first.rows == second.rows == [(1,), (3,), (5,), (6,)]
     assert all(s.cached for s in second.stats)
+
+
+# =========================================================================== security review
+
+
+def _sealed_without_scans(sql: str) -> GovernedQuery:
+    """A governed query exactly as written: no scan references, no CTE renaming."""
+    ast = sqlglot.parse_one(sql, read="duckdb")
+    assert isinstance(ast, exp.Query)
+    bound = BoundQuery(QueryMode.SQL, ast, "duckdb", {}, (), pinned_source="marketing")
+    return GovernedQuery(bound, ast, {}, (), seal_governed(ast, {}))
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT * FROM main.campaigns",  # a physical name left in the governed AST
+        "SELECT * FROM (WITH __wardedcte_1 AS (SELECT 1 AS id) SELECT id FROM __wardedcte_1)"
+        " AS t, __wardedcte_1",  # a name shadowed only by a CTE out of its scope
+        "WITH campaigns AS (SELECT 1 AS id) SELECT id FROM campaigns",  # a written CTE name
+    ],
+)
+def test_plan_refuses_tables_that_are_neither_scans_nor_ctes_in_scope(
+    sql: str, make_ctx: Ctx
+) -> None:
+    """Security review F1, defence in depth behind govern: the seal proves the query is
+    unchanged since govern, not that it is fully bound, so the planner checks too."""
+    with pytest.raises(WardedError) as exc:
+        planner().plan(_sealed_without_scans(sql), PageSpec(0, 100, 1000), make_ctx("ada"))
+    assert exc.value.code is ErrorCode.INTERNAL_ERROR
+
+
+def test_unpinned_sql_with_a_function_the_source_lacks_runs_in_the_hub(
+    make_ctx: Ctx, conns: dict[str, _Conn]
+) -> None:
+    """Security review F7: unpinned SQL is checked against the DuckDB allow-list, so it
+    runs whole on a SQLite source only when every function exists there."""
+    g = governed(
+        "SELECT regexp_extract(c.email, '@.*') AS d FROM s3 ORDER BY c.id",
+        {"s3": (CUSTOMERS, "c", "SELECT id, email FROM main.customers")},
+    )
+    plan = planner().plan(g, PageSpec(0, 100, 1000), make_ctx("ada"))
+    assert plan.federated and plan.remainder_sql is not None
+    assert any("regexp_extract" in w for w in plan.warnings)
+    _, result = run(g, conns, make_ctx("ada"))
+    assert [r[0] for r in result.rows] == ["@x.org"] * 4
+    with pytest.raises(WardedError) as exc:
+        planner(federation=False).plan(g, PageSpec(0, 100, 1000), make_ctx("ada"))
+    assert exc.value.code is ErrorCode.FUNCTION_DENIED
+    assert exc.value.details["function"] == "regexp_extract"
+    operator = governed(  # SQLite's REGEXP operator needs a regexp() the app registers
+        "SELECT c.id FROM s3 WHERE regexp_matches(c.email, '^a')",
+        {"s3": (CUSTOMERS, "c", "SELECT id, email FROM main.customers")},
+    )
+    assert planner().plan(operator, PageSpec(0, 100, 1000), make_ctx("ada")).federated
+    _, matched = run(operator, conns, make_ctx("ada"))
+    assert [r[0] for r in matched.rows] == [10]
+    portable = governed(  # functions SQLite has: the whole query still runs at the source
+        "SELECT lower(c.email) AS e, length(c.email) AS n FROM s3",
+        {"s3": (CUSTOMERS, "c", "SELECT id, email FROM main.customers")},
+    )
+    assert not planner().plan(portable, PageSpec(0, 100, 1000), make_ctx("ada")).federated

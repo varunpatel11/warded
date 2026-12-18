@@ -52,6 +52,9 @@ roles:
       - path: semantic.default.commerce.customers
         privileges: [discover, query]
         columns: {exclude: [id, name, email]}
+      - path: semantic.default.commerce.orders    # the join key to customers.id is
+        privileges: [discover, query]              # customer-level too (lint:
+        columns: {exclude: [customer_id]}          # POLICY_KEY_EXPOSED)
       - path: semantic.default.commerce.cost_of_goods
         privileges: []
       - path: semantic.default.commerce.gross_margin

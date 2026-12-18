@@ -25,6 +25,14 @@ Added by WP-4 (same naming scheme):
 - POLICY_ATTRIBUTE_UNBOUND [warning]: a principal bound to a role whose row rules need an
   attribute the principal lacks (every such call fails with ATTRIBUTE_MISSING)
 
+Added at integration (security review F3):
+
+- POLICY_KEY_EXPOSED [warning]: a join key equal to an excluded column stays readable.
+  For model fields the engine already excludes such keys (``warded.policy.keys``); the
+  finding asks for the exclusion to be written down. For raw SQL the engine cannot know
+  foreign keys, so a column a model relationship joins to a denied column is reported
+  and stays readable until the policy excludes it.
+
 "Admin-like" means the grant itself holds ``audit``. POLICY_UNMASKED_TAG skips admin-like
 roles (their unmasked access is shown by ``audit_grants`` as ``unmasked_tagged_column``).
 """
@@ -44,6 +52,12 @@ from warded.contracts import LintFinding
 from warded.errors import WardedError
 from warded.interfaces import Catalog
 from warded.policy.grants import column_allowed, decide, grant_parts, most_specific_grant
+from warded.policy.keys import (
+    dataset_path,
+    declared_exclusions,
+    model_exclusions,
+    physical_key_pairs,
+)
 from warded.policy.masks import parse_mask_sql
 from warded.policy.patterns import (
     column_matches,
@@ -149,6 +163,7 @@ class _Linter:
             self._masks(name, role)
             self._row_filters(name, role)
             self._reachability(name, role)
+            self._exposed_keys(name, role)
         self._patterns()
         self._named_rules()
         self._attributes()
@@ -470,6 +485,50 @@ class _Linter:
                         f"Role {name!r} can read pii column {address}.{column.name} unmasked.",
                         f"roles.{name}.masks",
                     )
+
+    def _exposed_keys(self, name: str, role: RoleDef) -> None:
+        """POLICY_KEY_EXPOSED: keys that join to an excluded field or a denied column."""
+        if self._admin_like(role) or not role.grants:
+            return
+        for loaded in self.config.models:
+            model = loaded.model
+            declared = declared_exclusions(role.grants, model)
+            closed = model_exclusions(role.grants, model)
+            for dataset, fields in closed.items():
+                if not decide(role.grants, dataset_path(model, dataset), Privilege.QUERY):
+                    continue
+                for field in sorted(fields - declared[dataset]):
+                    self.add(
+                        "POLICY_KEY_EXPOSED",
+                        "warning",
+                        f"Role {name!r} excludes a field that {model.name}.{dataset}.{field}"
+                        " joins to; warded excludes the key too. Exclude it explicitly.",
+                        f"roles.{name}.grants",
+                    )
+        reported: set[tuple[Address, str]] = set()
+        models = [loaded.model for loaded in self.config.models]
+        for denied, column, other, key, rel in physical_key_pairs(models, self._dataset_physical()):
+            if (other, key) in reported:
+                continue
+            if not self._sql_denied(role, denied, column) or self._sql_denied(role, other, key):
+                continue
+            if not decide(role.grants, other.path, Privilege.QUERY):
+                continue
+            reported.add((other, key))
+            self.add(
+                "POLICY_KEY_EXPOSED",
+                "warning",
+                f"Role {name!r} cannot read {denied}.{column} with SQL, but {other}.{key} joins"
+                f" to it (relationship {rel}) and stays readable.",
+                f"roles.{name}.grants",
+            )
+
+    @staticmethod
+    def _sql_denied(role: RoleDef, address: Address, column: str) -> bool:
+        if not decide(role.grants, address.path, Privilege.QUERY):
+            return False
+        grant = most_specific_grant(role.grants, address.path)
+        return grant is not None and not column_allowed(grant.columns, column)
 
     @staticmethod
     def _masked(

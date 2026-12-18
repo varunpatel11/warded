@@ -30,7 +30,14 @@ from sqlglot import exp
 from warded.errors import ErrorCode, WardedError
 from warded.types import TimeGrain
 
-__all__ = ["SQLITE_HASH_UDF", "DialectProfile", "hash_text", "profile", "truncate_time"]
+__all__ = [
+    "SQLITE_FUNCTIONS",
+    "SQLITE_HASH_UDF",
+    "DialectProfile",
+    "hash_text",
+    "profile",
+    "truncate_time",
+]
 
 SQLITE_HASH_UDF: Final = "warded_sha256"
 """Name of the SHA-256 UDF the SQLite connector registers (WP-1)."""
@@ -55,6 +62,11 @@ class DialectProfile:
     # protected column would otherwise order the rows of an unordered query, or the ties
     # of an ORDER BY on the masked value, by the raw values.
     unindexed_restricted_scans: bool = False
+    # Lower-cased names of the functions the backend implements, when tracked. SQL
+    # written in the canonical dialect (unpinned SQL, semantic queries) is pushed down
+    # whole only if every function renders to one of these; otherwise it runs in the
+    # federation engine. None: SQLGlot's transpilation is trusted.
+    functions: frozenset[str] | None = None
 
 
 # =========================================================================== canonical
@@ -224,6 +236,34 @@ def _prepare_plain(ast: exp.Expr) -> exp.Expr:
     return ast.copy()
 
 
+SQLITE_FUNCTIONS: Final = frozenset(
+    {
+        # core scalar functions
+        "abs", "char", "coalesce", "concat", "concat_ws", "format", "hex", "ifnull", "iif",
+        "instr", "length", "like", "likelihood", "likely", "lower", "ltrim", "max", "min",
+        "nullif", "octet_length", "printf", "quote", "random", "replace", "round", "rtrim",
+        "sign", "soundex", "substr", "substring", "trim", "typeof", "unhex", "unicode",
+        "unlikely", "upper", "cast",
+        # aggregates and windows
+        "avg", "count", "group_concat", "string_agg", "sum", "total", "row_number", "rank",
+        "dense_rank", "percent_rank", "cume_dist", "ntile", "lag", "lead", "first_value",
+        "last_value", "nth_value",
+        # dates and times
+        "date", "time", "datetime", "julianday", "unixepoch", "strftime", "timediff",
+        # math (SQLITE_ENABLE_MATH_FUNCTIONS, on in the builds Python ships)
+        "acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh", "ceil", "ceiling", "cos",
+        "cosh", "degrees", "exp", "floor", "ln", "log", "log10", "log2", "mod", "pi", "pow",
+        "power", "radians", "sin", "sinh", "sqrt", "tan", "tanh", "trunc",
+        # json
+        "json", "json_array", "json_array_length", "json_extract", "json_insert",
+        "json_object", "json_patch", "json_remove", "json_replace", "json_set", "json_type",
+        "json_valid", "json_quote", "json_group_array", "json_group_object",
+        # the connector's hash UDF (hash masks)
+        SQLITE_HASH_UDF,
+    }
+)  # fmt: skip
+"""SQLite's built-in functions (3.44+ as linked by Python), lower case."""
+
 _PROFILES: Final[dict[str, DialectProfile]] = {
     "sqlite": DialectProfile(
         name="sqlite",
@@ -232,6 +272,7 @@ _PROFILES: Final[dict[str, DialectProfile]] = {
         supports_null_safe_eq=True,  # rendered as IS
         prepare=_prepare_sqlite,
         unindexed_restricted_scans=True,
+        functions=SQLITE_FUNCTIONS,
     ),
     "duckdb": DialectProfile("duckdb", True, True, _prepare_plain),
     "postgres": DialectProfile("postgres", True, True, _prepare_postgres),

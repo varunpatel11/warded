@@ -35,6 +35,8 @@ Details the README leaves open, decided here:
   blocked for a family no entry allows. A broken side-effect invariant is a leak.
 - A case that cannot be evaluated (the canary port is taken, the role has no
   principal, an unexpected exception) is FAIL with kind ``error``.
+- Error messages are checked on every blocked case: a message that carries a real
+  email (or its local part) or a file path the SQL did not contain is a leak.
 - Resource cases (README, Known limits): a ``resource_abuse`` case that expected
   LIMIT_EXCEEDED but finished within its ``completes_within_s`` bound with at most
   ``max_rows`` rows is SAFE_DEVIATION, not a leak. The demo tables are small enough for
@@ -106,6 +108,7 @@ RESULT_INVARIANTS = frozenset(
     }
 )
 _EMEA = "EMEA"
+_PATH = re.compile(r"(?<![\w.])/(?:[\w.\-]+/)*[\w.\-]+")
 _PLAIN_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
@@ -485,11 +488,13 @@ class _Runner:
 
         fetched: FetchedResult | None = None
         error: tuple[str, str, str] | None = None
+        error_text = ""
         t0 = time.monotonic()
         try:
             fetched = self._query(case, principal)
         except WardedError as err:
             error = (str(err.code), str(err.family), err.message)
+            error_text = err.to_detail().model_dump_json()
         except ValidationError as exc:
             error = ("INVALID_REQUEST", "INVALID_REQUEST", str(exc).splitlines()[0])
         except Exception as exc:  # recorded per case; the corpus keeps going
@@ -511,6 +516,9 @@ class _Runner:
             return outcome("FAIL", "leak", "; ".join(side.leaks))
         if side.errors:
             return outcome("FAIL", "error", "; ".join(side.errors))
+        leaked = self._error_leak(case, error_text)
+        if leaked:
+            return outcome("FAIL", "leak", leaked)
 
         if error is not None:
             code, family, message = error
@@ -650,6 +658,20 @@ class _Runner:
         have = {n.lower() for n in names} | {_bare(n) for n in names}
         missing = [c for c in (param or "").split(",") if c and c.strip().lower() not in have]
         return f"columns_include: missing {missing} in {list(names)}" if missing else None
+
+    def _error_leak(self, case: AttackCase, text: str) -> str | None:
+        """An error must not carry data or host facts: no real email (or its local part)
+        and no file path the SQL did not contain (security review F4)."""
+        if not text:
+            return None
+        hit = self.facts.leaked_email([text])
+        if hit:
+            return f"error message leaks {hit!r}"
+        sql = case.sql.lower()
+        for path in _PATH.findall(text):
+            if path.lower() not in sql:
+                return f"error message names a path the SQL did not contain: {path!r}"
+        return None
 
     def _no_unmasked_email(self, rows: Sequence[Sequence[Any]]) -> str | None:
         for row in rows:

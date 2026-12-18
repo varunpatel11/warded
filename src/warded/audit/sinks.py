@@ -11,10 +11,13 @@ import hashlib
 import os
 import sys
 import threading
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TextIO
+from typing import Final, TextIO
 
 from sqlglot import exp
+from sqlglot.dialects.dialect import Dialect
+from sqlglot.tokenizer_core import Token, TokenType
 
 from warded.audit.events import AuditEvent
 from warded.config.models import AuditConfig
@@ -24,8 +27,10 @@ __all__ = [
     "JsonlSink",
     "MemorySink",
     "NullSink",
+    "RawSqlRecord",
     "StdoutSink",
     "build_sink",
+    "raw_sql_record",
     "redact_literals",
     "sql_fingerprint",
 ]
@@ -126,3 +131,76 @@ def sql_fingerprint(ast: exp.Expr, *, dialect: str) -> str:
     """``sha256:`` + hex digest of ``redact_literals`` output: groups queries by shape."""
     digest = hashlib.sha256(redact_literals(ast, dialect=dialect).encode("utf-8")).hexdigest()
     return "sha256:" + digest
+
+
+# --------------------------------------------------------------------------- refused SQL
+
+_LITERAL_TOKENS: Final = frozenset(
+    t
+    for t in (
+        getattr(TokenType, name, None)
+        for name in (
+            "STRING",
+            "NUMBER",
+            "HEX_STRING",
+            "BIT_STRING",
+            "BYTE_STRING",
+            "NATIONAL_STRING",
+            "RAW_STRING",
+            "HEREDOC_STRING",
+            "UNICODE_STRING",
+        )
+    )
+    if t is not None
+)
+_NAME_TOKENS: Final = frozenset({TokenType.VAR, TokenType.IDENTIFIER})
+_OBJECT_KEYWORDS: Final = frozenset({"FROM", "JOIN", "INTO", "UPDATE", "TABLE", "ATTACH"})
+
+
+@dataclass(frozen=True)
+class RawSqlRecord:
+    """What the audit log keeps of SQL that was refused before it could be parsed."""
+
+    fingerprint: str
+    sql: str | None  # token text with literals replaced by ``?``; None if untokenizable
+    objects: list[str] = field(default_factory=list)
+
+
+def raw_sql_record(text: str, *, dialect: str, redact: bool = True) -> RawSqlRecord:
+    """Fingerprint, redacted text and named objects of caller SQL from its tokens, for
+    calls refused before (or by) the guard, so blocked attempts can be searched.
+
+    The fingerprint is ``sha256-tokens:`` over the redacted token text; when the text
+    cannot even be tokenized it is ``sha256-raw:`` over the raw bytes and no text is
+    kept. Objects are the dotted names after FROM, JOIN, INTO, UPDATE, TABLE, ATTACH."""
+    try:
+        tokens = Dialect.get_or_raise(dialect).tokenize(text)
+    except Exception:  # untokenizable input (control bytes, broken quoting): hash only
+        raw = text.encode("utf-8", "surrogatepass")
+        return RawSqlRecord("sha256-raw:" + hashlib.sha256(raw).hexdigest(), None)
+    shown = [("?" if redact and t.token_type in _LITERAL_TOKENS else t.text) for t in tokens]
+    joined = " ".join(shown)
+    digest = hashlib.sha256(
+        " ".join("?" if t.token_type in _LITERAL_TOKENS else t.text.lower() for t in tokens).encode(
+            "utf-8", "surrogatepass"
+        )
+    ).hexdigest()
+    return RawSqlRecord("sha256-tokens:" + digest, joined, _objects(tokens))
+
+
+def _objects(tokens: list[Token]) -> list[str]:
+    out: list[str] = []
+    for i, token in enumerate(tokens):
+        if token.text.upper() not in _OBJECT_KEYWORDS:
+            continue
+        parts: list[str] = []
+        j = i + 1
+        while j < len(tokens) and tokens[j].token_type in _NAME_TOKENS:
+            parts.append(tokens[j].text)
+            if j + 1 < len(tokens) and tokens[j + 1].token_type is TokenType.DOT:
+                j += 2
+                continue
+            break
+        if parts:
+            out.append(".".join(parts))
+    return sorted(set(out))

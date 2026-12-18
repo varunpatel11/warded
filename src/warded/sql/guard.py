@@ -38,7 +38,8 @@ Implementation notes beyond the five steps:
   ``insert(...)``), checked by the function allow-list instead of step 2's keyword rule.
 - Bind parameters (``?``, ``:name``, ``$1``, ``@@var``) are UNSUPPORTED_SQL: nothing
   binds them, and ``@@`` reads server variables.
-- Value builders with a literal size above ``functions.MAX_SIZED_ARGUMENT``
+- Values a query may build above ``functions.MAX_SIZED_ARGUMENT`` (nested builders,
+  format widths and non-literal sizes included, see ``functions.oversized_value``)
   (``repeat('x', 2000000000)``) are LIMIT_EXCEEDED.
 - Finally the AST must survive a regeneration round trip: ``sql(ast)`` re-parses to
   exactly one statement that regenerates to the same text (UNSUPPORTED_SQL otherwise).
@@ -59,9 +60,9 @@ from sqlglot.errors import ErrorLevel, ParseError, TokenError, UnsupportedError
 from sqlglot.tokenizer_core import Token, TokenType
 
 from warded.errors import ErrorCode, Position, WardedError
-from warded.ir import SCAN_TABLE_PREFIX
 from warded.sql.dialects import profile
-from warded.sql.functions import MAX_SIZED_ARGUMENT, check_function, sized_argument
+from warded.sql.functions import MAX_SIZED_ARGUMENT, check_function, oversized_value
+from warded.types import RESERVED_PREFIX
 
 __all__ = ["guard_sql", "position_at"]
 
@@ -456,11 +457,14 @@ def _node_position(node: exp.Expr, sql: str) -> Position | None:
 
 
 def _check_reserved(ast: exp.Expr, sql: str) -> None:
+    # Every ``__warded`` name is reserved: scan references (``__warded_s1``), reserved CTE
+    # names (``__wardedcte_1``) and mask helpers. A caller who could write one could
+    # collide with the names the binder introduces.
     for node in ast.walk():
-        if isinstance(node, exp.Identifier) and node.name.lower().startswith(SCAN_TABLE_PREFIX):
+        if isinstance(node, exp.Identifier) and node.name.lower().startswith(RESERVED_PREFIX):
             raise WardedError(
                 ErrorCode.PARSE_ERROR,
-                f"Identifiers starting with '{SCAN_TABLE_PREFIX}' are reserved.",
+                f"Identifiers starting with '{RESERVED_PREFIX}' are reserved.",
                 hint="Rename the table, column or alias.",
                 position=_node_position(node, sql),
                 details={"identifier": node.name},
@@ -499,17 +503,27 @@ def _check_functions(ast: exp.Expr, dialect: str, sql: str, tokens: Sequence[Tok
                 position=_token_position(sql, token) if token is not None else None,
                 details={"function": offending},
             )
-        size = sized_argument(node)
-        if size is not None:
-            value = _int_literal(size)
-            if value is not None and value > MAX_SIZED_ARGUMENT:
-                raise WardedError(
-                    ErrorCode.LIMIT_EXCEEDED,
-                    f"The function builds a value of {value} units; the limit is"
-                    f" {MAX_SIZED_ARGUMENT}.",
-                    hint="Ask for a smaller value.",
-                    details={"function": node.sql_name().lower(), "limit": MAX_SIZED_ARGUMENT},
-                )
+    oversized = oversized_value(ast)
+    if oversized is not None:
+        if oversized.size is None:
+            message = (
+                f"'{oversized.function}' builds a value of unbounded size: {oversized.reason}."
+            )
+        else:
+            message = (
+                f"'{oversized.function}' may build a value of {oversized.size} characters; the"
+                f" limit is {MAX_SIZED_ARGUMENT}."
+            )
+        raise WardedError(
+            ErrorCode.LIMIT_EXCEEDED,
+            message,
+            hint="Build smaller values; sizes and format widths must be small integer literals.",
+            details={
+                "function": oversized.function,
+                "limit": MAX_SIZED_ARGUMENT,
+                "size": oversized.size,
+            },
+        )
 
 
 def _int_literal(node: exp.Expr | None) -> int | None:

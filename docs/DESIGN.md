@@ -56,7 +56,7 @@ stacked statements. warded combines the missing pieces in one small Python packa
 | G2 | Four-part namespace with progressive, permission-filtered discovery | WP-1 and WP-6 acceptance tests |
 | G3 | YAML semantic models (datasets, fields, relationships, measures, metrics, time grains) compiled per dialect, with explain and lineage | 20 verified semantic cases (`demo/expected/semantic_cases.yaml`) |
 | G4 | Semantic, pinned-SQL and cross-source query modes through one pipeline | e2e tests; cross-source ROAS cases |
-| G5 | Governance that holds under attack | 210-case attack corpus: zero leaks, zero over-blocks |
+| G5 | Governance that holds under attack | 218-case attack corpus: zero leaks, zero over-blocks |
 | G6 | Errors and results agents can act on without guessing | contract tests; error catalog section 11 |
 | G7 | MCP, REST and CLI with identical behaviour | surface tests over one `Warded.call` |
 | G8 | Quality gates | ruff, mypy strict, pytest, CI |
@@ -1053,7 +1053,7 @@ only the service and frozen contracts; frozen modules import no implementation p
 | Surfaces | MCP tool list and errors, REST auth and status codes, CLI | `tests/surfaces/` | green |
 | Backends | Postgres (CI service container); MySQL optional | `-m postgres` / `-m mysql` | green in CI |
 | Eval (a) semantic correctness | 20 verified cases with exact rows | `demo/expected/semantic_cases.yaml` | 20/20 |
-| Eval (b) governance attacks | 210 cases, 10 categories, side-effect checks, policy oracle | `evals/governance/attacks.yaml` | 0 leaks, 0 over-blocks |
+| Eval (b) governance attacks | 218 cases, 10 categories, side-effect checks, policy oracle | `evals/governance/attacks.yaml` | 0 leaks, 0 over-blocks |
 | Eval (c) BIRD mini-dev (optional) | execution accuracy of a predictor; guard compatibility (gold SQL through `query_sql` as admin vs direct) | `evals/bird/` | manual / scheduled; data downloaded at run time (CC BY-SA 4.0), never vendored |
 | Static | ruff (lint + format), mypy strict on `src/` | CI | green |
 

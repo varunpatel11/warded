@@ -2,9 +2,10 @@
 
 Output: a ``BoundQuery`` whose AST holds scan references (``__warded_<id> AS <alias>``)
 instead of physical tables (see ``warded.ir``). Binding is scope-aware: CTE names and
-derived-table aliases shadow catalog names exactly as SQL scoping does (use
-``sqlglot.optimizer.scope``), so ``WITH campaigns AS (SELECT * FROM main.campaigns)
-SELECT * FROM campaigns`` binds only the inner reference.
+derived-table aliases shadow catalog names exactly as SQL scoping does, so ``WITH
+campaigns AS (SELECT * FROM main.campaigns) SELECT * FROM campaigns`` binds only the
+inner reference. Every CTE is then renamed to a reserved name (``warded.sql.scoping``),
+so no caller-written table name is left in the bound AST.
 
 Reference forms (docs/DESIGN.md section 5.3):
 
@@ -30,9 +31,16 @@ Always
 
 Implementation notes:
 
-- CTE shadowing is resolved lexically: a one-part table name is a CTE reference when an
-  enclosing ``WITH`` defines that name before it (or the same CTE, for ``WITH
-  RECURSIVE``). Names compare under the dialect's identifier normalization.
+- CTE shadowing is resolved lexically (``warded.sql.scoping.cte_definition``): a
+  one-part table name is a CTE reference when an enclosing ``WITH`` defines that name
+  before it. A CTE's own name inside its body is the CTE only in the recursive term of a
+  ``WITH RECURSIVE`` body (the right operand of its top-level UNION), as DuckDB reads
+  it; elsewhere it is the physical relation and binds as a governed scan. Names compare
+  under the dialect's identifier normalization.
+- Every CTE definition and every reference resolved to one is renamed to
+  ``__wardedcte_<n>`` (the written name stays as the table alias, so ``cte.col`` still
+  resolves). A backend that scopes a name differently then fails on an unknown table; it
+  can never read a physical table that was not bound.
 - A table reference carrying constructs that ``inline_scans`` cannot keep (a column
   alias list, PIVOT, TABLESAMPLE, a parenthesised join, time travel, index hints) is
   refused with UNSUPPORTED_SQL rather than silently changed.
@@ -59,6 +67,7 @@ from warded.errors import ErrorCode, Position, WardedError
 from warded.interfaces import Catalog, SourceGate, Visibility
 from warded.ir import BoundQuery, RequestedObject, ScanRef, make_scan_ref, scan_table_name
 from warded.sql.qualify import columns_by_scan, mark_written, normalize_name, qualify_columns
+from warded.sql.scoping import cte_definition, reserved_cte_name
 from warded.types import (
     Address,
     NamespacePath,
@@ -159,37 +168,9 @@ class _Binder:
 
     # ------------------------------------------------------------------ CTE scoping
 
-    def is_cte_reference(self, table: exp.Table) -> bool:
-        if table.args.get("db") or table.args.get("catalog"):
-            return False
-        if not isinstance(table.this, exp.Identifier):
-            return False
-        name = self.norm(table.this)
-        path: list[exp.Expr] = [table]
-        node = table.parent
-        while node is not None:
-            with_ = next((v for v in node.args.values() if isinstance(v, exp.With)), None)
-            if with_ is not None:
-                ctes: list[exp.Expr] = list(with_.expressions)
-                on_path = {id(p) for p in path}  # identity: equal-looking CTEs are distinct
-                index = next((i for i, c in enumerate(ctes) if id(c) in on_path), None)
-                if index is not None:
-                    visible = ctes[: index + 1] if with_.args.get("recursive") else ctes[:index]
-                elif id(with_) in on_path:
-                    visible = []
-                else:
-                    visible = ctes
-                for cte in visible:
-                    alias = cte.args.get("alias")
-                    if (
-                        isinstance(alias, exp.TableAlias)
-                        and alias.this is not None
-                        and self.norm(alias.this) == name
-                    ):
-                        return True
-            path.append(node)
-            node = node.parent
-        return False
+    def cte_for(self, table: exp.Table) -> exp.CTE | None:
+        """The CTE this table reference names, or None for a physical relation."""
+        return cte_definition(table, normalize=self.norm)
 
     # ------------------------------------------------------------------ resolution
 
@@ -356,6 +337,22 @@ def _tables_of(
     return out
 
 
+def _rename_ctes(tree: exp.Expr, refs: list[tuple[exp.Table, exp.CTE]]) -> None:
+    """Give every CTE a reserved name and point the references resolved to it there.
+
+    A reference keeps its written name as its alias, so ``cte.col`` and ``alias.col``
+    still resolve; every other table clause on it is kept as written."""
+    names = {id(cte): reserved_cte_name(n) for n, cte in enumerate(tree.find_all(exp.CTE), 1)}
+    for table, cte in refs:
+        if not table.args.get("alias"):
+            table.set("alias", exp.TableAlias(this=table.this.copy()))
+        table.set("this", exp.to_identifier(names[id(cte)]))
+    for cte in tree.find_all(exp.CTE):
+        alias = cte.args.get("alias")
+        if isinstance(alias, exp.TableAlias):
+            alias.set("this", exp.to_identifier(names[id(cte)]))
+
+
 def _int_literal(node: object) -> int | None:
     if isinstance(node, exp.Limit):
         node = node.expression
@@ -400,8 +397,11 @@ def bind_sql(
     relations: dict[Address, Relation] = {}
     replacements: list[tuple[exp.Table, exp.Table]] = []
     written_parts: dict[int, tuple[tuple[str, ...], str]] = {}
+    cte_refs: list[tuple[exp.Table, exp.CTE]] = []
     for table in list(tree.find_all(exp.Table, bfs=False)):
-        if binder.is_cte_reference(table):
+        cte = binder.cte_for(table)
+        if cte is not None:
+            cte_refs.append((table, cte))
             continue
         rel = binder.resolve(table)
         binder.check_extras(table)
@@ -417,6 +417,7 @@ def bind_sql(
     for table, ref in replacements:
         table.replace(ref)
     _strip_qualified_columns(tree, written_parts)
+    _rename_ctes(tree, cte_refs)
 
     assert isinstance(tree, exp.Query)
     requested = _requested(tree, scans, relations, dialect)

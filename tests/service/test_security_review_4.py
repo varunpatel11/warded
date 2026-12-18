@@ -18,11 +18,9 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
-import http.client
 import json
 import os
 import re
-import select
 import shutil
 import signal
 import socket
@@ -35,13 +33,20 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-import anyio
 import pytest
 from fastapi.testclient import TestClient
 from sqlglot import exp
 
 from support.project import DEMO_TOKENS, with_project
-from tests_paths import DEMO_DIR
+from support.web import (
+    asgi_call,
+    http_post,
+    memory,
+    project_copy,
+    send_chunked,
+    send_declared,
+    serve_subprocess,
+)
 from warded.audit.sinks import MemorySink
 from warded.config import LoadedConfig
 from warded.config.models import DuckDBSource, FederationConfig, LimitsConfig
@@ -101,48 +106,6 @@ def test_m1_the_default_limit_follows_max_sql_chars(demo_config: LoadedConfig) -
     assert set_.request_body_limit == 5_000
 
 
-def _asgi(
-    api: Any, path: str, chunks: Iterator[bytes], headers: dict[str, str], *, method: str = "POST"
-) -> tuple[int, dict[str, str], bytes, int]:
-    """Drive the ASGI app directly: ``(status, headers, body, chunks read)``. The body
-    is offered one chunk per ``receive`` call, so the count shows how much was read."""
-    read = 0
-
-    async def receive() -> dict[str, Any]:
-        nonlocal read
-        chunk = next(chunks, None)
-        if chunk is None:
-            return {"type": "http.request", "body": b"", "more_body": False}
-        read += 1
-        return {"type": "http.request", "body": chunk, "more_body": True}
-
-    sent: list[dict[str, Any]] = []
-
-    async def send(message: dict[str, Any]) -> None:
-        sent.append(message)
-
-    scope = {
-        "type": "http",
-        "asgi": {"version": "3.0"},
-        "http_version": "1.1",
-        "method": method,
-        "scheme": "http",
-        "path": path,
-        "raw_path": path.encode(),
-        "root_path": "",
-        "query_string": b"",
-        "headers": [(k.lower().encode(), v.encode()) for k, v in headers.items()],
-        "client": ("127.0.0.1", 50000),
-        "server": ("testserver", 80),
-        "state": {},
-    }
-    anyio.run(api, scope, receive, send)
-    start = next(m for m in sent if m["type"] == "http.response.start")
-    body = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
-    out_headers = {k.decode().lower(): v.decode() for k, v in start["headers"]}
-    return start["status"], out_headers, body, read
-
-
 def _endless(chunk: int = 16 * 1024, total: int = 8 << 20) -> Iterator[bytes]:
     yield b'{"sql": "SELECT 1 -- '
     for _ in range(total // chunk):
@@ -165,7 +128,7 @@ def test_m1_a_declared_body_over_the_limit_is_refused_before_it_is_read(
     api = rest.create_app(app)
     headers = {"content-type": "application/json", "content-length": str(8 << 20)}
     headers.update(bearer(who) if who else {})
-    status, out, body, read = _asgi(api, "/v1/query/sql", _endless(), headers)
+    status, out, body, read = asgi_call(api, "/v1/query/sql", _endless(), headers)
     assert (status, read, parsed) == (413, 0, [])  # not a byte of the body was read
     assert out["connection"] == "close"
     detail = json.loads(body)
@@ -190,7 +153,7 @@ def test_m1_a_chunked_body_is_cut_off_at_the_limit(
     api = rest.create_app(app)
     headers = {"content-type": "application/json", "transfer-encoding": "chunked"}
     headers.update(bearer(who) if who else {})
-    status, out, body, read = _asgi(api, "/v1/query/sql", _endless(chunk=16 * 1024), headers)
+    status, out, body, read = asgi_call(api, "/v1/query/sql", _endless(chunk=16 * 1024), headers)
     assert status == 413 and out["connection"] == "close"
     assert json.loads(body)["details"]["max_request_bytes"] == LIMIT
     assert read <= LIMIT // (16 * 1024) + 2  # stops at the first chunk past the limit
@@ -203,11 +166,11 @@ def test_m1_the_limit_covers_every_route(limited: tuple[Warded, MemorySink]) -> 
     app, sink = limited
     api = rest.create_app(app)
     big = {"content-length": str(LIMIT + 1), **bearer("mo")}
-    status, _, _, read = _asgi(api, "/v1/whoami", iter([]), big, method="GET")
+    status, _, _, read = asgi_call(api, "/v1/whoami", iter([]), big, method="GET")
     assert (status, read) == (413, 0)
     assert sink.events[-1].tool == "whoami"  # a tool route: audited
     count = len(sink.events)
-    status, _, _, _ = _asgi(api, "/healthz", iter([]), big, method="GET")
+    status, _, _, _ = asgi_call(api, "/healthz", iter([]), big, method="GET")
     assert status == 413 and len(sink.events) == count  # not a tool: not audited
 
 
@@ -280,153 +243,25 @@ def test_m1_uvicorn_runs_with_bounded_headers_and_connections(
 # --------------------------------------------------------------------------- live server
 
 
-def _project_copy(tmp_path: Path) -> Path:
-    """The demo project in ``tmp_path`` (its data linked, not copied)."""
-    project = tmp_path / "project"
-    project.mkdir()
-    for name in ("warded.yaml", "sources.yaml", "policies.yaml"):
-        shutil.copy(DEMO_DIR / name, project / name)
-    shutil.copytree(DEMO_DIR / "models", project / "models")
-    (project / "data").symlink_to(DEMO_DIR / "data", target_is_directory=True)
-    return project
-
-
-@contextmanager
-def _rest_server(project: Path, log: Path) -> Iterator[tuple[int, int]]:
-    """``warded serve rest`` in its own process; yields its pid and port."""
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-    command = [
-        sys.executable,
-        "-c",
-        "from warded.surfaces.cli import main; main()",
-        "-c",
-        str(project / "warded.yaml"),
-        "serve",
-        "rest",
-        "--port",
-        str(port),
-    ]
-    with log.open("wb") as out:
-        server = subprocess.Popen(command, stdout=out, stderr=out, cwd=project)
-    try:
-        deadline = time.monotonic() + 60
-        while True:
-            assert server.poll() is None, log.read_text()
-            assert time.monotonic() < deadline, log.read_text()
-            try:
-                status, _ = _get(port, "/healthz")
-                if status == 200:
-                    break
-            except OSError:
-                time.sleep(0.1)
-        yield server.pid, port
-    finally:
-        server.terminate()
-        try:
-            server.wait(20)
-        except subprocess.TimeoutExpired:
-            server.kill()
-            server.wait()
-
-
-def _get(port: int, path: str, headers: dict[str, str] | None = None) -> tuple[int, bytes]:
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
-    try:
-        connection.request("GET", path, headers=headers or {})
-        response = connection.getresponse()
-        return response.status, response.read()
-    finally:
-        connection.close()
-
-
-def _post(port: int, body: bytes, headers: dict[str, str]) -> tuple[int, bytes]:
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
-    try:
-        connection.request("POST", "/v1/query/sql", body=body, headers=headers)
-        response = connection.getresponse()
-        return response.status, response.read()
-    finally:
-        connection.close()
-
-
-def _status_line(sock: socket.socket) -> int:
-    data = b""
-    while b"\r\n" not in data:
-        try:
-            chunk = sock.recv(4096)
-        except ConnectionResetError:  # closed with unread bytes still in flight
-            break
-        if not chunk:
-            break
-        data += chunk
-    return int(data.split(b" ", 2)[1])
-
-
-def _send_declared(port: int, size: int) -> int:
-    """Declare a ``size``-byte body and read the answer before sending any of it: the
-    server must answer from the headers alone."""
-    with socket.create_connection(("127.0.0.1", port), timeout=30) as sock:
-        head = (
-            "POST /v1/query/sql HTTP/1.1\r\nHost: 127.0.0.1\r\n"
-            f"Content-Type: application/json\r\nContent-Length: {size}\r\n\r\n"
-        )
-        sock.sendall(head.encode())
-        return _status_line(sock)
-
-
-def _send_chunked(port: int, size: int, chunk: int = 64 * 1024) -> tuple[int, int]:
-    """Stream a chunked body until the server answers: ``(status, bytes sent)``."""
-    with socket.create_connection(("127.0.0.1", port), timeout=30) as sock:
-        head = (
-            "POST /v1/query/sql HTTP/1.1\r\nHost: 127.0.0.1\r\n"
-            "Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n"
-        )
-        sock.sendall(head.encode())
-        sent = 0
-        while sent < size:
-            readable, _, _ = select.select([sock], [], [], 0)
-            if readable:
-                break
-            try:
-                sock.sendall(f"{chunk:x}\r\n".encode() + b"x" * chunk + b"\r\n")
-            except OSError:  # the server closed the connection after answering
-                break
-            sent += chunk
-            time.sleep(0.002)
-        return _status_line(sock), sent
-
-
-def _memory(pid: int) -> dict[str, int]:
-    """Resident memory of ``pid`` in KiB: current (VmRSS) and peak (VmHWM)."""
-    fields = {}
-    for line in Path(f"/proc/{pid}/status").read_text().splitlines():
-        name, _, value = line.partition(":")
-        if name in ("VmRSS", "VmHWM"):
-            fields[name] = int(value.split()[0])
-    return fields
-
-
 @pytest.mark.skipif(not Path("/proc/self/status").exists(), reason="needs /proc")
 def test_m1_server_memory_does_not_grow_with_the_body(tmp_path: Path, demo_data: Path) -> None:
-    project = _project_copy(tmp_path)
+    project = project_copy(tmp_path)
     small = json.dumps({"sql": "SELECT 1", "source": "shop"}).encode()
     auth = {"Content-Type": "application/json", **bearer("ana")}
-    with _rest_server(project, tmp_path / "server.log") as (pid, port):
+    with serve_subprocess(project, tmp_path / "server.log", "rest") as (pid, port):
         for _ in range(3):  # warm every path a refusal takes before measuring
-            assert _post(port, small, {"Content-Type": "application/json"})[0] == 401
-            assert _post(port, small, auth)[0] == 200
-            assert _send_declared(port, (1 << 20) + 1) == 413
-            assert _send_chunked(port, 2 << 20)[0] == 413
-        before = _memory(pid)
+            assert http_post(port, small, {"Content-Type": "application/json"})[0] == 401
+            assert http_post(port, small, auth)[0] == 200
+            assert send_declared(port, (1 << 20) + 1) == 413
+            assert send_chunked(port, 2 << 20)[0] == 413
+        before = memory(pid)
         sizes = (4 << 20, 8 << 20, 16 << 20)
         for size in sizes:
-            assert _send_declared(port, size) == 413  # answered from the headers
-            status, sent = _send_chunked(port, size)
+            assert send_declared(port, size) == 413  # answered from the headers
+            status, sent = send_chunked(port, size)
             assert status == 413 and sent < 4 << 20  # it stopped reading at ~1 MiB
-        after = _memory(pid)
-        status, body = _post(port, small, auth)  # the server still serves
+        after = memory(pid)
+        status, body = http_post(port, small, auth)  # the server still serves
         assert status == 200 and json.loads(body)["rows"] == [[1]]
     # Before the fix the server parsed every body: 16 MiB raised its peak by about
     # 50 MiB. Now neither the current nor the peak resident memory grows with the body.
@@ -569,7 +404,7 @@ print(json.dumps({
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="the sandbox needs fork")
 def test_f6_the_zygote_stops_when_the_last_service_closes(tmp_path: Path, demo_data: Path) -> None:
     # A fresh process: this test session keeps its own zygote running (tests/conftest.py).
-    project = _project_copy(tmp_path)
+    project = project_copy(tmp_path)
     done = subprocess.run(
         [sys.executable, "-c", _LIFECYCLE, str(project / "warded.yaml")],
         capture_output=True,
@@ -727,7 +562,7 @@ os.kill(os.getpid(), signal.SIGKILL)
 
 @pytest.mark.skipif(not Path("/proc/self").exists(), reason="needs /proc")
 def test_f1_the_zygote_cleans_up_when_the_server_dies(tmp_path: Path, demo_data: Path) -> None:
-    project = _project_copy(tmp_path)
+    project = project_copy(tmp_path)
     server = subprocess.Popen(
         [sys.executable, "-c", _SERVER_DIES, str(project / "warded.yaml")],
         stdout=subprocess.PIPE,

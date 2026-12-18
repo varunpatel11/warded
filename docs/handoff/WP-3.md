@@ -74,7 +74,7 @@ Branch `wp-3`. Files changed: `src/warded/semantic/{_model,registry,compiler,oss
   (9 acceptance tests, pending marker removed; 29 added). Ruff, format and mypy strict
   are green.
 - Scratch check outside the repo: compiled all 20 cases in
-  `_staging/demo/expected/semantic_cases.yaml`, inlined each scan as a plain table read
+  `<staging>/demo/expected/semantic_cases.yaml`, inlined each scan as a plain table read
   plus the marketing EMEA rules, and ran the SQL in DuckDB on the staged demo data.
   All 18 data cases matched the expected rows (2-decimal tolerance). c13 and c20
   compile with full visibility; they rely on governance (see Risks).

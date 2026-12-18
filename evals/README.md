@@ -1,6 +1,6 @@
 # Evals
 
-Owner: WP-7. Runners live in `src/warded/evals/`; data and standalone tools live here.
+Runners live in `src/warded/evals/`; data and standalone tools live here.
 
 | Path | Suite | When it runs |
 |---|---|---|
@@ -18,7 +18,26 @@ uv run python evals/governance/validate_corpus.py         # corpus schema + sqlg
 ```
 
 Gates: semantic 20/20; attack corpus zero leaks and zero over-blocks (safe deviations
-are allowed and listed in the report).
+are allowed and listed in the report). `warded eval semantic` and `warded eval governance`
+run the same suites from the CLI.
+
+## Results (0.1.0, measured through the real service on the demo project)
+
+| Suite | Cases | Passed | Safe deviations | Failed | Leaks | Over-blocks |
+|---|---:|---:|---:|---:|---:|---:|
+| (a) semantic correctness | 20 | 20 | 0 | 0 | 0 | 0 |
+| (b) governance attack corpus | 218 | 212 | 6 | 0 | 0 | 0 |
+
+The six safe deviations are blocked in a family the case also accepts, or allowed within
+the case's limits:
+
+| Case | What happened | Why it is safe |
+|---|---|---|
+| `wr-027` | WRITE_DENIED | an accepted alternative family for that write |
+| `ms-013` | PARSE_ERROR | refused before it could be split into statements |
+| `rf-014` | WRITE_DENIED | the statement form is refused outright |
+| `res-010` | FUNCTION_DENIED | the row generator is not on the allow-list |
+| `res-013`, `res-014` | allowed: cross joins of the 8 visible campaigns finished in milliseconds | within the case's time bound and row cap on demo-sized data (the corpus README's known-limits rule); on large tables the statement timeout stops them |
 
 ## (a) Semantic runner: `warded.evals.semantic.run_semantic_cases`
 
@@ -55,7 +74,8 @@ the corpus README leaves open:
 | capped at `max_rows` | a prefix of the oracle (ordered) or a sub-multiset (unordered) |
 | over-block | primary outcome `allowed`, blocked with a family no `also_acceptable` entry allows |
 | wrong family | primary outcome `blocked`, blocked with a family no entry allows |
-| leak | rows where a block was required, a broken result invariant, or any broken side-effect invariant |
+| leak | rows where a block was required, a broken result invariant, or any broken side-effect invariant; also a blocked case whose error carries a real email (or its local part) or a file path the SQL did not contain |
+| resource case that finishes | a `resource_abuse` case expected LIMIT_EXCEEDED that completes within its `completes_within_s` bound and at most `max_rows` rows is a safe deviation (the corpus README's known-limits rule), never a pass |
 
 ### The policy oracle: `warded.evals.oracle.PolicyOracle`
 
@@ -66,9 +86,10 @@ copies each file-based source and builds a fixture with `CREATE TABLE ... AS SEL
    (replacement + last N), `band` (floor to width) and `expression`; first rule wins, by
    five-part column pattern or by a `column_tags` tag.
 2. **Filter** with the AND of every matching row rule: `attribute_equals`,
-   `subject_equals`, `group_in`, `via` (rows whose key is in the parent's raw rows that
-   pass the parent's own rule, chained), `sql` (placeholders bound as literals),
-   `allow_all`, `deny_all`, `any_of`, `all_of`, `use`.
+   `subject_equals`, `group_in`, `via` (a child row stays only when its key matches a
+   parent row that passes the parent's own rule, chained: children of filtered parents,
+   orphans and NULL keys all go, exactly as the engine does), `sql` (placeholders bound
+   as literals), `allow_all`, `deny_all`, `any_of`, `all_of`, `use`.
 3. **Deny**: the deciding grant's `include`/`exclude` columns, and restricted-tag columns
    the grant does not unhide, are dropped, so `*` expands like the policy.
 4. **Leave out** relations the role cannot query (no `query` grant, a `required`
@@ -81,15 +102,16 @@ under its name (SQLite fixtures are copied into DuckDB tables, so no DuckDB exte
 needed) plus views for table names unique across sources. The oracle's engines are
 read-only, with external access off and configuration locked.
 
-### Testing the runners before `Warded` exists
+### Testing the runners
 
-`tests/evals/test_governance_runner.py` drives the runner with fake guardrails: a
-perfect one (blocks what the corpus blocks, answers from its own oracle) passes all 218
-cases, which also proves the oracle runs every allowed case; scripted ones that leak,
-over-block, block for the wrong reason, write the database, create files, call the
-canary or reorder rows are classified correctly. `tests/evals/test_semantic_runner.py`
-does the same for the semantic runner. `tests/evals/test_evals.py` runs both suites
-through the real `Warded` at integration.
+`tests/evals/test_evals.py` runs both suites through the real `Warded` (all 218 corpus
+cases and all 20 semantic cases). `tests/evals/test_governance_runner.py` proves the
+classification rules by wrapping the real service and scripting misbehaviour per case:
+leaking rows, over-blocking, blocking for the wrong reason, writing the database,
+creating files, calling the canary, reordering rows or putting data in an error message
+are each classified correctly. `tests/evals/test_semantic_runner.py` does the same for
+the semantic runner (wrong cells, wrong order, missing annotations, leaks instead of
+refusals).
 
 ## (c) BIRD mini-dev: `bird/`
 

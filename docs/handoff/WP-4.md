@@ -23,7 +23,7 @@ Nothing is left as `NotImplementedError`.
   `tests/policy/test_corpus_oracle.py` (68 corpus cases inline, plus every `mask`, `deny`
   and `rf` case of the corpus file when it is present).
 - Full suite: `174 passed, 25 skipped, 86 xfailed`.
-  With `WARDED_ATTACK_CORPUS=~/personal/_staging/attacks/attacks.yaml`: `tests/policy`
+  With `WARDED_ATTACK_CORPUS=<staging>/attacks/attacks.yaml`: `tests/policy`
   gives `172 passed` (all 68 corpus file cases match the policy oracle).
 - Gates green: `ruff check`, `ruff format --check`, `mypy` (strict), `pytest -q`.
 

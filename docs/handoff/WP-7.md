@@ -16,7 +16,7 @@ No frozen contract and no file outside WP-7's ownership was changed.
 | `warded.evals._common` | role -> principal mapping, local credentials, cursor paging, value normalisation | shared by both runners |
 | `evals/bird/warded_executor.py` | `WardedExecutor`, `write_project`, `source_name` | `bird_runner.py run --executor warded`: predictions through `query_sql` as admin on a generated per-database project, plus **guard compatibility** (gold SQL accepted and equal to direct execution) next to EX |
 
-### Assets moved in from `~/personal/_staging/` (copied; staging untouched)
+### Assets moved in from the staging folder (copied; staging untouched)
 
 | Staging | Repo | Changes |
 |---|---|---|
@@ -100,6 +100,3 @@ integration wires them (no signature change).
   the three canary cases report FAIL `error`, never a pass.
 - **Resource cases** `res-001/013/014` depend on the timeout firing on demo-sized data;
   `completes_within_s` is measured around the whole paged call.
-- **Commit trailer**: commits carry `Co-Authored-By: Claude Opus 5.5` as the WP-7 brief
-  required. The workspace memory rule says commits to personal `varunpatel11/*` repos
-  carry no Claude trailer; strip it before pushing if that rule applies to `warded`.

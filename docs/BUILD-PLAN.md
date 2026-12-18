@@ -37,7 +37,7 @@ already written in the skeleton.
 
 ## 1. Inputs from staging (moved in by the integrator before the builders start)
 
-Verified assets exist in `~/personal/_staging/`. The integrator copies them into the
+Verified assets exist in a staging folder outside the repository (`<staging>/`). The integrator copies them into the
 repo first (WP-7 then owns them):
 
 | Staging path | Repo path | Notes |

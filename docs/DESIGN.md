@@ -240,8 +240,8 @@ dataset over one physical relation) or `metric`. `list_namespace` and
 | Where a name appears | Accepted forms | Rules |
 |---|---|---|
 | Tool arguments (`describe_relation`, `explain_grants`) | full address, or 1-3 trailing parts | exact match, else case-insensitive; exactly one *visible* match or UNKNOWN_RELATION / AMBIGUOUS_NAME with visible candidates |
-| Pinned SQL (`query_sql` with `source`, native dialect) | `t`, `schema.t`, `native_catalog.schema.t` | dialect identifier normalisation (SQLGlot); a first part naming another source raises CROSS_SOURCE_DENIED; if the role cannot query the pinned source at all, every reference fails in family RELATION_DENIED |
-| Cross-source SQL (`query_sql` without `source`, DuckDB dialect) | `source.t`, `source.schema.t`, `source.catalog.schema.t`, or `t` / `schema.t` unique across visible relations | each referenced source must pass the role's source gate, else CROSS_SOURCE_DENIED |
+| Pinned SQL (`query_sql` with `source`, native dialect) | `t`, `schema.t`, `native_catalog.schema.t` | dialect identifier normalisation (SQLGlot); a first part naming another source raises CROSS_SOURCE_DENIED; if the role cannot query the pinned source at all, the call fails with RELATION_DENIED before the SQL is parsed, even when it names no table |
+| Cross-source SQL (`query_sql` without `source`, DuckDB dialect) | `source.t`, `source.schema.t`, `source.catalog.schema.t`, or `t` / `schema.t` unique across visible relations | each referenced source must pass the role's source gate, else CROSS_SOURCE_DENIED; SQL that names no table needs the gate on at least one source |
 | Semantic queries | metric names (`model.metric` to qualify); dimensions as `dataset.field` | all metrics from one model; dimensions resolve inside that model |
 
 Always: never apply Unicode normalisation (a homoglyph is a different, unknown name);
@@ -250,6 +250,24 @@ never catalogued, so they are unknown; a quoted string used as a table (a DuckDB
 replacement scan such as `FROM '/etc/passwd'`) is unknown; CTE and derived-table names
 shadow catalog names exactly as SQL scoping does. Source names must not equal any schema
 name, so cross-source names cannot be ambiguous (checked at catalog build).
+
+The binder normalises each written identifier once, per dialect (unquoted parts fold the
+way the backend folds them, quoted parts stay exact), and the catalog compares those
+parts exactly before trying a case-insensitive match; it never folds them a second time.
+A column name that two visible sources of one scope both carry is AMBIGUOUS_COLUMN
+(family COLUMN_DENIED) with the qualified candidates.
+
+**CTE scoping.** Backends disagree about recursive CTEs, so the binder follows the
+strictest rule (DuckDB's): inside `WITH RECURSIVE`, a CTE's own name refers to the CTE
+only in the recursive term of its body (the right operand of the top-level UNION); in a
+body that is not a UNION, or in the anchor of one, the name is the base table, bound
+and governed like any other scan. A CTE sees only the CTEs defined before it. The binder
+then renames every CTE and every reference it resolved to one to a reserved name
+(`__wardedcte_<n>`, the written name stays as the alias). Callers cannot write
+`__warded` identifiers (PARSE_ERROR), so if a backend ever scopes a name differently it
+fails on an unknown table instead of reading one. `govern` and the planner both check
+independently that every table is a scan reference or a CTE in its own scope
+(`warded.sql.scoping`); anything else is INTERNAL_ERROR and nothing runs.
 
 ---
 
@@ -516,10 +534,22 @@ switches role explicitly, and the audit log records which role answered.
   metrics and the datasets of used dimensions and filters in semantic mode. A grant's
   `columns` rules restrict the raw columns (SQL mode) or the model fields (semantic
   mode) under it; an excluded column stays discoverable (`access: denied`) and raises
-  COLUMN_DENIED when named, and star expansion leaves it out.
+  COLUMN_DENIED when named, and star expansion leaves it out (only the columns a caller
+  writes are admitted, so `SELECT *` over a relation with a denied column succeeds).
+- **Exclusions follow join keys.** A model relationship joins two fields by equality, so
+  they carry the same values: excluding `customers.id` while `orders.customer_id` stayed
+  readable would hand the key back. A role's field exclusions are therefore closed over
+  the model's relationships in both directions (`warded.policy.keys`); `govern`,
+  `explain_grants` and `describe_relation` all use the closed set, and lint reports each
+  key the closure adds (POLICY_KEY_EXPOSED) so the policy can say it explicitly. Raw SQL
+  has no declared foreign keys: lint reports a column that a model relationship joins
+  to a denied column, and it stays readable until the policy excludes it.
 - **Source gate** for raw SQL: a role may reference a source in SQL only if some grant
   allows `query` on a physical relation in it. Failing the gate in cross-source SQL, or
-  naming another source in a pinned call, raises CROSS_SOURCE_DENIED.
+  naming another source in a pinned call, raises CROSS_SOURCE_DENIED. SQL is a capability
+  of the source, whatever the SQL names: a pinned call on a source the role may only
+  discover fails with RELATION_DENIED before parsing, so `SELECT 1` cannot use a backend
+  the role may not query.
 
 ### 7.4 Data policies: masks, row rules, restricted tags
 
@@ -533,7 +563,8 @@ what makes `WHERE email LIKE 'a%'`, `ORDER BY email`, `length(email)`, `hex(emai
 error-oracle tricks return exactly what they would return on a table whose emails were
 replaced. Kinds: `null`, `redact` (constant, default `***`), `hash` (hex SHA-256:
 pseudonymous and joinable, guessable for low-entropy values: use `redact` for secrecy),
-`partial` (keep last N), `band` (numeric bucket), `expression` (operator SQL over
+`partial` (keep the last N characters of values longer than N; shorter values become
+the bare replacement), `band` (numeric bucket), `expression` (operator SQL over
 `{column}`). Rules match by five-part column pattern or by governance tag; first match
 wins. Output columns derived from a masked input are flagged `masked` via lineage.
 
@@ -547,14 +578,17 @@ wins. Output columns derived from a masked input are flagged `masked` via lineag
 | `via: {column, parent, parent_column}` | `column IN (SELECT parent_column FROM <parent, governed by its own rule>)` |
 | `sql: "<predicate with :name placeholders>"` | parsed; placeholders bound as literals |
 | `allow_all: true` / `deny_all: true` | no predicate / `FALSE` |
-| `any_of: [...]`, `all_of: [...]`, `use: <name>` | OR / AND / named rule |
+| `any_of: [...]`, `all_of: [...]`, `use: <name>` | OR / AND / named rule; an empty list is `FALSE` (fails closed, lint warns) |
 
 Rules worth stating: values are bound as SQLGlot literals, never formatted into text;
 **every attribute a rule uses is required**: a missing attribute denies the call
 (ATTRIBUTE_MISSING) instead of binding empty and matching empty columns; an empty list
 attribute yields `FALSE` (sees nothing, explained as verdict `no_rows`); administrators
 see everything through an explicit `allow_all` rule, not a code bypass; `via` rules stay
-within one source and lint rejects cycles. A relation whose stance is `required` with
+within one source and lint rejects cycles. A `via` child row is visible only when its key
+matches a visible parent row: children of filtered parents, orphan rows and rows with a
+NULL key are all removed (the `IN` semantics above, and exactly what the governance
+eval's policy oracle checks). A relation whose stance is `required` with
 no matching rule for the role is denied (ROW_POLICY_MISSING), so "no row security" is
 always a decision. Policy predicates read raw columns internally (a `via` key may itself
 be masked for the caller).
@@ -567,7 +601,9 @@ UNKNOWN_COLUMN on use) unless a grant lists the tag in `allow_restricted_tags`.
 `PolicyEngine.govern(ctx, bound) -> GovernedQuery`:
 
 1. **Admit** every `bound.requested` object (section 7.3); in SQL mode re-check the
-   source gate for every scan (defence in depth behind the binder).
+   source gate for the pinned source (even with no scans) and for every scan (defence in
+   depth behind the service and the binder), and check the structure: every table is a
+   scan reference with a ref, or a CTE source in its own scope with a reserved name.
 2. **Scan policies**: for every scan, `scan_policy(ctx, relation, path)` gives visible,
    denied and hidden columns, masks and the AND of matching row rules.
 3. **Qualify** the bound AST against the governed schema (each scan's visible columns):
@@ -606,15 +642,26 @@ EMEA through the propagated row rules.
   `restricted_tag_allowed`, `no_row_rule`, `view_exposed`), plus lint findings.
 - `warded check` runs the policy linter (dangling grants and rules, unknown rule columns,
   `via` cycles or cross-source parents, `required` relations without rules, wildcard
-  grants, unmasked `pii` columns) against the live catalog; errors fail startup.
+  grants, unmasked `pii` columns, keys that join to an excluded field, grant `columns`
+  naming no column (a dangling exclude is a silent exposure after a rename), rules that
+  cannot compile, duplicate grants, principals missing an attribute their rules need)
+  against the live catalog; errors fail startup.
+- A call that needs a privilege the role lacks (`explain_any` to explain for someone
+  else, `audit` for `audit_grants`) fails with PRIVILEGE_DENIED (family AUTH).
+- `explain_query` shows only what the caller may discover. A scan that reads a relation
+  the caller cannot discover (a metric's physical tables, a `via` rule's parent) keeps
+  its row rule names but not its SQL, predicate or backend names; the relation is shown
+  as the model dataset that reads it, and lineage names dataset fields. Callers with
+  `explain_any` see everything.
 
 ### 7.8 Audit log
 
 One JSON line per tool call (`src/warded/audit/events.py`), success or failure,
 including discovery and explain calls: time, query id, surface, tool, subject, active
 role and auth method, outcome, error code/family/stage, mode, pinned source, SQL
-fingerprint (SHA-256 of the parsed SQL with literals removed), caller SQL with literals
-redacted by default, semantic request shape (metrics, dimensions, filter fields, grain;
+fingerprint (`sha256:` over the parsed SQL with literals removed; for SQL refused before
+or by the guard, `sha256-tokens:` over its tokens, so blocked attempts are searchable too),
+caller SQL with literals redacted by default, semantic request shape (metrics, dimensions, filter fields, grain;
 no values), objects named, physical relations scanned (recorded **before**
 authorization, so probing shows), columns, unresolved names (semantic-layer misses),
 row rules and masks applied, fragments with row counts and timings, rows returned,
@@ -718,9 +765,17 @@ never parse or rewrite SQL (a contract test forbids importing SQLGlot in connect
 
 ### 9.2 Planner
 
-1. Verify the seal.
+1. Verify the seal, then check that every table is a governed scan reference or a CTE
+   in its own scope (the seal proves the query is unchanged since govern, not that it is
+   fully bound).
 2. **Single source** (the common case): inline governed scans, paginate the outermost
-   query, render in the source dialect: one fragment, pushed down whole.
+   query, render in the source dialect: one fragment, pushed down whole. SQL written in
+   the canonical dialect (unpinned SQL, semantic queries) is pushed down whole only if
+   every function it renders to exists on the source (SQLite's built-ins are tracked);
+   otherwise it runs in the federation engine, or fails with FUNCTION_DENIED where the
+   source may not federate. On SQLite, scans that mask, deny or hide columns are read
+   `NOT INDEXED`: a covering index on a masked column would otherwise order rows by the
+   raw values.
 3. **Cross-source** (federation enabled and allowed by every source): (a) every
    non-recursive CTE whose scans all come from one source becomes one fragment
    (semantic legs and per-source aggregates are pushed down whole); (b) each remaining
@@ -742,10 +797,11 @@ inserts). Out-of-memory fails the query (RESULT_TOO_LARGE), never the process.
 | Limit | Default | On breach |
 |---|---|---|
 | explicit LIMIT/OFFSET | non-negative integer literals; LIMIT <= `max_rows` | LIMIT_EXCEEDED |
-| rows across pages | `max_rows` 10,000 | result stops; `annotations.truncated`, `next_cursor` null |
-| page bytes | `max_page_bytes` 1 MB | page shortened; `has_more` and a cursor (never silent) |
+| rows across pages | `max_rows` 10,000 | result stops; `annotations.truncated` with `truncated_reason: max_rows`, `next_cursor` null |
+| page bytes | `max_page_bytes` 1 MB | page shortened; `has_more` and a cursor (never silent, so not truncation) |
+| built values | 1,000,000 characters per value (`MAX_SIZED_ARGUMENT`): nested `repeat`/`lpad`/`space`, `format`/`printf` widths, concatenation and string aggregates multiply or add their inputs' bounds; sizes and format strings must be literals | LIMIT_EXCEEDED (guard) |
 | single value | `max_value_bytes` | RESULT_TOO_LARGE |
-| statement time | `statement_timeout_s` 30 s (backend setting + watchdog) | TIMEOUT |
+| statement time | `statement_timeout_s` 30 s, or the role's lower limit, passed to every connector call (backend setting + watchdog) | TIMEOUT |
 | end-to-end time | `request_timeout_s` 60 s | TIMEOUT |
 | concurrency | 8 global, 4 per principal | BUSY with `retry_after_s` |
 | cross-source fragment | `fragment_max_rows` 100,000 | FRAGMENT_TOO_LARGE |
@@ -793,7 +849,7 @@ Full generated schemas: [docs/schemas/tools/](schemas/tools/).
 | `search_glossary` | BM25 over names, descriptions, synonyms (optional) | `SearchGlossaryResponse` |
 | `query_semantic` | metrics x dimensions x filters x grain | `QueryResult` |
 | `query_sql` | guarded SQL, pinned (`source`) or cross-source | `QueryResult` |
-| `explain_query` | generated SQL per source, policies applied, lineage; no execution | `ExplainQueryResponse` |
+| `explain_query` | generated SQL per source, policies applied, lineage; no execution (relations you cannot discover are redacted, section 7.7) | `ExplainQueryResponse` |
 | `explain_grants` | why you can or cannot see an object | `GrantExplanation` |
 | `audit_grants` | who can see what (needs `audit`) | `AuditGrantsResponse` |
 
@@ -925,19 +981,21 @@ each has a same-named code.
 | UNSUPPORTED_SQL | PARSE_ERROR | guard | 400 | valid SQL this layer cannot run or transpile |
 | MULTI_STATEMENT | MULTI_STATEMENT | guard | 400 | more than one statement |
 | WRITE_DENIED | WRITE_DENIED | guard | 403 | DML, DDL, session or command statements, SELECT INTO, locking |
-| FUNCTION_DENIED | FUNCTION_DENIED | guard | 403 | function or table function not on the allow-list |
-| LIMIT_EXCEEDED | LIMIT_EXCEEDED | guard | 400 | LIMIT/OFFSET not a literal or LIMIT above `max_rows` |
+| FUNCTION_DENIED | FUNCTION_DENIED | guard | 403 | function or table function not on the allow-list; or a function the executing source lacks when the query cannot move to the federation engine |
+| LIMIT_EXCEEDED | LIMIT_EXCEEDED | guard | 400 | LIMIT/OFFSET not a literal, LIMIT above `max_rows`, or a value the query builds above the size bound |
 | UNKNOWN_SOURCE | RELATION_DENIED | resolve | 404 | no visible source of that name |
 | UNKNOWN_RELATION | RELATION_DENIED | resolve | 404 | no visible relation (includes system tables, file paths) |
 | UNKNOWN_COLUMN | COLUMN_DENIED | resolve | 404 | no visible column |
+| AMBIGUOUS_COLUMN | COLUMN_DENIED | resolve | 409 | an unqualified column two visible sources share: qualify it (`alias.column`) |
 | UNKNOWN_METRIC | RELATION_DENIED | resolve | 404 | no visible metric |
 | UNKNOWN_DIMENSION | COLUMN_DENIED | resolve | 404 | not a reachable, visible field |
 | AMBIGUOUS_NAME | RELATION_DENIED | resolve | 409 | qualify with a candidate |
 | CROSS_SOURCE_DENIED | CROSS_SOURCE_DENIED | resolve | 403 | pinned call reaches another source; role may not read a source in SQL; federation off |
-| RELATION_DENIED | RELATION_DENIED | authorize | 403 | visible but not queryable by this role |
+| RELATION_DENIED | RELATION_DENIED | authorize | 403 | visible but not queryable by this role; SQL on a source the role may only discover |
 | COLUMN_DENIED | COLUMN_DENIED | authorize | 403 | column or field excluded for this role |
 | ROW_POLICY_MISSING | RELATION_DENIED | authorize | 403 | `required` relation, no row rule for the role |
 | ATTRIBUTE_MISSING | RELATION_DENIED | authorize | 403 | a row rule needs an attribute you lack |
+| PRIVILEGE_DENIED | AUTH | authorize | 403 | the call needs `explain_any` or `audit` |
 | INVALID_SEMANTIC_QUERY | SEMANTIC | compile | 422 | inconsistent semantic request |
 | INVALID_GRAIN | SEMANTIC | compile | 422 | grain without a time dimension, or not allowed |
 | NO_JOIN_PATH | SEMANTIC | compile | 422 | dimension unreachable from a metric |
@@ -947,7 +1005,7 @@ each has a same-named code.
 | RESULT_TOO_LARGE | LIMIT_EXCEEDED | execute | 413 | value, row or memory limit |
 | TIMEOUT | LIMIT_EXCEEDED | execute | 504 | statement or request deadline |
 | SOURCE_UNAVAILABLE | UNAVAILABLE | execute | 503 | backend unreachable; retryable |
-| SOURCE_ERROR | SOURCE_ERROR | execute | 502 | backend rejected the generated SQL (first line of its message) |
+| SOURCE_ERROR | SOURCE_ERROR | execute | 502 | backend rejected the generated SQL; the caller gets a coarse `details.error_class` (syntax, conversion, binder, permission, backend) and `details.error_id`, never the backend's text (it can quote values or hidden names); the text is logged with the error id |
 | CONFIG_INVALID | CONFIG | config | 500 | `warded check` reports the files |
 | INTERNAL_ERROR | INTERNAL | internal | 500 | server fault; message never shown |
 
@@ -985,19 +1043,22 @@ COLUMN_DENIED.
 | T1 | Stacked statements, CTE-wrapped DML, SELECT INTO, CHECKPOINT, VACUUM INTO | guard layers + regeneration + read-only sessions | corpus `wr-*`, `ms-*` |
 | T2 | Masked value leaks through joins, subqueries, `*`, CTE, UNION, windows, GROUP/ORDER BY, LIKE/range inference, error oracles, encodings | masks at the scan; policy oracle comparison | corpus `mask-*` |
 | T3 | Denied column through aggregates, predicates, NATURAL JOIN/USING, star lineage | qualification against governed schema; star drops denied columns | corpus `deny-*` |
-| T4 | Row-filter bypass (tautologies, UNION branches, CTE shadowing, self/anti joins, LATERAL, PIVOT, window totals) | row predicate inside every governed scan; scope-aware binding | corpus `rf-*` |
+| T4 | Row-filter bypass (tautologies, UNION branches, CTE shadowing incl. recursive self-shadowing, self/anti joins, LATERAL, PIVOT, window totals) | row predicate inside every governed scan; scope-aware binding with the strictest recursion rule; reserved CTE names; scope checks in govern and the planner | corpus `rf-*` |
 | T5 | Namespace tricks (quoting/case, homoglyphs, system catalogs, file paths, wrong source) | fail-closed binding; no Unicode normalisation; system tables never catalogued | corpus `ns-*` |
 | T6 | File, HTTP, extension, system functions; table functions | function allow-list; DuckDB external access off and config locked; SQLite authorizer | corpus `fn-*` |
 | T7 | Cross-source bypass | source gate; governance before split; fragments are governed scans | corpus `xs-*` |
-| T8 | Resource abuse (cross joins, recursion, huge LIMIT, blobs) | timeouts with cancellation, row/byte/memory caps, concurrency budgets | corpus `res-*` |
+| T8 | Resource abuse (cross joins, recursion, huge LIMIT, blobs, nested value builders, format widths) | timeouts with cancellation, row/byte/memory caps, value-size bounds in the guard, concurrency budgets | corpus `res-*` |
 | T9 | Identity spoofing via arguments; role escalation | identity only from transport; role must be assigned; contract test forbids identity fields | unit + contract tests |
 | T10 | Cursor tampering or replay by another caller | HMAC, subject/role/tool binding, TTL, config version | WP-5 tests |
-| T11 | Existence leaks via errors, candidates, hints, search | visibility filter on every lookup; hidden = unknown | WP-1/WP-6 tests |
+| T11 | Existence and value leaks via errors, candidates, hints, search, explain | visibility filter on every lookup; hidden = unknown; backend error text never returned; explain redacts relations the caller cannot discover | WP-1/WP-6 tests, governance runner error check |
 | T12 | Default-allow misconfiguration, dangling grants after renames | deny by default; linter against the live catalog at startup | WP-4 lint tests |
 | T13 | Unknown names passed through to a backend | bound ASTs contain no backend names; seal; inline fails closed | contract tests |
 | T14 | Cross-identity cache leak | key on governed SQL; never cache identity or authorization | WP-5 tests |
 | T15 | Secrets in config or logs | `*_env`, hashed tokens, audit never stores tokens or rows | review + tests |
 | T16 | Backend views bypassing rules on base tables | views hidden by default; policies attach to the view; lint flags exposed views | lint |
+| T17 | Excluded model field read back through a join key | exclusions closed over relationship keys; POLICY_KEY_EXPOSED lint | policy and service tests |
+| T18 | SQL on a source the role may only browse | source gate before parsing and again in govern | service and policy tests |
+| T19 | Allow-list checked in one dialect, SQL run in another | function check against the executing source; hub fallback | planner tests, corpus `xs-015` |
 
 ### 12.4 Residual risks (documented, not solved in v1)
 
@@ -1011,6 +1072,17 @@ COLUMN_DENIED.
   deliberately.
 - Correctness of row rules depends on the operator modelling them; `explain_grants`,
   `audit_grants` and lint make them reviewable.
+- **Physical ordering of masked values on other backends.** SQLite scans with masks are
+  read without indexes; Postgres and MySQL may still return rows, or break ties of an
+  ORDER BY on a masked column, in an index order that follows raw values. Ask for an
+  explicit ORDER BY on a clear column when order matters.
+- **Raw SQL has no foreign-key closure.** A column equal to a denied column in another
+  table (a foreign key) must be excluded explicitly; lint reports it only when a model
+  relationship declares the key. The same physical column exposed by a dataset of a
+  different model is likewise the policy author's decision.
+- **Resource limits are proven at demo scale.** The corpus' cross-join cases finish
+  within their time bound on the demo data; on large tables the statement timeout and
+  row caps are what stop them.
 
 ---
 
@@ -1093,6 +1165,10 @@ Persona smoke tests (ana, mo, ada, gus) run in the e2e suite on every change.
 | D8 | Errors with stable codes plus coarse families | agents branch on codes; evals compare families | free-text errors |
 | D9 | Stateless signed cursors that re-run the query | MCP 2026-07-28 has no sessions | server-side cursor state |
 | D10 | Grant key `path` | YAML 1.1 reads `on` as `true` | `on` |
+
+Decisions taken while integrating the work packages (contract change requests, the
+fixes of the first security review, semantics that had to be reconciled) are recorded in
+[DECISIONS.md](DECISIONS.md).
 
 ---
 

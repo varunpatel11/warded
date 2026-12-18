@@ -7,7 +7,7 @@ packages).
 
 The embedded-connector tests need the demo databases. The repo does not have
 `demo/generate.py` yet (WP-7), so I copied the generated `shop.sqlite` and
-`marketing.duckdb` from `_staging/demo/data/` into `demo/data/` (gitignored) to run them.
+`marketing.duckdb` from `<staging>/demo/data/` into `demo/data/` (gitignored) to run them.
 Without the files, the `demo_data` fixture skips those tests.
 
 ## Built

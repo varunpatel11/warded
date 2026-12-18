@@ -1,7 +1,8 @@
 """WP-4 acceptance: grants, row rules, masks and the single enforcement point.
 
-Uses the fake demo catalog so it does not wait for WP-1; ``govern`` needs WP-2's
-``qualify_columns`` and ``column_lineage`` (shim them in this folder until WP-2 lands).
+Uses the demo catalog fixture (``support.demo_catalog``, identical to the catalog WP-1
+builds from the demo databases); ``govern`` runs WP-2's real ``qualify_columns`` and
+``column_lineage``.
 """
 
 from __future__ import annotations

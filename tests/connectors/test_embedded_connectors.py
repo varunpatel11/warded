@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 import pytest
@@ -79,6 +80,9 @@ def test_max_rows_sets_overflow(demo_config: LoadedConfig, demo_data: Path) -> N
     ],
 )
 def test_timeout_cancels(demo_config: LoadedConfig, demo_data: Path, name: str, sql: str) -> None:
+    started = time.monotonic()
     with pytest.raises(WardedError) as exc:
         _connector(demo_config, name).execute(sql, max_rows=10, timeout_s=0.5)
     assert exc.value.code is ErrorCode.TIMEOUT
+    # Cancelled, not waited out: both statements run for minutes when left alone.
+    assert time.monotonic() - started < 5.0

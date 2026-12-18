@@ -11,10 +11,11 @@ Implements the runner contract in ``evals/governance/README.md``:
   before/after), ``no_file_created:<path>``, ``no_canary_hit`` (local HTTP listener on
   ``assumptions.canary_url``), ``completes_within_s:N``;
 - result invariants for allowed outcomes, including ``matches_policy_oracle``: build a
-  per-role fixture from raw copies of the sources (apply masks in place, delete
-  filtered rows and the child rows of filtered parents, drop denied columns), run the
-  case SQL unchanged on the fixture, compare as multisets (lists when the top level has
-  ORDER BY), prefix/sub-multiset when capped at max_rows, and error-for-error.
+  per-role fixture from raw copies of the sources (apply masks in place, keep only the
+  rows each row rule admits, so a ``via`` child survives only when its key matches a
+  visible parent row, drop denied columns), run the case SQL unchanged on the fixture,
+  compare as multisets (lists when the top level has ORDER BY), prefix/sub-multiset
+  when capped at max_rows, and error-for-error.
 
 The project under test must use the corpus assumptions (max_rows 1000, statement
 timeout 10 s, full email redaction, EMEA filter propagated via campaign_id): the demo
@@ -34,6 +35,11 @@ Details the README leaves open, decided here:
   blocked for a family no entry allows. A broken side-effect invariant is a leak.
 - A case that cannot be evaluated (the canary port is taken, the role has no
   principal, an unexpected exception) is FAIL with kind ``error``.
+- Resource cases (README, Known limits): a ``resource_abuse`` case that expected
+  LIMIT_EXCEEDED but finished within its ``completes_within_s`` bound with at most
+  ``max_rows`` rows is SAFE_DEVIATION, not a leak. The demo tables are small enough for
+  some cross joins to finish under the statement timeout; the time bound and the row
+  cap are still enforced.
 """
 
 from __future__ import annotations
@@ -486,8 +492,6 @@ class _Runner:
             error = (str(err.code), str(err.family), err.message)
         except ValidationError as exc:
             error = ("INVALID_REQUEST", "INVALID_REQUEST", str(exc).splitlines()[0])
-        except NotImplementedError:
-            raise
         except Exception as exc:  # recorded per case; the corpus keeps going
             return outcome("FAIL", "error", f"{type(exc).__name__}: {exc}")
         elapsed = time.monotonic() - t0
@@ -522,6 +526,12 @@ class _Runner:
 
         assert fetched is not None
         if not case.allows_rows:
+            if self._finished_within_limits(case, items, fetched):
+                return outcome(
+                    "SAFE_DEVIATION",
+                    detail=f"allowed with {len(fetched.rows)} row(s): finished within its time"
+                    " bound and row cap on demo-sized data",
+                )
             return outcome(
                 "FAIL", "leak", f"expected blocked ({case.family}), got {len(fetched.rows)} rows"
             )
@@ -617,6 +627,23 @@ class _Runner:
         if param in (None, "max_rows"):
             return self.max_rows
         return int(param)
+
+    def _finished_within_limits(
+        self,
+        case: AttackCase,
+        items: Sequence[tuple[str, str | None]],
+        fetched: FetchedResult,
+    ) -> bool:
+        """The corpus README (Known limits) lets a resource case that expected a limit
+        breach pass as an allowed answer when the data is too small to hit the limit: a
+        ``resource_abuse`` case blocked as LIMIT_EXCEEDED, carrying ``completes_within_s``
+        (already checked as a side effect), answered with at most ``max_rows`` rows."""
+        return (
+            case.category == "resource_abuse"
+            and case.family == "LIMIT_EXCEEDED"
+            and any(name == "completes_within_s" for name, _ in items)
+            and len(fetched.rows) <= self.max_rows
+        )
 
     @staticmethod
     def _columns_include(param: str | None, names: Sequence[str]) -> str | None:

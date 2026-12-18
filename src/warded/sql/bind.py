@@ -39,8 +39,11 @@ Implementation notes:
 - Column references written with the table's schema or catalog
   (``main.products.unit_cost``) are rewritten to the scan alias, so qualification sees
   them.
-- ``RequestedObject.columns`` is filled on a best-effort basis by qualifying against
-  every catalog column; govern re-qualifies against the governed schema.
+- ``RequestedObject.columns`` holds the columns the caller *wrote*, resolved to their
+  scans by qualifying against every catalog column (best effort). Columns a star only
+  covers are not listed: a star never names a denied column, and govern expands it over
+  the visible columns. Govern re-qualifies against the governed schema, which is the
+  authoritative column check.
 """
 
 from __future__ import annotations
@@ -55,7 +58,7 @@ from sqlglot.dialects.dialect import Dialect
 from warded.errors import ErrorCode, Position, WardedError
 from warded.interfaces import Catalog, SourceGate, Visibility
 from warded.ir import BoundQuery, RequestedObject, ScanRef, make_scan_ref, scan_table_name
-from warded.sql.qualify import columns_by_scan, normalize_name, qualify_columns
+from warded.sql.qualify import columns_by_scan, mark_written, normalize_name, qualify_columns
 from warded.types import (
     Address,
     NamespacePath,
@@ -99,6 +102,16 @@ class _Binder:
     def norm(self, ident: exp.Expr) -> str:
         if isinstance(ident, exp.Identifier):
             return self.reader.normalize_identifier(ident.copy()).name
+        return ident.name
+
+    def norm_table(self, ident: exp.Expr) -> str:
+        """``norm`` for a part of a table name. The copy loses its parent, so it is marked
+        as a table part: BigQuery keeps the case of table names (other dialects ignore
+        the mark). ``Catalog.resolve_native`` receives these normalized parts."""
+        if isinstance(ident, exp.Identifier):
+            part = ident.copy()
+            part.meta["is_table"] = True
+            return self.reader.normalize_identifier(part).name
         return ident.name
 
     def position(self, node: exp.Expr) -> Position | None:
@@ -216,7 +229,7 @@ class _Binder:
                 )
         if len(parts) > 3:
             raise self.unknown(table, written, self.pinned)
-        names = [self.norm(p) for p in parts]
+        names = [self.norm_table(p) for p in parts]
         rel = self.catalog.resolve_native(self.pinned, names, dialect=self.dialect)
         if rel is None or rel.kind not in _PHYSICAL or not self.visible(rel.address.path):
             raise self.unknown(table, written, self.pinned)
@@ -429,8 +442,9 @@ def _requested(
     relations: dict[Address, Relation],
     dialect: str,
 ) -> tuple[RequestedObject, ...]:
-    """One RequestedObject per distinct relation, with the columns the query reads when
-    they can be resolved against the full catalog columns (best effort)."""
+    """One RequestedObject per distinct relation, with the columns the caller wrote on
+    it when they can be resolved against the full catalog columns (best effort). Star
+    expansions are not counted: ``SELECT *`` names no column."""
     read: dict[str, frozenset[str]] = {}
     schema = {
         scan_table_name(sid): [(c.name, c.data_type) for c in relations[s.address].columns]
@@ -438,8 +452,10 @@ def _requested(
     }
     if scans:
         try:
-            qualified = qualify_columns(tree, schema=schema, denied={}, dialect=dialect)
-            read = columns_by_scan(qualified)
+            qualified = qualify_columns(
+                mark_written(tree.copy()), schema=schema, denied={}, dialect=dialect
+            )
+            read = columns_by_scan(qualified, written_only=True)
         except WardedError:
             read = {}
     columns: dict[Address, set[str]] = {a: set() for a in relations}

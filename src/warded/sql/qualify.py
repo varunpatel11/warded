@@ -42,9 +42,11 @@ from warded.ir import SCAN_TABLE_PREFIX
 from warded.types import DataType
 
 __all__ = [
+    "WRITTEN_META",
     "GovernedSchema",
     "columns_by_scan",
     "mapping_schema",
+    "mark_written",
     "normalize_name",
     "qualify_columns",
     "sqlglot_type",
@@ -52,6 +54,9 @@ __all__ = [
 
 GovernedSchema = Mapping[str, Sequence[tuple[str, DataType]]]
 """Scan table name -> ordered (column name, type) pairs the role may read."""
+
+WRITTEN_META = "warded_written"
+"""Node metadata key marking a column the caller wrote (see ``mark_written``)."""
 
 _SQLGLOT_TYPES: Mapping[DataType, str] = {
     DataType.STRING: "TEXT",
@@ -198,12 +203,30 @@ def qualify_columns(
     return qualified
 
 
-def columns_by_scan(qualified: exp.Expr) -> dict[str, frozenset[str]]:
-    """Scan id -> columns the qualified query reads from that scan (any clause)."""
+def mark_written(tree: exp.Expr) -> exp.Expr:
+    """Tag every column node of ``tree`` as written by the caller (in place).
+
+    Qualification keeps node metadata, while the columns a star expands to are new
+    nodes, so ``columns_by_scan(..., written_only=True)`` can tell a column the caller
+    named from one a ``*`` merely covers."""
+    for column in tree.find_all(exp.Column):
+        column.meta[WRITTEN_META] = True
+    return tree
+
+
+def columns_by_scan(
+    qualified: exp.Expr, *, written_only: bool = False
+) -> dict[str, frozenset[str]]:
+    """Scan id -> columns the qualified query reads from that scan (any clause).
+
+    With ``written_only``, only columns tagged by ``mark_written`` before qualification
+    count: star expansions are left out."""
     out: dict[str, set[str]] = {}
     for scope in traverse_scope(qualified):
         for column in _columns(scope):
             if not column.table:
+                continue
+            if written_only and not column.meta.get(WRITTEN_META):
                 continue
             source = _source_for(scope, column.table)
             if _is_scan(source):

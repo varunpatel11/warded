@@ -6,21 +6,21 @@ Resolution rules (docs/DESIGN.md section 5.3):
   relation the caller may discover. Exact match first; if none, case-insensitive.
   Exactly one match wins; otherwise UNKNOWN_RELATION or AMBIGUOUS_NAME, with
   candidates drawn only from visible relations (at most 10, sorted).
-- ``resolve_native``: inside one source, normalise identifiers with the dialect's
-  SQLGlot normalization strategy (SQLite and DuckDB: case-insensitive; Postgres: lower
-  unquoted, keep quoted; Snowflake: upper unquoted; MySQL: case-sensitive), then
-  accept ``table``, ``schema.table`` and ``native_catalog.schema.table``.
+- ``resolve_native``: inside one source, accept ``table``, ``schema.table`` and
+  ``native_catalog.schema.table``. The parts arrive already normalized by the binder
+  with the dialect's SQLGlot identifier rules (Postgres: unquoted folded to lower case,
+  quoted kept; Snowflake: unquoted folded to upper case; SQLite and DuckDB:
+  case-insensitive), so they are never folded again here.
 - Never apply Unicode normalization (NFKC): a homoglyph is a different name.
 - Identifiers starting with ``__warded`` never resolve.
 
 Implementation notes:
 
-- ``resolve_native`` receives identifier text without quoting information. It tries an
-  exact match first, then the dialect's folding (case-insensitive dialects compare
-  lower-cased; Postgres folds to lower and Snowflake to upper; case-sensitive dialects
-  and unknown dialects match exactly). A single-part name looks in the source's default
-  schema; without one it must be unique across the source's schemas.
-- Case folding uses ``str.lower``/``str.upper`` only; there is no Unicode normalization.
+- ``resolve_native`` tries an exact match first. Case-insensitive dialects then compare
+  both sides lower-cased; case-sensitive storage (Postgres, Snowflake, MySQL, BigQuery
+  tables) and unknown dialects match exactly only. A single-part name looks in the
+  source's default schema; without one it must be unique across the source's schemas.
+- Case folding uses ``str.lower`` only; there is no Unicode normalization.
 - System tables are never catalogued (connectors skip them), so they never resolve.
 """
 
@@ -63,24 +63,25 @@ def _same(text: str) -> str:
     return text
 
 
-def _folding(dialect: str) -> tuple[_Fold, _Fold] | None:
-    """``(fold the written name, fold the catalogued name)`` for the dialect's identifier
-    rules, or ``None`` when only exact matches count (case-sensitive or unknown dialect).
+def _folding(dialect: str) -> _Fold | None:
+    """How a normalized part compares with a catalogued name when the exact match fails,
+    or ``None`` when only exact matches count.
 
-    Case-insensitive dialects compare both sides lower-cased. Postgres and Snowflake fold
-    the written (unquoted) name only, so ``ORDERS`` finds ``orders`` on Postgres but never
-    a mixed-case ``"Orders"`` table. BigQuery (case-sensitive table names) matches exactly.
+    ``resolve_native`` receives parts already normalized by the dialect's identifier
+    rules (unquoted parts folded, quoted parts kept), so dialects with case-sensitive
+    storage (Postgres, Snowflake, MySQL, BigQuery table names) never fold again: a quoted
+    ``"ORDERS"`` on Postgres does not find ``orders``. Case-insensitive dialects (SQLite,
+    DuckDB, Databricks) compare both sides lower-cased, because their catalogued names
+    keep the case they were created with.
     """
+    if dialect == "bigquery":  # case-insensitive for columns, case-sensitive for tables
+        return None
     try:
         strategy = Dialect.get_or_raise(dialect).NORMALIZATION_STRATEGY
     except ValueError:
         return None
     if strategy is NormalizationStrategy.CASE_INSENSITIVE:
-        return str.lower, str.lower
-    if strategy is NormalizationStrategy.LOWERCASE:
-        return str.lower, _same
-    if strategy is NormalizationStrategy.UPPERCASE:
-        return str.upper, _same
+        return str.lower
     return None
 
 
@@ -263,10 +264,10 @@ class NamespaceCatalog:
         hit = self._native_match(info, rels, tuple(parts), (_same, _same))
         if hit is not None:
             return hit
-        folding = _folding(dialect)
-        if folding is None:
+        fold = _folding(dialect)
+        if fold is None:
             return None
-        return self._native_match(info, rels, tuple(parts), folding)
+        return self._native_match(info, rels, tuple(parts), (fold, fold))
 
     @staticmethod
     def _native_match(

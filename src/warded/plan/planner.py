@@ -26,7 +26,11 @@ Aggregate pushdown below joins and fusing same-connection fragments are future w
 Invariants kept here (never relaxed):
 
 - The governed query and its scans are never mutated; the planner works on copies, and
-  every governed select reaches a backend only through ``inline_scans`` (verbatim).
+  every governed select reaches a backend only through ``inline_scans`` (verbatim). The
+  one addition is an access-path hint: on SQLite, scans that mask, deny or hide columns
+  read their table ``NOT INDEXED`` (``DialectProfile.unindexed_restricted_scans``), so a
+  covering index on a protected column cannot order the rows by raw values. The hint
+  changes no projection, predicate or result set.
 - A conjunct is pushed into a scan fragment only when it reads that scan alone, is
   built from plain comparisons, boolean logic, arithmetic, literals and columns (no
   functions, subqueries or casts), and the scan is not on the null-supplying side of an
@@ -38,7 +42,8 @@ Invariants kept here (never relaxed):
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
+from dataclasses import replace
 from typing import Final
 
 from sqlglot import exp
@@ -136,6 +141,23 @@ def _has_full_join(ast: exp.Expr) -> bool:
 
 def _is_ordered(governed: GovernedQuery) -> bool:
     return governed.bound.has_order_by or governed.ast.args.get("order") is not None
+
+
+def _restricted(scan: GovernedScan) -> bool:
+    """True when the role cannot see some raw column of the scan (mask, deny, hide)."""
+    policy = scan.policy
+    return bool(policy.masks or policy.denied_columns or policy.hidden_column_count)
+
+
+def _unindexed(scan: GovernedScan) -> GovernedScan:
+    """A copy of ``scan`` whose table is read ``NOT INDEXED`` (SQLite access-path hint)."""
+    select = scan.select.copy()
+    from_ = select.args.get("from_")
+    table = from_.this if isinstance(from_, exp.From) else None
+    if not isinstance(table, exp.Table):
+        raise WardedError(ErrorCode.INTERNAL_ERROR, f"governed scan {scan.scan_id} reads no table")
+    table.set("indexed", False)
+    return replace(scan, select=select)
 
 
 def _resolve_source(scope: Scope, name: str) -> object:
@@ -260,6 +282,17 @@ class PlannerImpl:
     def _supports(self, ast: exp.Expr, dialect: str) -> bool:
         return profile(dialect).supports_full_outer_join or not _has_full_join(ast)
 
+    @staticmethod
+    def _scans_for(governed: GovernedQuery, dialect: str) -> Mapping[str, GovernedScan]:
+        """The governed scans as a backend of ``dialect`` reads them (see the module
+        docstring: restricted scans are read without indexes where the profile asks)."""
+        if not profile(dialect).unindexed_restricted_scans:
+            return governed.scans
+        return {
+            sid: _unindexed(scan) if _restricted(scan) else scan
+            for sid, scan in governed.scans.items()
+        }
+
     # ------------------------------------------------------------------ entry point
 
     def plan(self, governed: GovernedQuery, page: PageSpec, ctx: CallContext) -> Plan:
@@ -320,7 +353,7 @@ class PlannerImpl:
         warnings: list[str],
     ) -> Plan:
         dialect = self._dialect(source)
-        inlined = inline_scans(governed.ast, governed.scans)
+        inlined = inline_scans(governed.ast, self._scans_for(governed, dialect))
         paged = paginate(
             inlined, page_size=page.page_size, offset=page.offset, max_rows=page.max_rows
         )
@@ -457,7 +490,7 @@ class PlannerImpl:
                     body.set("with_", exp.With(expressions=dep_ctes))
             scan_ids = tuple(sorted({sid for sid, _ in iter_scan_refs(body)}))
             dialect = self._dialect(source)
-            fragment_ast = inline_scans(body, governed.scans)
+            fragment_ast = inline_scans(body, self._scans_for(governed, dialect))
             _no_scan_refs(fragment_ast)
             fid = names.next()
             fragments.append(
@@ -531,9 +564,9 @@ class PlannerImpl:
             ).from_(make_scan_ref(scan_id, alias))
             if conjuncts:
                 fragment_ast = fragment_ast.where(exp.and_(*(c.copy() for c in conjuncts)))
-            inlined = inline_scans(fragment_ast, governed.scans)
-            _no_scan_refs(inlined)
             dialect = self._dialect(scan.source)
+            inlined = inline_scans(fragment_ast, self._scans_for(governed, dialect))
+            _no_scan_refs(inlined)
             fid = names.next()
             fragment = Fragment(
                 fragment_id=fid,

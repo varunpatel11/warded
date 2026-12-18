@@ -159,8 +159,10 @@ role from raw copies of the sources:
 
 1. **Mask.** Replace each masked column in place with the configured mask of its value. For
    analyst, `UPDATE customers SET email = mask(email)`.
-2. **Filter.** Delete the rows the role may not see. For marketing, delete non-EMEA campaigns
-   and the child rows of those campaigns.
+2. **Filter.** Keep only the rows the role may see. For marketing, keep the EMEA campaigns
+   and the child rows whose `campaign_id` matches one of them. Children of other campaigns,
+   orphan rows and NULL keys are removed, because a child that cannot be tied to a visible
+   parent is not visible (fail closed).
 3. **Deny.** Drop denied columns from the fixture's tables, so star expansion matches the
    policy. For analyst, drop `products.unit_cost`.
 4. **Run.** Execute the case SQL unchanged on the fixture with a raw connection.

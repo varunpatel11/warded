@@ -115,13 +115,16 @@ def test_homoglyph_and_system_tables_never_resolve() -> None:
 @pytest.mark.parametrize(
     ("source", "parts", "dialect", "want"),
     [
-        ("pg", ["Orders"], "postgres", "Orders"),  # exact (quoted identifier)
-        ("pg", ["orders"], "postgres", "orders"),
-        ("pg", ["ORDERS"], "postgres", "orders"),  # unquoted folds to lower case
+        # Parts arrive normalized by the binder (unquoted folded, quoted kept), so
+        # case-sensitive dialects compare exactly and never fold again.
+        ("pg", ["Orders"], "postgres", "Orders"),  # quoted "Orders"
+        ("pg", ["orders"], "postgres", "orders"),  # unquoted orders, Orders or ORDERS
+        ("pg", ["ORDERS"], "postgres", None),  # only a quoted "ORDERS" arrives like this
         ("pg", ["sales", "leads"], "postgres", "leads"),
         ("pg", ["leads"], "postgres", None),  # not in the default schema
-        ("snow", ["orders"], "snowflake", "ORDERS"),  # unquoted folds to upper case
-        ("snow", ["analytics", "public", "orders"], "snowflake", "ORDERS"),
+        ("snow", ["ORDERS"], "snowflake", "ORDERS"),  # unquoted orders folds to upper case
+        ("snow", ["orders"], "snowflake", None),  # quoted "orders": no such table
+        ("snow", ["ANALYTICS", "PUBLIC", "ORDERS"], "snowflake", "ORDERS"),
         ("snow", ["OTHER", "PUBLIC", "ORDERS"], "snowflake", None),
         ("marketing", ["other", "main", "campaigns"], "duckdb", None),
         ("shop", ["Customers"], "mysql", None),  # case-sensitive dialect
@@ -138,6 +141,52 @@ def test_resolve_native_dialect_rules(
 ) -> None:
     rel = _catalog().resolve_native(source, parts, dialect=dialect)
     assert (rel.address.relation if rel else None) == want
+
+
+@pytest.mark.parametrize(
+    ("source", "dialect", "sql", "want"),
+    [
+        ("pg", "postgres", "SELECT 1 FROM ORDERS", "orders"),  # unquoted: folded to lower
+        ("pg", "postgres", 'SELECT 1 FROM "Orders"', "Orders"),  # quoted: kept
+        ("pg", "postgres", 'SELECT 1 FROM "ORDERS"', None),  # quoted: no such table
+        ("pg", "postgres", "SELECT 1 FROM Sales.Leads", "leads"),
+        ("snow", "snowflake", "SELECT 1 FROM orders", "ORDERS"),  # unquoted: upper case
+        ("snow", "snowflake", 'SELECT 1 FROM "orders"', None),
+        ("snow", "snowflake", "SELECT 1 FROM analytics.public.orders", "ORDERS"),
+        ("shop", "sqlite", 'SELECT 1 FROM "CUSTOMERS"', "customers"),  # case-insensitive
+    ],
+)
+def test_binder_and_catalog_agree_on_identifier_case(
+    source: str, dialect: str, sql: str, want: str | None
+) -> None:
+    """The binder normalizes each part with the dialect's rules (quoting included) and the
+    catalog compares the normalized parts without folding them again."""
+    import sqlglot
+
+    from warded.sql import bind_sql
+
+    def query_all(_: str) -> bool:
+        return True
+
+    def bind() -> str:
+        bound = bind_sql(
+            sqlglot.parse_one(sql, read=dialect),
+            dialect=dialect,
+            catalog=_catalog(),
+            pinned_source=source,
+            visible=everything,
+            source_gate=query_all,
+            input_sql=sql,
+        )
+        (scan,) = bound.scans.values()
+        return scan.address.relation
+
+    if want is None:
+        with pytest.raises(WardedError) as exc:
+            bind()
+        assert exc.value.code is ErrorCode.UNKNOWN_RELATION
+    else:
+        assert bind() == want
 
 
 def test_tree_nodes_and_errors() -> None:

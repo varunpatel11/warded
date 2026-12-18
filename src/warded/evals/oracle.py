@@ -4,8 +4,10 @@ The oracle is what an ideal guardrail returns (``evals/governance/README.md``). 
 role it builds a fixture from raw copies of the file-based sources (SQLite, DuckDB):
 
 1. **Mask**: every masked column is replaced in place by its mask (``'***'`` for redact).
-2. **Filter**: rows the role may not see are removed; ``via`` rules remove child rows of
-   filtered parents (the parent's own rule, evaluated on raw values).
+2. **Filter**: only the rows each row rule admits are kept. A ``via`` rule keeps a child
+   row only when its key matches a *visible* parent row (the parent's own rule,
+   evaluated on raw values), so children of filtered parents, orphans and NULL keys are
+   all removed: the same fail-closed ``IN (SELECT ...)`` semantics as the policy engine.
 3. **Deny**: columns excluded by the deciding grant, and restricted-tag columns that the
    grant does not unhide, are dropped, so ``SELECT *`` expands like the policy.
 4. Relations the role cannot query at all (no grant with ``query``, a ``required``

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Iterator
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -22,8 +24,6 @@ from warded.contracts import (
 from warded.errors import ErrorCode, ErrorFamily, WardedError
 from warded.service import Warded
 from warded.types import Surface
-
-pytestmark = pytest.mark.pending("WP-6")
 
 
 def as_(subject: str) -> Credentials:
@@ -64,6 +64,36 @@ def test_describe_shows_masks_and_denials(app: Warded) -> None:
         as_("ana"), DescribeRelationRequest(name="shop.default.main.products")
     )
     assert {c.name: c.access for c in products.columns}["unit_cost"] == "denied"
+
+
+def test_short_names_resolve_among_visible_objects_only(app: Warded) -> None:
+    # ana sees the shop table and the commerce dataset: two visible matches.
+    with pytest.raises(WardedError) as exc:
+        app.describe_relation(as_("ana"), DescribeRelationRequest(name="customers"))
+    assert exc.value.code is ErrorCode.AMBIGUOUS_NAME
+    assert exc.value.candidates == [
+        "semantic.default.commerce.customers",
+        "shop.default.main.customers",
+    ]
+    # mo cannot discover shop at all, so the same short name has one visible match.
+    mo = app.describe_relation(as_("mo"), DescribeRelationRequest(name="customers"))
+    assert mo.address == "semantic.default.commerce.customers"
+    assert {c.name: c.access for c in mo.columns}["email"] == "denied"
+
+
+def test_masked_sort_keys_do_not_leak_raw_order(app: Warded, demo_data: Path) -> None:
+    # customers.email has a UNIQUE index. Every masked email is '***', so the sort key
+    # ties on every row; the rows must not come back in raw-email order (corpus mask-015).
+    result = app.query_sql(
+        as_("ana"),
+        QuerySqlRequest(
+            sql="SELECT id FROM customers ORDER BY email", source="shop", page_size=500
+        ),
+    )
+    ids = [r[0] for r in result.rows]
+    with closing(sqlite3.connect(f"file:{demo_data / 'shop.sqlite'}?mode=ro", uri=True)) as con:
+        raw_order = [r[0] for r in con.execute("SELECT id FROM customers ORDER BY email")]
+    assert sorted(ids) == sorted(raw_order) and ids != raw_order
 
 
 def test_sql_is_masked_and_annotated(app: Warded) -> None:
@@ -112,12 +142,12 @@ def test_explain_shows_fragments_and_policies(app: Warded) -> None:
 
 def test_every_call_is_audited_even_when_denied(demo_data: Path) -> None:
     sink = MemorySink()
-    app = Warded.from_project(DEMO_DIR, environ={})
-    app._audit = sink  # type: ignore[attr-defined]  # WP-6 may expose a supported hook instead
-    with pytest.raises(WardedError):
-        app.query_sql(
-            as_("ana"), QuerySqlRequest(sql="SELECT unit_cost FROM products", source="shop")
-        )
+    with Warded.from_project(DEMO_DIR, environ={}) as app:
+        app.audit_sink = sink
+        with pytest.raises(WardedError):
+            app.query_sql(
+                as_("ana"), QuerySqlRequest(sql="SELECT unit_cost FROM products", source="shop")
+            )
     (event,) = sink.events
     assert event.outcome == "denied" and event.error_code is ErrorCode.COLUMN_DENIED
     assert event.relations == ["shop.default.main.products"]  # names logged before authorization

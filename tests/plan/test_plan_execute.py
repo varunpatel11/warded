@@ -1,15 +1,15 @@
 """WP-5: planner + executor + shaper end to end on tiny SQLite and DuckDB files.
 
-Governed queries are built by hand (tests may call ``seal_governed``); connectors are
-minimal read-only stand-ins for WP-1's, so these tests exercise only WP-5 code (plus
-the WP-2 shims from ``conftest.py`` until WP-2 lands).
+Governed queries are built by hand (tests may call ``seal_governed``) so each planning
+rule is pinned down exactly; everything after govern is the real code: WP-2 rendering
+and pagination, WP-1's read-only connectors (wrapped only to record the SQL they are
+sent), the executor, the federation engine and the shaper.
 """
 
 from __future__ import annotations
 
 import sqlite3
-import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import closing
 from pathlib import Path
 
@@ -20,25 +20,28 @@ from pydantic import JsonValue
 from sqlglot import exp
 
 from support.demo_catalog import FakeCatalog
-from warded.config.models import FederationConfig, LimitsConfig
+from warded.config.models import DuckDBSource, FederationConfig, LimitsConfig, SqliteSource
+from warded.connectors import create_connector
 from warded.context import CallContext
 from warded.cursor import HmacCursorCodec
 from warded.errors import ErrorCode, WardedError
 from warded.exec import ExecutorImpl, shape_result
 from warded.exec.cache import TtlCache
+from warded.interfaces import Connector
 from warded.ir import (
     BoundQuery,
     FetchResult,
     GovernedQuery,
     GovernedScan,
+    IntrospectionScope,
     MaskApplied,
     OutputColumn,
     PageSpec,
     Plan,
-    RawColumn,
     RowRuleApplied,
     ScanPolicy,
     ScanRef,
+    SourceSnapshot,
     make_scan_ref,
     scan_table_name,
     seal_governed,
@@ -78,41 +81,38 @@ CAMPAIGN_ROWS = [(1, "EMEA", "search"), (2, "AMER", "social")]
 
 
 class _Conn:
-    """A minimal read-only connector: runs exactly the SQL it receives."""
+    """WP-1's real connector for one database file, recording every statement sent."""
 
-    def __init__(self, name: str, dialect: str, path: Path) -> None:
-        self.name = name
-        self.dialect = dialect
-        self.source_type = SourceType.SQLITE if dialect == "sqlite" else SourceType.DUCKDB
+    def __init__(self, connector: Connector, path: Path) -> None:
+        self._inner = connector
         self.path = path
         self.calls: list[str] = []
+
+    @property
+    def name(self) -> str:
+        return self._inner.name
+
+    @property
+    def source_type(self) -> SourceType:
+        return self._inner.source_type
+
+    @property
+    def dialect(self) -> str:
+        return self._inner.dialect
+
+    def introspect(self, scope: IntrospectionScope) -> SourceSnapshot:
+        return self._inner.introspect(scope)
 
     def execute(self, sql: str, *, max_rows: int, timeout_s: float) -> FetchResult:
         assert timeout_s > 0
         self.calls.append(sql)
-        started = time.monotonic()
-        if self.dialect == "sqlite":
-            con = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True)
-            try:
-                cur = con.execute(sql)
-                rows = cur.fetchmany(max_rows + 1)
-                cols = tuple(RawColumn(d[0]) for d in cur.description)
-            finally:
-                con.close()
-        else:
-            dcon = duckdb.connect(str(self.path), read_only=True)
-            try:
-                dcur = dcon.execute(sql)
-                rows = dcur.fetchmany(max_rows + 1)
-                cols = tuple(RawColumn(d[0], str(d[1])) for d in dcur.description or [])
-            finally:
-                dcon.close()
-        return FetchResult(
-            columns=cols,
-            rows=[tuple(r) for r in rows[:max_rows]],
-            overflow=len(rows) > max_rows,
-            elapsed_ms=(time.monotonic() - started) * 1000,
-        )
+        return self._inner.execute(sql, max_rows=max_rows, timeout_s=timeout_s)
+
+    def ping(self) -> None:
+        self._inner.ping()
+
+    def close(self) -> None:
+        self._inner.close()
 
 
 @pytest.fixture(scope="module")
@@ -137,11 +137,22 @@ def dbs(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
 
 
 @pytest.fixture
-def conns(dbs: dict[str, Path]) -> dict[str, _Conn]:
-    return {
-        "shop": _Conn("shop", "sqlite", dbs["shop"]),
-        "marketing": _Conn("marketing", "duckdb", dbs["marketing"]),
+def conns(dbs: dict[str, Path]) -> Iterator[dict[str, _Conn]]:
+    limits = LimitsConfig()
+    shop = SqliteSource(name="shop", type="sqlite", path=dbs["shop"].name)
+    marketing = DuckDBSource(name="marketing", type="duckdb", path=dbs["marketing"].name)
+    out = {
+        "shop": _Conn(
+            create_connector(shop, project_dir=dbs["shop"].parent, limits=limits), dbs["shop"]
+        ),
+        "marketing": _Conn(
+            create_connector(marketing, project_dir=dbs["marketing"].parent, limits=limits),
+            dbs["marketing"],
+        ),
     }
+    yield out
+    for conn in out.values():
+        conn.close()
 
 
 Scan = tuple[Address, str, str]  # address, alias, governed select SQL
@@ -326,6 +337,29 @@ def test_planning_never_mutates_the_governed_query(conns: dict[str, _Conn], make
     planner().plan(g, PageSpec(0, 100, 1000), make_ctx("ada"))
     verify_seal(g)
     assert before == (g.ast.sql(), {k: s.select.sql() for k, s in g.scans.items()})
+
+
+def test_restricted_sqlite_scans_are_read_without_indexes(make_ctx: Ctx) -> None:
+    """A covering SQLite index on a masked column would order rows by raw values."""
+    mask = {"s1": {"email": MaskApplied("email", MaskKind.REDACT, "pii_redacted")}}
+    scans: dict[str, Scan] = {
+        "s1": (CUSTOMERS, "c", "SELECT id, '***' AS email FROM main.customers AS __warded_t"),
+        "s2": (ORDERS, "o", "SELECT id, customer_id FROM main.orders AS __warded_t"),
+    }
+    g = governed(
+        "SELECT c.id FROM s1 JOIN s2 ON o.customer_id = c.id ORDER BY c.email", scans, masks=mask
+    )
+    (fragment,) = planner().plan(g, PageSpec(0, 100, 1000), make_ctx("ana")).fragments
+    assert "main.customers AS __warded_t NOT INDEXED" in fragment.sql
+    assert "main.orders AS __warded_t NOT INDEXED" not in fragment.sql  # nothing restricted
+    verify_seal(g)  # the hint is applied to copies; the governed query is unchanged
+    duck = governed(
+        "SELECT c.id FROM s1 ORDER BY c.id",
+        {"s1": (CAMPAIGNS, "c", "SELECT id, '***' AS region FROM main.campaigns")},
+        masks={"s1": {"region": MaskApplied("region", MaskKind.REDACT, "r")}},
+    )
+    (dfrag,) = planner().plan(duck, PageSpec(0, 100, 1000), make_ctx("ada")).fragments
+    assert "NOT INDEXED" not in dfrag.sql  # DuckDB scans never order rows by an index
 
 
 def test_query_without_relations_runs_in_the_hub(conns: dict[str, _Conn], make_ctx: Ctx) -> None:

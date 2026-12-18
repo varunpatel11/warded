@@ -50,6 +50,11 @@ class DialectProfile:
     supports_full_outer_join: bool
     supports_null_safe_eq: bool
     prepare: Callable[[exp.Expr], exp.Expr]  # canonical -> backend-ready (on a copy)
+    # Read scans that mask, deny or hide columns without secondary indexes (SQLite
+    # ``NOT INDEXED``). Every SQLite index carries the rowid, so a covering index on a
+    # protected column would otherwise order the rows of an unordered query, or the ties
+    # of an ORDER BY on the masked value, by the raw values.
+    unindexed_restricted_scans: bool = False
 
 
 # =========================================================================== canonical
@@ -226,6 +231,7 @@ _PROFILES: Final[dict[str, DialectProfile]] = {
         supports_full_outer_join=sqlite3.sqlite_version_info >= (3, 39, 0),
         supports_null_safe_eq=True,  # rendered as IS
         prepare=_prepare_sqlite,
+        unindexed_restricted_scans=True,
     ),
     "duckdb": DialectProfile("duckdb", True, True, _prepare_plain),
     "postgres": DialectProfile("postgres", True, True, _prepare_postgres),

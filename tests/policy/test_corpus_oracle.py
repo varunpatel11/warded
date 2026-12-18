@@ -5,8 +5,9 @@ Each case runs twice on small in-memory copies of the demo schema:
 - **governed**: guard -> bind -> ``govern`` -> ``inline_scans`` -> SQL in the source
   dialect, executed on the raw data;
 - **oracle** (evals/governance/README.md): the case SQL unchanged on a copy where masks
-  are applied in place, filtered rows and their children are deleted and denied columns
-  are dropped.
+  are applied in place, filtered rows are deleted, child rows are kept only when their
+  key matches a visible parent (children of filtered parents, orphans and NULL keys go)
+  and denied columns are dropped.
 
 Results must match as multisets (and errors must match errors). Blocked cases must fail
 in the expected family. The cases are copied from the corpus (categories ``mask``,
@@ -102,6 +103,8 @@ MARKETING_ROWS: dict[str, list[tuple[Any, ...]]] = {
         (2, "2025-06-01", 3000, 40, "120.00"),
         (3, "2025-04-01", 500, 5, "20.00"),
         (4, "2025-09-01", 800, 9, "30.00"),
+        (99, "2025-03-03", 70, 1, "3.00"),  # orphan: no campaign 99
+        (None, "2025-03-04", 60, 1, "2.00"),  # NULL key: no campaign at all
     ],
     "attributed_orders": [
         (1, 1, "2025-06-01 10:00:00"),
@@ -109,6 +112,7 @@ MARKETING_ROWS: dict[str, list[tuple[Any, ...]]] = {
         (3, 3, "2025-06-03 12:00:00"),
         (4, 4, "2025-06-04 13:00:00"),
         (5, 1, "2025-06-05 14:00:00"),
+        (6, 77, "2025-06-06 15:00:00"),  # orphan
     ],
 }
 
@@ -135,10 +139,13 @@ def _marketing(oracle: bool) -> duckdb.DuckDBPyConnection:
     for table, rows in MARKETING_ROWS.items():
         marks = ", ".join("?" * len(rows[0]))
         conn.executemany(f"INSERT INTO {table} VALUES ({marks})", rows)
-    if oracle:  # marketing (EMEA): delete other campaigns and their child rows
+    if oracle:  # marketing (EMEA): keep EMEA campaigns and the children of those only
         conn.execute("DELETE FROM campaigns WHERE region <> 'EMEA'")
         for child in ("ad_spend_daily", "attributed_orders"):
-            conn.execute(f"DELETE FROM {child} WHERE campaign_id NOT IN (SELECT id FROM campaigns)")
+            conn.execute(
+                f"DELETE FROM {child}"
+                " WHERE campaign_id IS NULL OR campaign_id NOT IN (SELECT id FROM campaigns)"
+            )
     return conn
 
 

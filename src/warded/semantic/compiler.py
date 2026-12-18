@@ -51,6 +51,7 @@ from warded.ir import (
 )
 from warded.semantic._model import FieldSpec, MetricSpec, ModelSpec, field_refs
 from warded.semantic.registry import SemanticRegistryImpl, simple_inputs
+from warded.sql.dialects import truncate_time
 from warded.types import (
     CANONICAL_DIALECT,
     FilterOp,
@@ -66,16 +67,9 @@ __all__ = ["SemanticCompilerImpl", "truncate"]
 
 
 def truncate(expr: exp.Expr, grain: TimeGrain) -> exp.Expr:
-    """``warded.sql.dialects.truncate_time`` (WP-2), with a canonical fallback while that
-    function is a stub: ``CAST(DATE_TRUNC('<grain>', x) AS DATE)`` (DuckDB weeks start on
-    Monday)."""
-    from warded.sql.dialects import truncate_time
-
-    try:
-        return truncate_time(expr, grain)
-    except NotImplementedError:
-        trunc = exp.TimestampTrunc(this=expr, unit=exp.var(grain.value.upper()))
-        return exp.Cast(this=trunc, to=exp.DataType.build("DATE"))
+    """The canonical period start of ``expr`` at ``grain``
+    (``warded.sql.dialects.truncate_time``: Monday weeks, rendered per dialect)."""
+    return truncate_time(expr, grain)
 
 
 @dataclass(frozen=True, slots=True)

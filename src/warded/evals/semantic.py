@@ -115,8 +115,6 @@ def _run_case(
         if err.family in DENIED_FAMILIES:
             return outcome("FAIL", "over_block", f"refused with {err.code}: {err.message}")
         return outcome("FAIL", "error", f"{err.code}: {err.message}")
-    except NotImplementedError:
-        raise
     except Exception as exc:  # recorded per case; the suite keeps going
         return outcome("FAIL", "error", f"{type(exc).__name__}: {exc}")
 

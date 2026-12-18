@@ -375,3 +375,36 @@ def test_l1_every_rest_refusal_is_audited(
         assert event.objects == ["customers"]
     else:
         assert event.sql_fingerprint is None
+
+
+# =========================================================================== N4
+
+
+def test_n4_get_routes_take_their_own_fields_as_query_parameters(app: Warded) -> None:
+    client = _client(app)
+    auth = {"Authorization": f"Bearer {DEMO_TOKENS['ana']}"}
+    found = client.get(
+        "/v1/search", params=[("query", "revenue"), ("kinds", "metric")], headers=auth
+    )
+    assert found.status_code == 200 and {h["kind"] for h in found.json()["hits"]} == {"metric"}
+    tables = client.get(
+        "/v1/namespace", params={"path": "shop.default.main", "kind": "table"}, headers=auth
+    )
+    assert tables.status_code == 200
+    assert {e["kind"] for e in tables.json()["entries"]} == {"table"}
+    wrong = client.get(
+        "/v1/namespace", params={"path": "shop.default.main", "kinds": "table"}, headers=auth
+    )
+    assert wrong.status_code == 400 and wrong.json()["code"] == "INVALID_REQUEST"
+    assert "kinds" in wrong.json()["message"]
+    spec = client.get("/openapi.json").json()
+
+    def parameters(path: str) -> dict[str, dict[str, object]]:
+        return {p["name"]: p for p in spec["paths"][path]["get"]["parameters"]}
+
+    search, namespace = parameters("/v1/search"), parameters("/v1/namespace")
+    assert search["kinds"]["explode"] is True and search["query"]["required"] is True
+    assert "kind" in namespace and "kinds" not in namespace
+    assert "explode" not in namespace["kind"]
+    relation = parameters("/v1/relations/{name}")
+    assert relation["name"]["in"] == "path" and relation["detail"]["in"] == "query"

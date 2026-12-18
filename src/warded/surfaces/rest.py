@@ -25,7 +25,10 @@ SOURCE_UNAVAILABLE. Endpoints are sync ``def`` so FastAPI runs them in its threa
 Arguments are validated by ``Warded.call`` against the contract models (not by FastAPI),
 so a bad argument is the same INVALID_REQUEST ``ErrorDetail`` as on MCP and the CLI.
 Request bodies are therefore declared as JSON objects whose OpenAPI schema is the
-contract model's.
+contract model's. GET tools take the fields of their request model as query parameters
+(listed in the OpenAPI document); a list field (``kinds`` of ``search_glossary``) may be
+repeated, every other parameter takes its last value, and an unknown parameter is
+INVALID_REQUEST like any unknown argument.
 
 Every request that reaches a tool route is audited, including those refused before the
 service runs: no credentials (UNAUTHENTICATED, checked before the body) and a body that
@@ -61,7 +64,6 @@ logger = logging.getLogger("warded.rest")
 
 _PROXY_SECRET_HEADER = "x-warded-proxy-secret"  # noqa: S105 - a header name, not a secret
 _RETRY_CODES = frozenset({ErrorCode.BUSY, ErrorCode.SOURCE_UNAVAILABLE})
-_LIST_PARAMS = frozenset({"kinds"})
 
 
 def _prefix(app: Warded, prefix: str | None) -> str:
@@ -98,13 +100,47 @@ def _credentials(request: Request) -> tuple[Credentials, WardedError | None]:
     return credentials, None
 
 
-def _query_arguments(request: Request, **path: Any) -> dict[str, Any]:
+def _is_list(schema: dict[str, Any]) -> bool:
+    options = [schema, *schema.get("anyOf", [])]
+    return any(option.get("type") == "array" for option in options)
+
+
+def _list_fields(model: type[BaseModel]) -> frozenset[str]:
+    """Fields of a request model that take a list (repeatable query parameters)."""
+    properties = model.model_json_schema(mode="validation").get("properties", {})
+    return frozenset(name for name, schema in properties.items() if _is_list(schema))
+
+
+def _query_arguments(request: Request, lists: frozenset[str], **path: Any) -> dict[str, Any]:
     args: dict[str, Any] = {}
     for key in request.query_params:
         values = request.query_params.getlist(key)
-        args[key] = values if key in _LIST_PARAMS else values[-1]
+        args[key] = values if key in lists else values[-1]
     args.update(path)
     return args
+
+
+def _query_parameters(model: type[BaseModel], path_fields: frozenset[str]) -> dict[str, Any]:
+    """OpenAPI ``parameters`` for a GET tool: one parameter per request field, in the path
+    when the route's path names it, else in the query."""
+    schema = model.model_json_schema(mode="validation")
+    defs = schema.get("$defs", {})
+    required = set(schema.get("required", []))
+    parameters: list[dict[str, Any]] = []
+    for name, field in schema.get("properties", {}).items():
+        in_path = name in path_fields
+        parameter: dict[str, Any] = {
+            "name": name,
+            "in": "path" if in_path else "query",
+            "required": in_path or name in required,
+            "schema": _inline(field, defs),
+        }
+        if field.get("description"):
+            parameter["description"] = field["description"]
+        if _is_list(field):
+            parameter.update(style="form", explode=True)
+        parameters.append(parameter)
+    return {"parameters": parameters}
 
 
 def _inline(node: Any, defs: dict[str, Any]) -> Any:
@@ -181,10 +217,12 @@ def create_app(app: Warded, *, prefix: str | None = None) -> FastAPI:
         return Response(content=result.model_dump_json(), media_type="application/json")
 
     def get_route(path: str, tool: str) -> None:
-        response_model = TOOL_MODELS[tool][1]
+        request_model, response_model = TOOL_MODELS[tool]
+        lists = _list_fields(request_model)
+        path_fields = frozenset({"name"} if "{name" in path else set())
 
         def endpoint(request: Request) -> Any:
-            return run(tool, request, _query_arguments(request, **request.path_params))
+            return run(tool, request, _query_arguments(request, lists, **request.path_params))
 
         endpoint.__name__ = tool
         api.add_api_route(
@@ -192,8 +230,9 @@ def create_app(app: Warded, *, prefix: str | None = None) -> FastAPI:
             endpoint,
             methods=["GET"],
             response_model=response_model,
-            summary=(TOOL_MODELS[tool][0].__doc__ or tool).strip().splitlines()[0],
+            summary=(request_model.__doc__ or tool).strip().splitlines()[0],
             operation_id=tool,
+            openapi_extra=_query_parameters(request_model, path_fields),
         )
 
     def post_route(path: str, tool: str) -> None:

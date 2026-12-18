@@ -118,13 +118,30 @@ def build_sink(config: AuditConfig, *, project_dir: Path) -> AuditSink:
 
 
 def redact_literals(ast: exp.Expr, *, dialect: str) -> str:
-    """SQL with every string and number literal replaced by ``?``."""
+    """SQL with every string and number literal replaced by ``?``.
+
+    Linear in the size of the query. Literals are swapped in place on a copy, never with
+    ``Expr.replace``: that re-parents a node's whole argument list on every call, so
+    redacting a 16,000-item IN list one literal at a time took 50 seconds (and grows with
+    the square of the list)."""
     tree = ast.copy()
+    if isinstance(tree, _LITERAL_TYPES):
+        return "?"
     for node in list(tree.find_all(*_LITERAL_TYPES)):
-        if node is tree:
-            return "?"
-        node.replace(exp.Var(this="?"))
+        _swap(node, exp.Var(this="?"))
     return tree.sql(dialect=dialect, comments=False)
+
+
+def _swap(node: exp.Expr, new: exp.Expr) -> None:
+    """Put ``new`` where ``node`` is in its parent, touching only that slot."""
+    parent, key, index = node.parent, node.arg_key, node.index
+    if parent is None or key is None:
+        return
+    if index is None:
+        parent.args[key] = new
+    else:
+        parent.args[key][index] = new
+    new.parent, new.arg_key, new.index = parent, key, index
 
 
 def sql_fingerprint(ast: exp.Expr, *, dialect: str) -> str:

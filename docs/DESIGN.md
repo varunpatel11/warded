@@ -651,8 +651,9 @@ EMEA through the propagated row rules.
 - `explain_query` shows only what the caller may discover. A scan that reads a relation
   the caller cannot discover (a metric's physical tables, a `via` rule's parent) keeps
   its row rule names but not its SQL, predicate or backend names; the relation is shown
-  as the model dataset that reads it, and lineage names dataset fields. Callers with
-  `explain_any` see everything.
+  as the model dataset that reads it, and lineage names dataset fields. Result warnings
+  follow the same rule. Source names stay visible (results say where a query ran).
+  Callers with `explain_any` see everything.
 
 ### 7.8 Audit log
 

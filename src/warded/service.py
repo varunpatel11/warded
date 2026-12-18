@@ -1033,7 +1033,23 @@ class Warded:
         )
         draft.rows_returned = len(result.rows)
         draft.truncated = result.annotations.truncated
-        return result
+        return self._redact_warnings(ctx, bound, governed, result)
+
+    def _redact_warnings(
+        self, ctx: CallContext, bound: BoundQuery, governed: GovernedQuery, result: QueryResult
+    ) -> QueryResult:
+        """Result warnings name the relations a fragment read; a relation the caller
+        cannot discover is named by the dataset that reads it instead (as in explain)."""
+        if not result.annotations.warnings:
+            return result
+        hidden = self._hidden_scans(ctx, governed)
+        if not hidden:
+            return result
+        unseen: set[Address] = set().union(*hidden.values())
+        shown = _namer(unseen, self._fields_by_physical(ctx, bound))
+        warnings = [_redact_addresses(w, unseen, shown) for w in result.annotations.warnings]
+        annotations = result.annotations.model_copy(update={"warnings": warnings})
+        return result.model_copy(update={"annotations": annotations})
 
     def _explanation(
         self,
@@ -1050,12 +1066,8 @@ class Warded:
         hidden = self._hidden_scans(ctx, governed)
         unseen: set[Address] = set().union(*hidden.values()) if hidden else set()
         fields_of = self._fields_by_physical(ctx, bound) if unseen else {}
+        shown = _namer(unseen, fields_of)
         hidden_text = "-- hidden: reads relations your role cannot discover"
-
-        def shown(address: Address) -> str:
-            if address not in unseen:
-                return str(address)
-            return str(fields_of[address][0]) if address in fields_of else "(not discoverable)"
 
         fragments = [
             FragmentView(
@@ -1574,6 +1586,20 @@ def _plain_column(expression_sql: str) -> str | None:
     except sqlglot.errors.ParseError:
         return None
     return node.name if isinstance(node, exp.Column) else None
+
+
+def _namer(
+    unseen: set[Address], fields_of: Mapping[Address, tuple[Address, dict[str, str]]]
+) -> Callable[[Address], str]:
+    """How a relation is named to a caller: itself when discoverable, else the model
+    dataset that reads it, else ``(not discoverable)``."""
+
+    def shown(address: Address) -> str:
+        if address not in unseen:
+            return str(address)
+        return str(fields_of[address][0]) if address in fields_of else "(not discoverable)"
+
+    return shown
 
 
 def _redact_addresses(text: str, hidden: set[Address], shown: Callable[[Address], str]) -> str:

@@ -323,6 +323,16 @@ def test_f6_cross_source_explain_hides_only_the_hidden_side(app: Warded) -> None
     assert "main.orders" not in roas.model_dump_json()
 
 
+def test_f6_result_warnings_name_hidden_relations_by_their_datasets(app: Warded) -> None:
+    result = app.query_semantic(
+        as_("mo"), QuerySemanticRequest(metrics=["roas"], dimensions=["campaigns.channel"])
+    )
+    text = " ".join(result.annotations.warnings)
+    assert "shop.default.main" not in text
+    assert "semantic.default.growth.order_items" in text  # the dataset that read it
+    assert "marketing.default.main.campaigns" in text  # mo may discover marketing
+
+
 # =========================================================================== F7
 
 

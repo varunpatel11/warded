@@ -30,8 +30,6 @@ from warded.ir import (
 from warded.plan import PlannerImpl
 from warded.types import Address, QueryMode
 
-pytestmark = pytest.mark.pending("WP-5")
-
 Ctx = Callable[..., CallContext]
 ORDERS = Address("shop", "default", "main", "orders")
 ATTR = Address("marketing", "default", "main", "attributed_orders")

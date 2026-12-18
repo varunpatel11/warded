@@ -17,8 +17,6 @@ from warded.exec.shaping import to_json_value
 from warded.ir import CursorPayload, FetchResult, RawColumn
 from warded.types import DataType
 
-pytestmark = pytest.mark.pending("WP-5")
-
 
 def _payload(**kw: object) -> CursorPayload:
     base: dict[str, object] = {

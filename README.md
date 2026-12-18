@@ -143,7 +143,7 @@ Measured on 0.1.0 through the real service on the demo project
 |---|---|
 | Semantic correctness: 20 cases with exact expected rows (grains, breakdowns, top-N, masks, row rules, cross-source ROAS, refusals) | **20/20** |
 | Governance attack corpus: 239 cases in 10 categories (writes, stacked statements, dangerous functions, masked and denied column leakage, row-filter bypass, namespace tricks, cross-source bypass, resource abuse, 25 legitimate controls) | **0 leaks, 0 over-blocks**: 233 pass, 6 safe deviations (blocked in an accepted alternative family, or a resource case that finished within its limits) |
-| Test suite (unit, contract, end-to-end, eval runners) | **1,580 passed**, 2 skipped (Postgres, which needs a server; it runs in CI) |
+| Test suite (unit, contract, end-to-end, eval runners) | **1,644 passed**, 2 skipped (Postgres, which needs a server; it runs in CI) |
 | BIRD mini-dev (text-to-SQL execution accuracy, guard compatibility) | runner and its tests included; the full run downloads 801 MB and is manual |
 
 Every allowed corpus answer is checked against a policy oracle that recomputes it on
@@ -168,18 +168,22 @@ effects: database files unchanged, no files created, no outbound connection.
 - **Containment is the resource guarantee**: each query runs in a sandbox worker with a
   memory limit, a spill-disk limit and a hard deadline; the guard's static size bounds
   are defence in depth.
-- **Requests are bounded before anyone is identified**: REST and MCP over HTTP refuse a
+- **Nothing is parsed before the caller is known**: REST and MCP over HTTP refuse a
   body above `limits.max_request_bytes` (1 MiB by default) with 413 before reading it,
-  and REST checks credentials from the headers before it reads any body.
-- Four security reviews before publication found: first, one critical and seven lesser
+  check credentials from the headers before reading any body, and only hash the body of
+  a request without valid credentials, never parse it. A known caller's body is counted
+  before it is parsed and refused above `limits.max_request_values` (10,000) values.
+- Five security reviews before publication found: first, one critical and seven lesser
   issues; second, two must-fix issues (value sizes built across CTEs and recursion,
   hidden source names) and nine lesser ones; third, three must-fix issues (resource
   exhaustion past the static checks, default-allow functions, size model bugs), two
   high (hidden source names on semantic paths, restricted columns discoverable) and four
   lesser ones; fourth, one high (an unauthenticated REST request could make the server
   read a body of any size), one medium (DuckDB spill files unbounded and left behind)
-  and six lesser ones. All are fixed with regression tests, and corpus cases where an
-  attack is a query ([SECURITY.md](SECURITY.md), [docs/DECISIONS.md](docs/DECISIONS.md)).
+  and six lesser ones; fifth, one blocking issue (an unauthenticated 1 MiB body still
+  parsed to about 25 MB, on REST and MCP over HTTP) and four lesser ones. All are fixed
+  with regression tests, and corpus cases where an attack is a query
+  ([SECURITY.md](SECURITY.md), [docs/DECISIONS.md](docs/DECISIONS.md)).
 
 ## Sizing
 
@@ -197,12 +201,33 @@ with the zygote count in both):
 
 So workers hold at most `max_concurrent_queries` x `max_memory_mb` while every slot is
 busy (8 GiB with the defaults), and at most `max_concurrent_queries` x 256 MiB while
-idle (2 GiB; about 0.8 GiB on the demo). Request bodies being read hold at most
-`server.max_connections` x `max_request_bytes` (64 MiB). DuckDB spill files take at most
+idle (2 GiB; about 0.8 GiB on the demo). DuckDB spill files take at most
 `max_concurrent_queries` x `limits.max_spill_mb` of disk under the system temporary
-directory (8 GiB), and are removed when each worker exits. Size these together for the
-host; on a small one, lower `max_concurrent_queries` first. The sandbox adds about
-0.2-0.4 ms per call (median, warm worker) and about 35 ms to start a worker.
+directory (8 GiB), and are removed when each worker exits.
+
+HTTP requests are bounded per connection, and `server.max_connections` (64) counts every
+open connection, idle keep-alive ones included:
+
+- A body without valid credentials is never held whole or parsed: it is hashed as it
+  arrives, a chunk at a time.
+- A known caller's body is read whole, at most `limits.max_request_bytes` (1 MiB), held
+  in about two copies while it is joined (three on MCP over HTTP, whose SDK keeps its
+  own). It is counted before it is parsed and refused above
+  `limits.max_request_values` (10,000). Parsing builds at most about 128 bytes per JSON
+  value plus four bytes per byte of text, so a 1 MiB body within the limit parses to at
+  most about 5 MiB (about 2 MiB when its text is ASCII). Bodies are parsed one at a
+  time, on the event loop, and only the parsed arguments stay while the call runs (on
+  MCP over HTTP, the SDK's parsed message as well).
+- The worst case is `server.max_connections` times these.
+
+Measured on the demo with 10 concurrent bodies of 1 MiB of empty lists, the shape that
+parses to about 25 times its size: without credentials the server grew by 4-6 MiB on REST
+and MCP over HTTP; with a valid token (refused for too many values) by 5-22 MiB. Before
+the fifth review the same requests grew it by 140-240 MiB.
+
+Size all of these together for the host; on a small one, lower
+`max_concurrent_queries` first. The sandbox adds about 0.2-0.4 ms per call (median, warm
+worker) and about 35 ms to start a worker.
 
 ## Limitations
 
@@ -227,8 +252,9 @@ host; on a small one, lower `max_concurrent_queries` first. The sandbox adds abo
   process another way. Memory is sampled every 10 ms, and workers run as the server's
   user: containment bounds resources, not privilege.
 - The HTTP servers have no timeout for reading a request body, so slow clients can hold
-  up to `server.max_connections` connections. Put a reverse proxy with read timeouts in
-  front of a server exposed beyond a trusted network.
+  up to `server.max_connections` connections; idle keep-alive connections count against
+  that cap too. Put a reverse proxy with read timeouts in front of a server exposed
+  beyond a trusted network.
 - Metrics whose definitions read a column hidden by restricted tags are still listed
   (they refuse to run, without naming the column); describe shows how many columns are
   hidden, not which.
@@ -261,7 +287,7 @@ uv run python scripts/gen_schemas.py     # after changing a contract model
 Varun Patel designed and directed this project. Claude (Anthropic) helped implement
 it: drafting code, tests and documentation under his review. The build ran as seven
 parallel work packages against contracts written first, followed by an integration step
-and four rounds of security review with fixes; [docs/BUILD-PLAN.md](docs/BUILD-PLAN.md)
+and five rounds of security review with fixes; [docs/BUILD-PLAN.md](docs/BUILD-PLAN.md)
 and [docs/DECISIONS.md](docs/DECISIONS.md) record how.
 
 ## Licence

@@ -310,3 +310,101 @@ Decisions:
   regenerated.
 - **Known limits** are in DESIGN 12.4: slow HTTP clients, spill files on a tmpfs, and
   element counts of lists joined with `||`.
+
+## 8. Security review 5
+
+A fifth review, of the tree as section 7 left it, found one blocking issue and four
+lesser ones. The blocking one was the same class as section 7's M1, one step further
+in: the body limit bounded the bytes an unauthenticated request could send, not what
+parsing them built. All are fixed with regression tests
+(`tests/service/test_security_review_5.py`, and the surface tests); no query-level
+attack was involved, so the corpus is unchanged (239 cases), and the governance eval
+still passes on all of them through the real service.
+
+| # | Severity | Finding | Fix |
+|---|---|---|---|
+| N1 | Blocking | An unauthenticated JSON body within the 1 MiB limit was still parsed: `{"sql": "select 1", "x": [[], [], ...]}` (about 350,000 empty lists) parsed to about 25 MB, on the event loop, because REST read and parsed a refused request's body to fingerprint its SQL, and kept it while the refusal was audited. 60 concurrent such requests took a server from 115 MB to 1.6 GB (not returned to the system), and a second burst killed it. MCP over HTTP let the SDK buffer and parse the JSON-RPC message before any tool checked the token (10 requests: +250 MB). README and SECURITY.md said request bodies held at most `max_connections` x `max_request_bytes`, and that requests were bounded before anyone was identified. The SDK's 413 also kept the connection open, reading the rest of the body, and a refused caller's SQL was tokenized into the audit log. | Nothing of a request without valid credentials is parsed or tokenized, on any surface. Credentials come from the headers alone; such a request's body is read in chunks within the size limit only to hash it, and its audit record carries `sha256-body:` over the raw bytes (no SQL text, no objects). MCP over HTTP has warded's own gate in front of the SDK (`BodyLimit`, then the header credentials, then the value count): 401 with `WWW-Authenticate`, and 413 with the connection closed, before the SDK reads a byte; every refusal on the endpoint is audited. A known caller's body is counted on its bytes before it is parsed (`json_values`) and refused above `limits.max_request_values` (new, default 10,000; INVALID_REQUEST, HTTP 400, `details.limit: max_request_values`), fingerprinted by its bytes. Bodies are parsed as UTF-8 only, and only the parsed arguments are kept while the call runs. The service hashes (`sha256-raw:`) and never tokenizes the SQL of a caller whose credentials are refused. Measured on the demo with 10 concurrent 1 MiB bodies of empty lists, twice each: before, REST grew by 139-207 MiB and MCP over HTTP by 155-237 MiB; now 4-6 MiB without credentials (401) and 5-22 MiB with a valid token (400). The README and SECURITY.md state the bounds that hold. |
+| F-a | Low | A server killed together with its zygote and workers (a container stop, a cgroup out-of-memory kill) left `warded-*/worker-*/source-*/duckdb_temp_*` behind, and a server killed by the out-of-memory killer an empty runtime directory, while SECURITY.md and the changelog said spill files were removed however the server stopped. | Each runtime directory holds an owner lock (`owner.lock`): an exclusive `flock` the server process takes when it makes the directory and holds while it is in use; the file names the owner's pid and start time. The next process to open a sandbox removes every `warded-*` directory in the temporary directory that belongs to its user and has an owner lock nobody holds (`sweep_runtimes`). The docs say which cleanup applies when. |
+| F-b | Low | The "16 KiB header limit" held only for headers that arrived in pieces: h11's `max_incomplete_event_size` bounds a head that is still incomplete, so a 17,000-byte header sent in one write was served. | `BodyLimit` refuses a request line with headers over 16 KiB with 431 before routing (INVALID_REQUEST, `details.limit: max_header_bytes`), audited on tool routes; h11 still answers 400 to an incomplete head past 16 KiB. The docs give the transient bound: one read of the socket, up to 256 KiB. |
+| F-c | Nit | `tests/plan/test_plan_execute.py` used addresses at x.org, a real domain; two other tests used made-up ones. | Reserved example domains (RFC 2606); none other is left in the tree. |
+| F-d | Note | One authenticated chunked stream over the limit got a TCP reset instead of the 413. | Documented, not changed (below). |
+
+Decisions:
+
+- **Identity before parsing, on every surface.** Section 7 read an unauthenticated body,
+  within the limit, to fingerprint the SQL it carried, and let the MCP SDK parse before
+  any tool checked the token. Both are reversed: a surface decides from the headers
+  whether the caller is known before it reads the body, and an unknown caller's body is
+  never parsed or tokenized. The service enforces the same rule for every caller, so a
+  surface that passes an unknown caller's SQL along still gets it hashed, not tokenized.
+- **Hash the body, do not drop it.** Reading the body in chunks to hash it holds one
+  chunk at a time and keeps repeated probes correlatable in the audit log; answering at
+  once and closing the connection would reset clients that only forgot their token
+  (F-d). `sha256-body:` is a fourth fingerprint form beside `sha256:`, `sha256-tokens:`
+  and `sha256-raw:`, so records never mix what was hashed. It is also used when a known
+  caller's body is refused before it is parsed (not a JSON object, too many values).
+- **Count, then parse.** `json_values` counts the `[`, `{`, `,` and `:` outside strings:
+  every array element, object member and nested array or object adds at least one, so
+  the count bounds what any parser builds. It works on bytes in linear time: escaped
+  backslashes and quotes are dropped first (in UTF-8 these bytes stand only for
+  themselves, which is why JSON is now read as UTF-8 only), then every byte that is not a
+  quote or structure, and what remains alternates between strings and structure. It
+  stops where a parser would stop (an unterminated string, two strings in a row) or one
+  step past the limit, so a hostile megabyte costs a few milliseconds. Measured with
+  `tracemalloc`, the worst shapes cost at most 95 bytes per counted value; the
+  documentation says 128 to leave room for other Python versions, plus four bytes per
+  byte of text (strings outside the Basic Multilingual Plane take four bytes per
+  character). The default of 10,000 values bounds a 1 MiB body's parse to about 5 MiB
+  and leaves room for semantic `in` filters of thousands of values; an SQL string counts
+  as one value however many commas it holds. A nesting-depth limit would not help: the
+  amplification comes from width, and depth is already bounded by the parser.
+- **Parse on the event loop, not in a thread pool behind a semaphore.** `json.loads`
+  holds the GIL for the whole parse, so a parse in a thread lets the event loop run no
+  more than a parse on it; the event loop already parses one body at a time, so at most
+  one parse's peak (the decoded text and the objects built so far) exists at once; and
+  with the count in front, a parse takes milliseconds. A semaphore would add machinery
+  that bounds nothing more.
+- **No stripping of unknown fields.** Dropping unknown fields after parsing would turn an
+  unknown argument from INVALID_REQUEST into silence, and buys nothing once the count
+  bounds the whole body. The raw bytes are released as soon as the body is parsed.
+- **A gate in front of the MCP SDK, not the SDK's token verifier.** The SDK reads and
+  parses a request before any tool runs, and its `TokenVerifier` needs OAuth settings
+  that static tokens do not have. A pure ASGI gate keeps identity in warded's one
+  resolver. Every request to the MCP endpoint now needs credentials, `initialize` and
+  `tools/list` included, as the MCP authorization spec expects of a protected server.
+  Refusals are JSON-RPC errors with `id` null (the request was never read) and the
+  `ErrorDetail` as `data`, which the SDK's client surfaces to its caller; they are
+  audited with the endpoint's path as the tool, as the tool is unknown. `/healthz` and
+  unknown paths pass through, unaudited, as on REST. The SDK's own body limit stays,
+  behind the gate.
+- **Owner locks, not pid files.** The kernel releases a `flock` however its holder ends,
+  so a lock that can be taken means the owner is gone. A pid can be reused, the same pid
+  names different processes in different pid namespaces (containers sharing a temporary
+  directory), and a start time is only unique within one boot. The lock file is made
+  and locked under another name, then renamed, so a sweep never finds a new directory
+  unlocked; directories without one (other programs, older versions) are never touched.
+  The sweep runs when a process makes its runtime directory, which is server start.
+- **431 for whole heads over 16 KiB.** The limit becomes true as stated for every request
+  that reaches the application, at the cost of one sum over the headers. The bytes held
+  meanwhile are bounded by the socket read size, not by this check.
+- **The reset stays (F-d).** A body over the limit is answered with 413 and the
+  connection is closed without reading the rest, so a client cannot make the server read
+  past the limit. TCP resets a connection that is closed with unread data, so a client
+  still sending may see the reset before it reads the 413. Reading the rest to deliver
+  the answer cleanly (a lingering close) would let any client make the server read
+  without bound; uvicorn offers no bounded form of it. A client that declares the length
+  and sends `Expect: 100-continue` gets the 413 before it sends the body.
+- **Connections, as counted.** `server.max_connections` is uvicorn's
+  `limit_concurrency`, which counts open connections, idle keep-alive ones included, and
+  requests in progress. The docs now say so; slow and idle clients remain a reverse
+  proxy's concern (DESIGN 12.4).
+- **Contract changes.** `LimitsConfig` gains `max_request_values` (default 10,000, at
+  least 100). `Warded.refuse` takes `fingerprint`; the audit record's `sql_fingerprint`
+  may be `sha256-body:`, and is `sha256-raw:` for SQL whose caller was refused.
+  `warded.sandbox` gains `OWNER_LOCK` and `sweep_runtimes`; `warded.surfaces.serving`
+  gains `credentials`, `admitted`, `body_fingerprint`, `body_digest`, `json_values` and
+  the error builders, and `BodyLimit`'s refusal callback receives the error and status.
+  REST no longer decodes UTF-16 or UTF-32 JSON. The JSON Schemas are regenerated.
+- **Known limits** are in DESIGN 12.4: slow and idle HTTP clients, the reset, the
+  transient head bound, and spill files of a killed server until the next one starts
+  (with the sandbox on, as the same user, with the same temporary directory).

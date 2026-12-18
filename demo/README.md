@@ -347,8 +347,9 @@ curl -s -H "Authorization: Bearer demo-mo-token" http://127.0.0.1:8790/v1/whoami
 ```
 
 An MCP client over HTTP sends `Authorization: Bearer demo-mo-token` on every request.
-Without a token REST answers 401 (and audits the refusal); `/healthz` and `/readyz`
-stay open and answer only `{"status": "ok"}`.
+Without a valid token both servers answer 401 (and audit the refusal) before they parse
+anything of the request; `/healthz` (and REST's `/readyz`) stay open and answer only
+`{"status": "ok"}`.
 
 ### 6. Run the evals
 

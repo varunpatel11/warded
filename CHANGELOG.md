@@ -41,8 +41,12 @@ First release, not yet tagged.
   `limits.max_spill_mb` (default 1,024) and removed when the worker exits.
 - **HTTP limits**: REST and MCP over HTTP refuse a request body above
   `limits.max_request_bytes` (default the larger of 1 MiB and 8 x `max_sql_chars`) with
-  413 before reading it; at most `server.max_connections` (default 64) connections are
-  served at once.
+  413 before reading it, and a request line with headers over 16 KiB; check credentials
+  from the headers before reading any body, and never parse the body of a request
+  without valid credentials; count a known caller's body before parsing it and refuse
+  more than `limits.max_request_values` (default 10,000) JSON values. At most
+  `server.max_connections` (default 64) connections are open at once, idle keep-alive
+  ones included. MCP over HTTP has warded's own gate in front of the MCP SDK.
 - **Service and surfaces**: the `Warded` service (identity, one active role, limits,
   concurrency budgets, audit on every call); MCP over stdio and stateless Streamable
   HTTP with nine read-only tools; a REST API; a CLI (`warded check`, `ls`, `describe`,
@@ -59,8 +63,8 @@ First release, not yet tagged.
 
 ### Security
 
-Fixed before release, after four rounds of security review (details in
-[docs/DECISIONS.md](docs/DECISIONS.md) sections 4, 5, 6 and 7):
+Fixed before release, after five rounds of security review (details in
+[docs/DECISIONS.md](docs/DECISIONS.md) sections 4 to 8):
 
 - Critical: a self-reference inside `WITH RECURSIVE` could reach DuckDB as an unbound
   table and be read ungoverned. CTEs are now bound by the strictest recursion rule and
@@ -113,8 +117,10 @@ Fixed before release, after four rounds of security review (details in
   connection cap.
 - DuckDB spilled beside the source database or in the working directory, up to 90% of
   the free disk, and killed workers left their files behind. Spill files now live only
-  in each worker's private directory, within `limits.max_spill_mb`, removed once the
-  worker has exited however it stopped; if the server dies, the zygote removes them.
+  in each worker's private directory, within `limits.max_spill_mb`. While the server
+  runs, it removes a worker's files once the worker has exited, however the worker
+  stopped; if the server dies, the zygote removes them; if the zygote is killed with it,
+  the next server to start a sandbox removes them (see the fifth review below).
 - A lambda that ignores its element (`list_transform(..., x -> '<1,000 characters>')`,
   or one returning a list under `flatten`) passed the size model; what a lambda adds is
   now counted once per element.
@@ -126,3 +132,23 @@ Fixed before release, after four rounds of security review (details in
   call arrives, and starting a worker counts against it under the memory watchdog. The
   zygote stops when the last service using it closes. The package metadata names Linux
   and macOS, not "OS Independent".
+- An unauthenticated JSON body within the size limit was still parsed: 1 MiB of empty
+  lists became about 25 MB of Python objects, on the event loop, and REST read it to
+  fingerprint its SQL; 60 concurrent requests took a server from 115 MB to 1.6 GB, and a
+  second burst killed it. MCP over HTTP let its SDK buffer and parse the JSON-RPC body
+  before any tool checked the token. Now neither surface parses or tokenizes anything of
+  a request without valid credentials: its body is only hashed as it arrives
+  (`sha256-body:` in the audit record), and MCP over HTTP has warded's own gate in front
+  of the SDK (401, and 413 with the connection closed, before the SDK reads a byte). A
+  known caller's body is counted before it is parsed: above `limits.max_request_values`
+  (new, default 10,000) JSON values it is INVALID_REQUEST. JSON is read as UTF-8 only.
+  The service hashes, and never tokenizes, the SQL of a caller whose credentials are
+  refused. Measured with 10 concurrent such bodies: +4 to +22 MiB, from +140 to +240 MiB.
+- A server killed together with its zygote (a container stop, a cgroup out-of-memory
+  kill) left its runtime directory and any spill files behind. Each runtime directory
+  now holds an owner lock, and the next sandbox to start removes the directories whose
+  lock nobody holds.
+- The 16 KiB limit on a request line with headers held only for headers that arrived in
+  pieces; a head that arrives whole is now refused with 431 above it too. A client still
+  sending an oversized body may see the connection reset before it reads the 413
+  (documented).

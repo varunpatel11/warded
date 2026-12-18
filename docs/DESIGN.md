@@ -308,6 +308,7 @@ limits:
   cache_ttl_s: 0                 # 0 = fragment cache off
   max_sql_chars: 100000
   max_request_bytes: null        # HTTP body limit; null = max(1 MiB, 8 x max_sql_chars)
+  max_request_values: 10000      # JSON values per HTTP body, counted before it is parsed
   sandbox: true                  # query tools in sandbox workers (needs fork)
   max_memory_mb: 1024            # per worker; stopped above it
   max_spill_mb: 1024             # DuckDB spill disk per worker; 0 = no spilling
@@ -668,8 +669,11 @@ EMEA through the propagated row rules.
 One JSON line per tool call (`src/warded/audit/events.py`), success or failure,
 including discovery and explain calls: time, query id, surface, tool, subject, active
 role and auth method, outcome, error code/family/stage, mode, pinned source, SQL
-fingerprint (`sha256:` over the parsed SQL with literals removed; for SQL refused before
-or by the guard, `sha256-tokens:` over its tokens, so blocked attempts are searchable too),
+fingerprint (`sha256:` over the parsed SQL with literals removed; for a known caller's
+SQL refused before or by the guard, `sha256-tokens:` over its tokens, so blocked
+attempts are searchable too; `sha256-raw:` over SQL that cannot be tokenized, is longer
+than `max_sql_chars`, or comes from a caller whose credentials were refused, which is
+never tokenized; `sha256-body:` over an HTTP request body that was never parsed),
 caller SQL with literals redacted by default, semantic request shape (metrics, dimensions, filter fields, grain;
 no values), objects named, physical relations scanned (recorded **before**
 authorization, so probing shows), columns, unresolved names (semantic-layer misses),
@@ -677,9 +681,13 @@ row rules and masks applied, fragments with row counts and timings, rows returne
 truncated, cached, duration and config version. Never recorded: result rows,
 credentials, tokens, cursor contents. When `audit.required` is true (default) a call
 whose record cannot be written fails and returns nothing. Requests refused before a tool
-runs are recorded too (on REST: no credentials, a wrong token, a body that is not a JSON
-object, an unknown argument), with the SQL they carried fingerprinted from its tokens;
-requests that reach no tool (unknown paths, the health endpoints) are not audited.
+runs are recorded too (on REST and MCP over HTTP: no credentials, a wrong token, a body
+or headers over the size limits, a body that is not a JSON object or holds too many
+values, an unknown argument). A refused request's body is fingerprinted by its bytes
+(`sha256-body:`) unless the caller is known and its arguments were parsed, when its SQL
+is fingerprinted from its tokens. On MCP over HTTP a refusal made before the SDK read
+the request is recorded with the endpoint's path (`/mcp`) as its tool. Requests that
+reach no tool (unknown paths, the health endpoints) are not audited.
 
 ---
 
@@ -825,11 +833,12 @@ working directory), within its share of `max_spill_mb`.
 | built values | defence in depth, not the guarantee (that is the worker memory limit below): every value a query builds, followed through CTEs, derived tables, set operations and subqueries (`warded.sql.sizes`), is bounded at 1,000,000 characters from literals (`MAX_SIZED_ARGUMENT`) and 10,000 copies of values read (`MAX_DATA_UNITS`); builders add or multiply their inputs' bounds; an aggregate multiplies both parts of what one row contributes by 1,000 rows per group, so an aggregate of an aggregate counts 1,000,000 copies; format strings are parsed completely (printf with positional arguments and every flag, and `{}` format specs); a value that grows in every step of a recursive CTE, a product of two data-dependent sizes, string or list aggregates over a window, a format string the parser cannot read and any function without a size rule are refused; sizes and format strings must be literals | LIMIT_EXCEEDED (guard) |
 | single value | `max_value_bytes`, checked on every value fetched from a source or the federation engine, and again when shaping | RESULT_TOO_LARGE |
 | statement time | `statement_timeout_s` 30 s, or the role's lower limit, passed to every connector call (backend setting + watchdog) | TIMEOUT |
-| end-to-end time | `request_timeout_s` 60 s, from the moment the call enters the service (before its SQL is recorded and its identity resolved) to the answer; starting a worker counts against it; with the sandbox on, the server stops the worker 0.5 s after the deadline, whatever stage it is in (start, guard, bind, plan, execute) | TIMEOUT (`details.stage: request` when the time ran out before the call could start, `sandbox` when the worker was stopped or could not start in time) |
+| end-to-end time | `request_timeout_s` 60 s, from the moment the call enters the service (before its identity is resolved and its SQL recorded) to the answer; starting a worker counts against it; with the sandbox on, the server stops the worker 0.5 s after the deadline, whatever stage it is in (start, guard, bind, plan, execute) | TIMEOUT (`details.stage: request` when the time ran out before the call could start, `sandbox` when the worker was stopped or could not start in time) |
 | worker memory | `max_memory_mb` 1,024 per worker (sandbox on, Linux): resident memory checked every 10 ms, while the worker starts and while it runs a call | RESULT_TOO_LARGE (`details.limit: max_memory_mb`); INTERNAL_ERROR while starting |
 | spill disk | `max_spill_mb` 1,024 per worker, split evenly over the DuckDB databases it can open (each DuckDB source, one federation engine), in its private directory; no spilling outside workers | RESULT_TOO_LARGE |
-| request body | `max_request_bytes`, default the larger of 1 MiB and 8 x `max_sql_chars` (REST and MCP over HTTP), checked before the body is read | HTTP 413; on REST an INVALID_REQUEST `ErrorDetail` with `details.limit: max_request_bytes` |
-| HTTP connections | `server.max_connections` 64 connections served at once; request line and headers 16 KiB (h11) | HTTP 503; HTTP 400 |
+| request body | `max_request_bytes`, default the larger of 1 MiB and 8 x `max_sql_chars` (REST and MCP over HTTP), checked before the body is read | HTTP 413, closing the connection; INVALID_REQUEST with `details.limit: max_request_bytes` (on MCP over HTTP inside a JSON-RPC error) |
+| request values | `max_request_values` 10,000 JSON values per body (REST and MCP over HTTP), counted on its bytes before it is parsed; a body without valid credentials is never parsed | HTTP 400, INVALID_REQUEST with `details.limit: max_request_values` |
+| HTTP connections | `server.max_connections` 64 open connections (idle keep-alive ones included) or requests in progress; request line and headers 16 KiB | HTTP 503; HTTP 400 from h11 while the head is incomplete, 431 (INVALID_REQUEST, `details.limit: max_header_bytes`) once it is whole |
 | reply size | 256 MiB of JSON per call from a worker | RESULT_TOO_LARGE (`details.limit: reply_bytes`) |
 | concurrency | 8 global, 4 per principal | BUSY with `retry_after_s` |
 | cross-source fragment | `fragment_max_rows` 100,000 | FRAGMENT_TOO_LARGE |
@@ -895,11 +904,16 @@ key, and answers one call at a time over a Unix socket. Replies are JSON, never 
   under the process's runtime directory (`warded-*` in the system temporary directory),
   at most `max_spill_mb` per worker, split evenly over the DuckDB databases it can open;
   everywhere else DuckDB's `temp_directory` is empty, so nothing is written beside a
-  source database or in the working directory. The server removes a worker's directory
-  once the worker has exited, however it stopped (recycled, stopped at a limit, killed
-  by anything else), and `close()` waits for that. The runtime directory is removed when
-  the last sandbox closes; if the server dies, the zygote stops the workers still running
-  and removes it.
+  source database or in the working directory. While the server runs, it removes a
+  worker's directory once the worker has exited, however the worker stopped (recycled,
+  stopped at a limit, killed by anything else), and `close()` waits for that. The
+  runtime directory is removed when the last sandbox closes; if the server dies, the
+  zygote stops the workers still running and removes it. If the zygote is killed with
+  the server (a container stop, a cgroup out-of-memory kill), nothing is left to clean
+  up: the runtime directory holds an owner lock (`owner.lock`, an exclusive `flock` the
+  server holds while the directory is in use, naming its pid and start time), and the
+  next process to open a sandbox removes every `warded-*` directory of its user whose
+  lock nobody holds.
 - **Pool.** Workers are started on demand and kept while idle; admission (8 calls at
   once by default) bounds how many exist, so the worst case is `max_concurrent_queries`
   x `max_memory_mb` of worker memory while all are busy. A worker is retired after a call
@@ -1025,7 +1039,14 @@ descriptions, so prose alone goes stale).
 
 Transports: stdio (local identity fixed at launch) and Streamable HTTP
 (`stateless_http=True`, `json_response=True`, bearer token per request). Tool handlers
-are async and run the core in a worker thread.
+are async and run the core in a worker thread. Over Streamable HTTP, warded's own gate
+sits in front of the SDK, with the limits of 10.2: a request to the MCP endpoint
+(`initialize` and `tools/list` included) reaches the SDK only with credentials that
+resolve (else 401 with `WWW-Authenticate: Bearer`; its body is hashed for the audit
+record, never parsed), a body within `max_request_bytes` (else 413, closing the
+connection) and `max_request_values` (else 400), and headers within 16 KiB (else 431).
+Refusals are JSON-RPC errors with `id` null and the `ErrorDetail` as `data`, audited with
+the endpoint's path as the tool; `/healthz` and unknown paths pass through, unaudited.
 
 ### 10.2 REST
 
@@ -1038,15 +1059,22 @@ query parameters. Errors return `ErrorDetail` with the code's HTTP status and
 `Retry-After` where relevant. OpenAPI is generated by FastAPI from the same models,
 including every GET route's parameters.
 
-Before any route runs, a body larger than `limits.max_request_bytes` is refused with 413
-(INVALID_REQUEST, `details.limit: max_request_bytes`): at once when `Content-Length`
-declares it, else as soon as the bytes read pass the limit; the connection is closed, so
-the rest is never read. Credentials are checked from the headers before a body is read:
-a request without valid credentials is UNAUTHENTICATED whatever its body holds, and its
-body is read, within the limit, only to fingerprint its SQL for the audit record. Every
-such refusal on a tool route is audited. The server runs uvicorn with the h11 parser (16
-KiB of request line and headers) and at most `server.max_connections` connections at once;
-MCP over Streamable HTTP has the same body limit, from the SDK's own middleware.
+Before any route runs, a request line with headers over 16 KiB is refused with 431
+(INVALID_REQUEST, `details.limit: max_header_bytes`), and a body larger than
+`limits.max_request_bytes` with 413 (INVALID_REQUEST, `details.limit:
+max_request_bytes`): at once when `Content-Length` declares it, else as soon as the bytes
+read pass the limit; the connection is closed, so the rest is never read. Credentials are
+checked from the headers before a body is read: a request without valid credentials is
+UNAUTHENTICATED whatever its body holds, and its body is never parsed or tokenized; it
+is read in chunks, within the limit, only to hash it for the audit record
+(`sha256-body:`). A known caller's body is counted on its bytes before it is parsed (the
+`[`, `{`, `,` and `:` outside strings, `warded.surfaces.serving.json_values`): above
+`limits.max_request_values` it is INVALID_REQUEST (`details.limit: max_request_values`)
+and is not parsed. Bodies are parsed as UTF-8 only, one at a time on the event loop.
+Every such refusal on a tool route is audited. The server runs uvicorn with the h11
+parser (which answers 400 to a request line with headers still incomplete after 16 KiB)
+and at most `server.max_connections` open connections; MCP over Streamable HTTP has the
+same limits, from warded's gate (10.1).
 
 ### 10.3 CLI
 
@@ -1166,8 +1194,8 @@ COLUMN_DENIED.
 | T17 | Excluded model field read back through a join key | exclusions closed over relationship keys; POLICY_KEY_EXPOSED lint | policy and service tests |
 | T18 | SQL on a source the role may only browse | source gate before parsing and again in govern | service and policy tests |
 | T19 | Allow-list checked in one dialect, SQL run in another | function check against the executing source; hub fallback | planner tests, corpus `xs-015` |
-| T20 | Resource exhaustion before identity: huge or endless request bodies, many connections, long headers | body limit checked before reading (declared and streamed); credentials checked before any body; connection cap; h11 header limit | `tests/service/test_security_review_4.py` (a live server's memory stays flat under 16 MB bodies) |
-| T21 | Disk exhaustion or leftovers from DuckDB spilling | spilling only in workers, into private directories capped by `max_spill_mb` and removed after every exit; never beside a source or in the working directory | `tests/service/test_security_review_4.py` |
+| T20 | Resource exhaustion before identity: huge or endless request bodies, bodies that parse to many times their size, many connections, long headers | body limit checked before reading (declared and streamed); credentials checked from the headers before any body, on REST and in a gate in front of the MCP SDK; a body without valid credentials hashed as it arrives, never parsed or tokenized; a known caller's body counted before it is parsed (`max_request_values`); connection cap; 16 KiB header limit (h11, then 431) | `tests/service/test_security_review_4.py`, `tests/service/test_security_review_5.py` (live servers' memory stays flat under 16 MB bodies and under 1 MiB bodies of empty lists; nothing parses or tokenizes a refused request) |
+| T21 | Disk exhaustion or leftovers from DuckDB spilling | spilling only in workers, into private directories capped by `max_spill_mb`, removed after every exit, by the zygote when the server dies, and by the next server when both were killed (owner locks); never beside a source or in the working directory | `tests/service/test_security_review_4.py`, `tests/service/test_security_review_5.py` |
 
 ### 12.4 Residual risks (documented, not solved in v1)
 
@@ -1208,10 +1236,24 @@ COLUMN_DENIED.
   temporary directory (`TMPDIR`). Where that is a tmpfs, spilled data takes memory outside
   `max_memory_mb`, up to `max_spill_mb` per worker: point `TMPDIR` at a disk, or set
   `max_spill_mb: 0`.
-- **Slow HTTP clients.** uvicorn has no timeout for reading a request body, so a client
-  that sends slowly holds one of `server.max_connections` connections (memory stays
-  bounded by the body limit). Put a reverse proxy with read timeouts in front of a server
-  exposed beyond a trusted network.
+- **Slow and idle HTTP clients.** uvicorn has no timeout for reading a request body, so
+  a client that sends slowly holds one of `server.max_connections` connections (memory
+  stays bounded by the body limit). The cap is uvicorn's `limit_concurrency`, which
+  counts open connections, idle keep-alive ones included (closed after uvicorn's 5 s
+  keep-alive timeout), and requests in progress. Put a reverse proxy with read timeouts
+  in front of a server exposed beyond a trusted network.
+- **A reset instead of a 413.** A body over `max_request_bytes` is answered with 413 and
+  the connection closed without reading the rest. A client still sending at that moment
+  may see the connection reset before it reads the answer; reading the rest to avoid
+  that would let any client make the server read without bound.
+- **Request heads up to one socket read.** h11 refuses a request line with headers still
+  incomplete after 16 KiB, and warded one that arrives whole over 16 KiB (431), but a
+  head that arrives whole in one read of the socket (up to 256 KiB) is held while it is
+  parsed and refused.
+- **Spill files of a killed server.** When a server is killed together with its zygote,
+  its runtime directory and any spill files stay until the next server starts a sandbox
+  as the same user with the same temporary directory. Directories without an owner lock
+  are never removed by warded.
 - **Element counts of lists joined with `||`.** The size model bounds a list's element
   count by its size; a list concatenated with `||`, which the model cannot tell from a
   string, can hold one element more per `||` than that. The worker memory limit covers

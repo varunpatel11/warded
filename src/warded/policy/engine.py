@@ -486,15 +486,20 @@ class PolicyEngineImpl:
             )
         if not requested.columns:
             return
-        grant = most_specific_grant(self.grants(ctx), path)
-        columns_rule = grant.columns if grant is not None else None
-        for column in sorted(requested.columns):
-            if not column_allowed(columns_rule, column):
-                raise WardedError(
-                    ErrorCode.COLUMN_DENIED,
-                    f"Your role {ctx.role!r} may not read {column!r} of {requested.address}.",
-                    details={"column": column, "relation": str(requested.address)},
-                )
+        if requested.address.is_semantic:  # model fields: the grant's column rules
+            grant = most_specific_grant(self.grants(ctx), path)
+            columns_rule = grant.columns if grant is not None else None
+            refused = [c for c in sorted(requested.columns) if not column_allowed(columns_rule, c)]
+        else:  # raw columns: only denied ones; hidden and unknown ones fail as UNKNOWN_COLUMN
+            relation = self._catalog.get(requested.address)
+            denied = {c.lower() for c in self.column_policy(ctx, relation, "sql").denied}
+            refused = [c for c in sorted(requested.columns) if c.lower() in denied]
+        if refused:
+            raise WardedError(
+                ErrorCode.COLUMN_DENIED,
+                f"Your role {ctx.role!r} may not read {refused[0]!r} of {requested.address}.",
+                details={"column": refused[0], "relation": str(requested.address)},
+            )
 
     # ------------------------------------------------------------------ explain, lint
 
@@ -655,17 +660,35 @@ def _column_denied(name: str) -> WardedError:
     )
 
 
+def _scope_columns(scope: Scope) -> list[exp.Column]:
+    """Columns of one scope, including the unqualified ones SQLGlot leaves out of
+    ``Scope.columns`` (for example in HAVING, where they could be output aliases)."""
+    found = list(scope.columns)
+    seen = {id(c) for c in found}
+    for column in scope.expression.find_all(exp.Column):
+        if id(column) not in seen and column.find_ancestor(exp.Query) is scope.expression:
+            found.append(column)
+    return found
+
+
+def _in_projection(column: exp.Expr, select: exp.Expr) -> bool:
+    node: exp.Expr | None = column
+    while node is not None and node is not select:
+        if node.parent is select and node.arg_key == "expressions":
+            return True
+        node = node.parent
+    return False
+
+
 def _check_scan_columns(qualified: exp.Expr, policies: Mapping[str, ScanPolicy]) -> None:
     """Every column read from a scan must be one of its visible columns."""
     visible = {sid: {c.name.lower() for c in p.visible_columns} for sid, p in policies.items()}
     denied = {sid: {c.lower() for c in p.denied_columns} for sid, p in policies.items()}
     for scope in _scopes(qualified):
-        aliases = (
-            {n.lower() for n in scope.expression.named_selects}
-            if isinstance(scope.expression, exp.Select)
-            else set()
-        )
-        for column in scope.columns:
+        select = scope.expression
+        projections = select.expressions if isinstance(select, exp.Select) else []
+        aliases = {p.alias.lower() for p in projections if isinstance(p, exp.Alias)}
+        for column in _scope_columns(scope):
             if isinstance(column.this, exp.Star):
                 continue
             name = column.name.lower()
@@ -685,8 +708,8 @@ def _check_scan_columns(qualified: exp.Expr, policies: Mapping[str, ScanPolicy])
                     f"Unknown column {column.name!r}.",
                     candidates=sorted(c.name for c in policies[scan_id].visible_columns),
                 )
-            if name in aliases:
-                continue
+            if name in aliases and not _in_projection(column, select):
+                continue  # ORDER BY / HAVING / GROUP BY reference to an output alias
             for source in scope.sources.values():
                 if isinstance(source, exp.Table):
                     scan_id = _scan_id_of(source)

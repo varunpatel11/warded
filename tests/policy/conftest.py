@@ -150,7 +150,7 @@ def shim_column_lineage(
                     and isinstance(source, exp.Table)
                     and source.name.startswith("__warded_")
                 ):
-                    inputs.append((source.name, n.name.split(".")[-1]))
+                    inputs.append((source.name, n.name.split(".")[-1].strip('"')))
         except Exception:  # shim: lineage is best effort here
             inputs = []
         if select.find(exp.Window):

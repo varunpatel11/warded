@@ -168,6 +168,14 @@ class _Compiler:
             raise _config_error(f"row rule SQL does not parse: {exc}") from None
         if isinstance(tree, exp.Query):
             raise _config_error("row rule SQL must be a predicate, not a query")
+        root: list[exp.Expr] = [tree]
+
+        def swap(node: exp.Expr, new: exp.Expr) -> None:
+            if node is root[0]:
+                root[0] = new
+            else:
+                node.replace(new)
+
         for placeholder in list(tree.find_all(exp.Placeholder)):
             name = placeholder.name
             if not name:
@@ -175,15 +183,16 @@ class _Compiler:
             value = _attribute(self.principal, name, sql=True)
             parent = placeholder.parent
             if isinstance(value, str):
-                placeholder.replace(exp.Literal.string(value))
+                swap(placeholder, exp.Literal.string(value))
             elif isinstance(parent, exp.In) and parent.expressions == [placeholder]:
-                parent.replace(_membership(parent.this.copy(), tuple(value)))
+                swap(parent, _membership(parent.this.copy(), tuple(value)))
             elif len(value) == 1:
-                placeholder.replace(exp.Literal.string(value[0]))
+                swap(placeholder, exp.Literal.string(value[0]))
             else:
                 raise _config_error(
                     f"list attribute {name!r} can only be used as 'column IN (:{name})'"
                 )
+        tree = root[0]
         _qualify_outer(tree)
         return exp.Paren(this=tree)
 

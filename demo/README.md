@@ -213,8 +213,8 @@ uv run warded --as mo grants shop.default.main.orders
 ```
 
 ```text
-error CROSS_SOURCE_DENIED (CROSS_SOURCE_DENIED): Your role may not read source 'shop' with SQL.
-hint: Query sources your role can read, or use a semantic metric.
+error UNKNOWN_RELATION (RELATION_DENIED): No relation named 'shop.orders' is visible to you.
+hint: Check candidates, or call list_namespace or search_glossary to find the name.
 
 error COLUMN_DENIED (COLUMN_DENIED): Your role 'marketing' may not read 'email' of semantic.default.commerce.customers.
 
@@ -227,7 +227,8 @@ verdict: denied
 summary: Role 'marketing' has no grant that lets it see 'shop.default.main.orders'.
 ```
 
-- Raw SQL on `shop` is refused: marketing has no SQL grant on any shop relation.
+- Raw SQL on `shop` fails as if `shop` did not exist: marketing cannot discover any
+  shop relation, so `shop.orders` gets the same answer as a made-up `zzz.orders`.
 - Customer-level fields are refused (case c13), and so is `orders.customer_id`: it joins
   to the excluded `customers.id`, so it carries the same values and is excluded with it.
 - `grants` (`explain_grants`) answers in mo's own terms. `roles_that_allow` stays empty
@@ -346,14 +347,15 @@ curl -s -H "Authorization: Bearer demo-mo-token" http://127.0.0.1:8790/v1/whoami
 ```
 
 An MCP client over HTTP sends `Authorization: Bearer demo-mo-token` on every request.
-Without a token REST answers 401; `/healthz` and `/readyz` stay open.
+Without a token REST answers 401 (and audits the refusal); `/healthz` and `/readyz`
+stay open and answer only `{"status": "ok"}`.
 
 ### 6. Run the evals
 
 ```bash
 uv run pytest -m eval                                   # both suites through the service
 uv run warded eval semantic                             # 20/20
-uv run warded eval governance                           # 218 cases: 0 leaks, 0 over-blocks
+uv run warded eval governance                           # 225 cases: 0 leaks, 0 over-blocks
 ```
 
 See [../evals/README.md](../evals/README.md) for the suites, the measured results and

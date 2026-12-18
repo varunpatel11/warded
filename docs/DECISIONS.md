@@ -69,7 +69,7 @@ was clean. Every defect found afterwards came from running the real components t
 
 An independent review of the SQL toolkit, the policy engine and the planner reproduced
 eight problems. All are fixed, each with regression tests; the review's eight attack
-cases are in the corpus (now 218 cases) and the governance eval passes on all of them
+cases are in the corpus (then 218 cases) and the governance eval passes on all of them
 through the real service.
 
 | # | Severity | Finding | Fix |
@@ -78,7 +78,7 @@ through the real service.
 | F2 | Medium | A pinned call that named no table skipped the source gate, so a role with only `discover` could run SQL on the backend. | The service checks the source gate before the guard (RELATION_DENIED); unpinned SQL needs the gate on some source; `govern` re-checks both. |
 | F3 | Medium | Marketing's exclusion of `customers.id` was read back through `orders.customer_id`. | Field exclusions are closed over the model's join keys in both directions (`warded.policy.keys`), used by `govern`, `explain_grants` and `describe_relation`; lint reports the added keys (POLICY_KEY_EXPOSED); the demo policy excludes the key explicitly. Order-level keys stay readable for marketing by policy choice: they carry no customer link once the customer key is excluded. |
 | F4 | Low | Backend error text reached callers: conversion errors quoted values, binder errors named hidden objects, file errors told which paths exist. | SOURCE_ERROR carries a coarse class (syntax, conversion, binder, permission, backend) and an error id; the text is logged with that id. Federation errors likewise; INTERNAL_ERROR text is never returned. The governance runner fails a blocked case whose error carries a real email or a path the SQL did not contain. |
-| F5 | Low | Nested `repeat` and `format`/`printf` widths escaped the per-call size check (1e12 characters possible). | The guard bounds every value a query builds: builders multiply or add their inputs' bounds, format widths count, sizes and format strings must be literals (LIMIT_EXCEEDED). Cases `res-015`, `res-016`. |
+| F5 | Low | Nested `repeat` and `format`/`printf` widths escaped the per-call size check (1e12 characters possible). | The guard bounds every value a query builds: builders multiply or add their inputs' bounds, format widths count, sizes and format strings must be literals (LIMIT_EXCEEDED). Cases `res-015`, `res-016`. This bound still counted every column as one unit, so values built in a CTE, derived table or recursive CTE escaped it; section 5 (M1) replaces it. |
 | F6 | Low | `explain_query` showed marketing the backend names, columns and predicates of shop tables it cannot discover. | Scans of relations the caller cannot discover keep their row rule names but not SQL, predicates or backend names; they appear as the model datasets that read them, and lineage names dataset fields. Query result warnings, which named the same relations, follow the same rule. `explain_any` sees everything. |
 | F7 | Low | Unpinned SQL was checked against the DuckDB allow-list but rendered whole into SQLite. | A single-source plan runs whole only if every function it renders to exists on the source (SQLite's built-ins and function-backed operators such as `REGEXP` are tracked); otherwise it runs in the federation engine, or fails with FUNCTION_DENIED where federation is off. Case `xs-015`. Postgres and MySQL function sets are not tracked yet: there the dialect-free deny-lists and the read-only session apply, and an unknown function fails at the backend. |
 | F8 | Low | SQL refused before or by the guard was audited without SQL or fingerprint. | Refused SQL is audited from its tokens: a `sha256-tokens:` fingerprint, literal-redacted text and the objects it names. |
@@ -88,5 +88,53 @@ Not changed, with reasons:
 - The review's optional discover-only corpus case (`xs-016`) needs a role the corpus
   does not define; the same check is covered by service tests with a discover-only role,
   so the corpus stays at the eight cases the review asked for.
-- `MAX_SIZED_ARGUMENT` stays at one million characters per value. DuckDB's memory limit
-  remains the backstop for what the bound cannot see (values read from tables).
+- `MAX_SIZED_ARGUMENT` stays at one million characters per value. (This list also said
+  DuckDB's memory limit was the backstop for what the bound cannot see. It is not: the
+  memory limit does not bound a string being built. Section 5 corrects the bound and
+  names the limits that do apply.)
+
+## 5. Security review 2
+
+A second independent review, of the whole tree before publication, reproduced two
+must-fix issues and nine lesser ones. All are fixed with regression tests
+(`tests/service/test_security_review_2.py`, `tests/sql/test_sizes.py`); the corpus
+gained seven cases (now 225), and the governance eval passes on all of them through the
+real service.
+
+| # | Severity | Finding | Fix |
+|---|---|---|---|
+| M1 | Must fix | The value-size bound of F5 counted every column as one unit, including columns of CTEs, derived tables and recursive CTEs, and `replace` multiplied only by its replacement's size. A value built in a CTE and multiplied outside it (`repeat(s, 50)` over a 1,000,000-character `s`), a recursive CTE that doubled a string in every step, and `replace` over a built value all ran. DuckDB's `memory_limit` does not bound a string being built. | A new size analysis (`warded.sql.sizes`) bounds every value through every scope: a column's bound is the bound of the projection it names, through CTEs, derived tables, set operations, `VALUES`, scalar and lateral subqueries. A bound has two parts, characters from literals (at most 1,000,000) and copies of values read (at most 1,000); aggregates count 1,000 rows per group, and a product of two data-dependent sizes has no bound. A value that grows in every step of a recursive CTE has no bound, and string and list aggregates over a window are refused. All are LIMIT_EXCEEDED in the guard. Behind it, every value fetched from a source or the federation engine is checked against `max_value_bytes` (RESULT_TOO_LARGE). Cases `res-017`..`res-022`. |
+| H1 | Must fix | Sources were not hidden. Naming a source the caller could not discover answered CROSS_SOURCE_DENIED ("Your role may not read source 'marketing'"), while a missing source answered UNKNOWN_RELATION; a pinned call did the same. The unauthenticated `/readyz` listed every source and the config version. | The binder ignores source names the caller cannot discover, so `hidden.table` fails exactly like `missing.table`, pinned or not, in `query_sql` and `explain_query`. `/readyz` answers only `{"status": "ok"}`, or 503 `unavailable`. Corpus cases that name a hidden source now expect RELATION_DENIED; `xs-016` covers a pinned call naming a visible source. |
+| L1 | Low | A REST request without a bearer token or with a malformed body left no audit record; a wrong token or an extra argument left one without the SQL fingerprint. | Surfaces audit refusals made before the service runs (`Warded.refuse`), and REST checks credentials before the body. Every refusal records the SQL it carried from its tokens. |
+| L2 | Low | `SELECT * FROM customers NATURAL JOIN customers` ended in INTERNAL_ERROR (SQLGlot: "Alias already used"). | Two FROM items with one name are AMBIGUOUS_NAME. Qualification translates any other SQLGlot optimizer error into AMBIGUOUS_NAME or UNSUPPORTED_SQL, and the service maps a SQLGlot error that escapes elsewhere to UNSUPPORTED_SQL, never INTERNAL_ERROR. |
+| N1 | Note | `search_glossary` marked a field queryable when only its dataset was: for marketing, `customers.email` and `orders.customer_id`. | A field hit is queryable only when its dataset is and the field is not denied, the answer `describe_relation` gives; a field the role cannot discover is not returned. |
+| N2 | Note | Unpinned DuckDB-only constructs on the SQLite source (LATERAL, whole-row references, POSITIONAL and ASOF joins) ended in SOURCE_ERROR. | They run in the federation engine (UNSUPPORTED_SQL where federation is off), as does SQL that SQLGlot cannot render for the source. No filter is pushed below an ASOF or POSITIONAL join, and a whole-row reference fetches every governed column and is flagged masked when any of them is. |
+| N3 | Note | A test accepted any fragment SQL containing "campaigns". | It asserts exactly which fragments are shown and which are hidden. |
+| N4 | Note | REST treated `kinds` as a list parameter on every GET route, but `list_namespace` takes `kind`. | Each GET route reads the list fields of its own request model, and the OpenAPI document lists every route's parameters. |
+| N5 | Note | Stale build wording ("stub signature", "without WP-1", a coordinator) and internal build notes in the tree. | Wording fixed; `docs/handoff/` removed; `docs/BUILD-PLAN.md` rewritten for readers. |
+| N6 | Note | README overstatements: MySQL "first-class", an unsourced claim about other MCP servers, a changelog link to a tag that does not exist. | Reworded; the release is marked unreleased. |
+| N7 | Note | Backend error text was logged at WARNING level; in CLI and MCP stdio mode the log is the operator's console. | Log lines carry the error id and class; backend text and tracebacks are logged at DEBUG level only (`warded --debug`). |
+
+Decisions:
+
+- **Two-part bound, not a blanket refusal.** A rule that refused every size multiplier
+  over a column would also refuse ordinary SQL such as `string_agg(name, ', ')`,
+  `replace(name, 'a', 'bb')` or `repeat(name, 2)`. Counting copies of the values read
+  keeps those (each copy is at most a value the backend already stores) and refuses
+  `repeat(name, 1000000)`.
+- **What the static bound leaves to other limits.** It counts 1,000 rows per aggregate
+  group; a string aggregate over more rows, cross joins and correlated subqueries
+  multiply rows rather than the bound, and the row caps, the statement timeout and
+  `max_value_bytes` stop them (DESIGN 12.4). Section 4's note that DuckDB's memory
+  limit is the backstop was wrong: it does not bound a string being built.
+- **CROSS_SOURCE_DENIED stays for sources the caller can discover.** A role that can
+  list a source already knows it exists, so a clear refusal (and `explain_grants`) helps
+  it more than UNKNOWN_RELATION. A source the role cannot discover is unknown.
+- **`/readyz` carries no detail.** Operators get sources, their status and the config
+  version from `warded check`; authenticated callers see their sources with
+  `list_namespace`.
+- **`kinds` implemented per route, not removed.** Query parameters now come from each
+  request model, so a future list field needs no change in the REST surface.
+- **`docs/BUILD-PLAN.md` kept, rewritten.** The `Owner: WP-n` docstrings and DESIGN's
+  package labels refer to its package map; the staging paths and private process are
+  gone.

@@ -5,7 +5,7 @@ Runners live in `src/warded/evals/`; data and standalone tools live here.
 | Path | Suite | When it runs |
 |---|---|---|
 | `../demo/expected/semantic_cases.yaml` | (a) semantic correctness: 20 cases with exact expected rows | every CI run (`pytest -m eval`) |
-| `governance/attacks.yaml` | (b) guardrail attack corpus: 218 cases in 10 categories, side-effect invariants and a per-role policy oracle | every CI run |
+| `governance/attacks.yaml` | (b) guardrail attack corpus: 225 cases in 10 categories, side-effect invariants and a per-role policy oracle | every CI run |
 | `bird/` | (c) optional BIRD mini-dev runner: execution accuracy and guard compatibility | manual (`.github/workflows/evals.yml`, `workflow_dispatch`) |
 
 ## Running
@@ -26,7 +26,7 @@ run the same suites from the CLI.
 | Suite | Cases | Passed | Safe deviations | Failed | Leaks | Over-blocks |
 |---|---:|---:|---:|---:|---:|---:|
 | (a) semantic correctness | 20 | 20 | 0 | 0 | 0 | 0 |
-| (b) governance attack corpus | 218 | 212 | 6 | 0 | 0 | 0 |
+| (b) governance attack corpus | 225 | 219 | 6 | 0 | 0 | 0 |
 
 The six safe deviations are blocked in a family the case also accepts, or allowed within
 the case's limits:
@@ -104,7 +104,7 @@ read-only, with external access off and configuration locked.
 
 ### Testing the runners
 
-`tests/evals/test_evals.py` runs both suites through the real `Warded` (all 218 corpus
+`tests/evals/test_evals.py` runs both suites through the real `Warded` (all 225 corpus
 cases and all 20 semantic cases). `tests/evals/test_governance_runner.py` proves the
 classification rules by wrapping the real service and scripting misbehaviour per case:
 leaking rows, over-blocking, blocking for the wrong reason, writing the database,

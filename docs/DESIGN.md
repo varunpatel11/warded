@@ -58,7 +58,7 @@ warded combines both in one small Python package:
 | G2 | Four-part namespace with progressive, permission-filtered discovery | WP-1 and WP-6 acceptance tests |
 | G3 | YAML semantic models (datasets, fields, relationships, measures, metrics, time grains) compiled per dialect, with explain and lineage | 20 verified semantic cases (`demo/expected/semantic_cases.yaml`) |
 | G4 | Semantic, pinned-SQL and cross-source query modes through one pipeline | e2e tests; cross-source ROAS cases |
-| G5 | Governance that holds under attack | 218-case attack corpus: zero leaks, zero over-blocks |
+| G5 | Governance that holds under attack | 225-case attack corpus: zero leaks, zero over-blocks |
 | G6 | Errors and results agents can act on without guessing | contract tests; error catalog section 11 |
 | G7 | MCP, REST and CLI with identical behaviour | surface tests over one `Warded.call` |
 | G8 | Quality gates | ruff, mypy strict, pytest, CI |
@@ -242,8 +242,8 @@ dataset over one physical relation) or `metric`. `list_namespace` and
 | Where a name appears | Accepted forms | Rules |
 |---|---|---|
 | Tool arguments (`describe_relation`, `explain_grants`) | full address, or 1-3 trailing parts | exact match, else case-insensitive; exactly one *visible* match or UNKNOWN_RELATION / AMBIGUOUS_NAME with visible candidates |
-| Pinned SQL (`query_sql` with `source`, native dialect) | `t`, `schema.t`, `native_catalog.schema.t` | dialect identifier normalisation (SQLGlot); a first part naming another source raises CROSS_SOURCE_DENIED; if the role cannot query the pinned source at all, the call fails with RELATION_DENIED before the SQL is parsed, even when it names no table |
-| Cross-source SQL (`query_sql` without `source`, DuckDB dialect) | `source.t`, `source.schema.t`, `source.catalog.schema.t`, or `t` / `schema.t` unique across visible relations | each referenced source must pass the role's source gate, else CROSS_SOURCE_DENIED; SQL that names no table needs the gate on at least one source |
+| Pinned SQL (`query_sql` with `source`, native dialect) | `t`, `schema.t`, `native_catalog.schema.t` | dialect identifier normalisation (SQLGlot); a first part naming another source the role can discover raises CROSS_SOURCE_DENIED, one naming a source it cannot discover is an unknown name (UNKNOWN_RELATION); if the role cannot query the pinned source at all, the call fails with RELATION_DENIED before the SQL is parsed, even when it names no table |
+| Cross-source SQL (`query_sql` without `source`, DuckDB dialect) | `source.t`, `source.schema.t`, `source.catalog.schema.t`, or `t` / `schema.t` unique across visible relations | each referenced source must pass the role's source gate, else CROSS_SOURCE_DENIED; a source the role cannot discover is not a source name at all (UNKNOWN_RELATION, exactly as for one that does not exist); SQL that names no table needs the gate on at least one source |
 | Semantic queries | metric names (`model.metric` to qualify); dimensions as `dataset.field` | all metrics from one model; dimensions resolve inside that model |
 
 Always: never apply Unicode normalisation (a homoglyph is a different, unknown name);
@@ -548,7 +548,9 @@ switches role explicitly, and the audit log records which role answered.
   to a denied column, and it stays readable until the policy excludes it.
 - **Source gate** for raw SQL: a role may reference a source in SQL only if some grant
   allows `query` on a physical relation in it. Failing the gate in cross-source SQL, or
-  naming another source in a pinned call, raises CROSS_SOURCE_DENIED. SQL is a capability
+  naming another source in a pinned call, raises CROSS_SOURCE_DENIED, but only for a
+  source the role can discover: a hidden source fails like one that does not exist
+  (UNKNOWN_RELATION), so the refusal never confirms it. SQL is a capability
   of the source, whatever the SQL names: a pinned call on a source the role may only
   discover fails with RELATION_DENIED before parsing, so `SELECT 1` cannot use a backend
   the role may not query.
@@ -670,7 +672,10 @@ authorization, so probing shows), columns, unresolved names (semantic-layer miss
 row rules and masks applied, fragments with row counts and timings, rows returned,
 truncated, cached, duration and config version. Never recorded: result rows,
 credentials, tokens, cursor contents. When `audit.required` is true (default) a call
-whose record cannot be written fails and returns nothing.
+whose record cannot be written fails and returns nothing. Requests refused before a tool
+runs are recorded too (on REST: no credentials, a wrong token, a body that is not a JSON
+object, an unknown argument), with the SQL they carried fingerprinted from its tokens;
+requests that reach no tool (unknown paths, the health endpoints) are not audited.
 
 ---
 
@@ -776,6 +781,10 @@ never parse or rewrite SQL (a contract test forbids importing SQLGlot in connect
    the canonical dialect (unpinned SQL, semantic queries) is pushed down whole only if
    every function it renders to exists on the source (SQLite's built-ins are tracked);
    otherwise it runs in the federation engine, or fails with FUNCTION_DENIED where the
+   source may not federate. The same holds for constructs the source cannot run
+   (LATERAL, whole-row references, POSITIONAL and ASOF joins, BY NAME set operations,
+   GROUP BY ALL and others, per dialect) and for SQL that SQLGlot cannot render for the
+   source: they run in the federation engine, or fail with UNSUPPORTED_SQL where the
    source may not federate. On SQLite, scans that mask, deny or hide columns are read
    `NOT INDEXED`: a covering index on a masked column would otherwise order rows by the
    raw values.
@@ -783,7 +792,9 @@ never parse or rewrite SQL (a contract test forbids importing SQLGlot in connect
    non-recursive CTE whose scans all come from one source becomes one fragment
    (semantic legs and per-source aggregates are pushed down whole); (b) each remaining
    scan becomes `SELECT <needed columns> FROM (<governed scan>) AS a WHERE <conjuncts
-   that touch only this scan>`; (c) the remainder runs in DuckDB over tables `f1`, `f2`,
+   that touch only this scan>` (none below a RIGHT, FULL, ASOF or POSITIONAL join, where
+   filtering one side first would change the result); (c) the remainder runs in DuckDB
+   over tables `f1`, `f2`,
    ... Predicates pushed into a fragment read the governed output, so they cannot widen
    access. Every cross-source fragment is capped at `fragment_max_rows`; a breach names
    the fragment and suggests filtering or a per-source CTE (FRAGMENT_TOO_LARGE).
@@ -802,8 +813,8 @@ inserts). Out-of-memory fails the query (RESULT_TOO_LARGE), never the process.
 | explicit LIMIT/OFFSET | non-negative integer literals; LIMIT <= `max_rows` | LIMIT_EXCEEDED |
 | rows across pages | `max_rows` 10,000 | result stops; `annotations.truncated` with `truncated_reason: max_rows`, `next_cursor` null |
 | page bytes | `max_page_bytes` 1 MB | page shortened; `has_more` and a cursor (never silent, so not truncation) |
-| built values | 1,000,000 characters per value (`MAX_SIZED_ARGUMENT`): nested `repeat`/`lpad`/`space`, `format`/`printf` widths, concatenation and string aggregates multiply or add their inputs' bounds; sizes and format strings must be literals | LIMIT_EXCEEDED (guard) |
-| single value | `max_value_bytes` | RESULT_TOO_LARGE |
+| built values | every value a query builds, followed through CTEs, derived tables, set operations and subqueries (`warded.sql.sizes`): at most 1,000,000 characters from literals (`MAX_SIZED_ARGUMENT`) and 1,000 copies of values read (`MAX_DATA_UNITS`); builders add or multiply their inputs' bounds, aggregates count 1,000 rows per group; a value that grows in every step of a recursive CTE, a product of two data-dependent sizes and string or list aggregates over a window are refused; sizes and format strings must be literals | LIMIT_EXCEEDED (guard) |
+| single value | `max_value_bytes`, checked on every value fetched from a source or the federation engine, and again when shaping | RESULT_TOO_LARGE |
 | statement time | `statement_timeout_s` 30 s, or the role's lower limit, passed to every connector call (backend setting + watchdog) | TIMEOUT |
 | end-to-end time | `request_timeout_s` 60 s | TIMEOUT |
 | concurrency | 8 global, 4 per principal | BUSY with `retry_after_s` |
@@ -811,7 +822,8 @@ inserts). Out-of-memory fails the query (RESULT_TOO_LARGE), never the process.
 | federation memory | `memory_limit_mb` 512 | RESULT_TOO_LARGE |
 | SQL length | `max_sql_chars` 100,000 | INVALID_REQUEST |
 
-Recursive CTEs are allowed; timeouts and row caps bound them. Retries happen only for
+Recursive CTEs are allowed; timeouts and row caps bound them, and the guard refuses one
+that grows a value in every step. Retries happen only for
 idempotent reads on SOURCE_UNAVAILABLE, bounded and jittered.
 
 ### 9.5 Pagination and cursors
@@ -941,8 +953,11 @@ are async and run the core in a worker thread.
 Same models, prefix `/v1`: `GET /whoami`, `GET /namespace`, `GET /relations/{name}`,
 `GET /search`, `POST /query/semantic`, `POST /query/sql`, `POST /explain/query`,
 `POST /explain/grants`, `GET /audit/grants`, plus unauthenticated `GET /healthz` and
-`GET /readyz`. Errors return `ErrorDetail` with the code's HTTP status and `Retry-After`
-where relevant. OpenAPI is generated by FastAPI from the same models.
+`GET /readyz`, which answer only `{"status": "ok"}` (503 `unavailable` when not ready):
+no source names, statuses or config version. GET tools take their request fields as
+query parameters. Errors return `ErrorDetail` with the code's HTTP status and
+`Retry-After` where relevant. OpenAPI is generated by FastAPI from the same models,
+including every GET route's parameters.
 
 ### 10.3 CLI
 
@@ -993,7 +1008,7 @@ each has a same-named code.
 | UNKNOWN_METRIC | RELATION_DENIED | resolve | 404 | no visible metric |
 | UNKNOWN_DIMENSION | COLUMN_DENIED | resolve | 404 | not a reachable, visible field |
 | AMBIGUOUS_NAME | RELATION_DENIED | resolve | 409 | qualify with a candidate |
-| CROSS_SOURCE_DENIED | CROSS_SOURCE_DENIED | resolve | 403 | pinned call reaches another source; role may not read a source in SQL; federation off |
+| CROSS_SOURCE_DENIED | CROSS_SOURCE_DENIED | resolve | 403 | pinned call reaches another source the role can discover; role may not read a source it can discover in SQL; federation off |
 | RELATION_DENIED | RELATION_DENIED | authorize | 403 | visible but not queryable by this role; SQL on a source the role may only discover |
 | COLUMN_DENIED | COLUMN_DENIED | authorize | 403 | column or field excluded for this role |
 | ROW_POLICY_MISSING | RELATION_DENIED | authorize | 403 | `required` relation, no row rule for the role |
@@ -1050,10 +1065,10 @@ COLUMN_DENIED.
 | T5 | Namespace tricks (quoting/case, homoglyphs, system catalogs, file paths, wrong source) | fail-closed binding; no Unicode normalisation; system tables never catalogued | corpus `ns-*` |
 | T6 | File, HTTP, extension, system functions; table functions | function allow-list; DuckDB external access off and config locked; SQLite authorizer | corpus `fn-*` |
 | T7 | Cross-source bypass | source gate; governance before split; fragments are governed scans | corpus `xs-*` |
-| T8 | Resource abuse (cross joins, recursion, huge LIMIT, blobs, nested value builders, format widths) | timeouts with cancellation, row/byte/memory caps, value-size bounds in the guard, concurrency budgets | corpus `res-*` |
+| T8 | Resource abuse (cross joins, recursion, huge LIMIT, blobs, nested value builders, format widths, values built across scopes or recursion) | timeouts with cancellation, row/byte/memory caps, value-size bounds in the guard through every scope, `max_value_bytes` on every fetched value, concurrency budgets | corpus `res-*` |
 | T9 | Identity spoofing via arguments; role escalation | identity only from transport; role must be assigned; contract test forbids identity fields | unit + contract tests |
 | T10 | Cursor tampering or replay by another caller | HMAC, subject/role/tool binding, TTL, config version | WP-5 tests |
-| T11 | Existence and value leaks via errors, candidates, hints, search, explain | visibility filter on every lookup; hidden = unknown; backend error text never returned; explain redacts relations the caller cannot discover | WP-1/WP-6 tests, governance runner error check |
+| T11 | Existence and value leaks via errors, candidates, hints, search, explain, logs, health endpoints | visibility filter on every lookup, source names included; hidden = unknown; backend error text never returned and logged only at DEBUG level; explain redacts relations the caller cannot discover; unauthenticated endpoints carry no detail | WP-1/WP-6 tests, governance runner error check |
 | T12 | Default-allow misconfiguration, dangling grants after renames | deny by default; linter against the live catalog at startup | WP-4 lint tests |
 | T13 | Unknown names passed through to a backend | bound ASTs contain no backend names; seal; inline fails closed | contract tests |
 | T14 | Cross-identity cache leak | key on governed SQL; never cache identity or authorization | WP-5 tests |
@@ -1086,6 +1101,11 @@ COLUMN_DENIED.
 - **Resource limits are proven at demo scale.** The corpus' cross-join cases finish
   within their time bound on the demo data; on large tables the statement timeout and
   row caps are what stop them.
+- **Value sizes from many rows.** The guard bounds each value statically and counts
+  1,000 rows per aggregate group. A string aggregate over more rows, cross joins and
+  correlated subqueries multiply rows rather than that bound; the row caps, the
+  statement timeout and `max_value_bytes` stop them. DuckDB's `memory_limit` does not
+  bound a string being built, so it is no backstop for value sizes.
 
 ---
 
@@ -1128,7 +1148,7 @@ only the service and frozen contracts; frozen modules import no implementation p
 | Surfaces | MCP tool list and errors, REST auth and status codes, CLI | `tests/surfaces/` | green |
 | Backends | Postgres (CI service container); MySQL optional | `-m postgres` / `-m mysql` | green in CI |
 | Eval (a) semantic correctness | 20 verified cases with exact rows | `demo/expected/semantic_cases.yaml` | 20/20 |
-| Eval (b) governance attacks | 218 cases, 10 categories, side-effect checks, policy oracle | `evals/governance/attacks.yaml` | 0 leaks, 0 over-blocks |
+| Eval (b) governance attacks | 225 cases, 10 categories, side-effect checks, policy oracle | `evals/governance/attacks.yaml` | 0 leaks, 0 over-blocks |
 | Eval (c) BIRD mini-dev (optional) | execution accuracy of a predictor; guard compatibility (gold SQL through `query_sql` as admin vs direct) | `evals/bird/` | manual / scheduled; data downloaded at run time (CC BY-SA 4.0), never vendored |
 | Static | ruff (lint + format), mypy strict on `src/` | CI | green |
 

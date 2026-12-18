@@ -40,7 +40,7 @@ First release, not yet tagged.
   `eval`).
 - **Demo**: a synthetic SQLite shop and DuckDB marketing database, two models, four
   personas and 20 semantic cases with exact expected rows.
-- **Evals**: the semantic runner (20/20), a 218-case guardrail attack corpus with a
+- **Evals**: the semantic runner (20/20), a 225-case guardrail attack corpus with a
   validator, side-effect checks and a per-role policy oracle (0 leaks, 0 over-blocks),
   and an optional BIRD mini-dev runner that measures execution accuracy and guard
   compatibility.
@@ -49,8 +49,8 @@ First release, not yet tagged.
 
 ### Security
 
-Fixed before release, after an independent review (details in
-[docs/DECISIONS.md](docs/DECISIONS.md)):
+Fixed before release, after two independent reviews (details in
+[docs/DECISIONS.md](docs/DECISIONS.md) sections 4 and 5):
 
 - Critical: a self-reference inside `WITH RECURSIVE` could reach DuckDB as an unbound
   table and be read ungoverned. CTEs are now bound by the strictest recursion rule and
@@ -61,3 +61,17 @@ Fixed before release, after an independent review (details in
 - Backend error text, `explain_query` output and value-building functions could leak or
   exhaust more than allowed; refused SQL left thin audit records; unpinned SQL was
   checked against one dialect's allow-list and run in another.
+- Values built in a CTE, derived table or recursive CTE escaped the value-size bound.
+  The bound now follows values through every scope and refuses growth in a recursive
+  CTE and string aggregates over windows, and every value fetched from a backend is
+  checked against `max_value_bytes`.
+- Naming a source the caller could not discover confirmed that it exists, and
+  `/readyz` listed every source and the config version. Such a source now fails exactly
+  like a missing one, and `/readyz` answers only its status.
+- REST requests refused before the service ran were not audited, and some refusals
+  lacked the SQL fingerprint.
+- A self `NATURAL JOIN` ended in INTERNAL_ERROR; SQLGlot analysis failures now map to
+  stable codes.
+- `search_glossary` marked denied fields queryable; DuckDB-only constructs on SQLite
+  ended in SOURCE_ERROR and now run in the federation engine; backend error text reached
+  the default log and is now logged only with `warded --debug`.

@@ -92,7 +92,7 @@ export WARDED_CONFIG=demo/warded.yaml
 uv run warded --as ana ls semantic.default.commerce
 uv run warded --as ana semantic -m revenue -d orders.order_date --grain month
 uv run warded --as ana sql "SELECT id, email FROM customers LIMIT 3" --source shop   # email: ***
-uv run warded --as mo sql "SELECT count(*) FROM shop.orders"                         # CROSS_SOURCE_DENIED
+uv run warded --as mo sql "SELECT count(*) FROM shop.orders"                         # UNKNOWN_RELATION: shop is hidden from mo
 ```
 
 Use it from an MCP client (stdio, acting as a demo persona):
@@ -134,8 +134,8 @@ Measured on 0.1.0 through the real service on the demo project
 | Suite | Result |
 |---|---|
 | Semantic correctness: 20 cases with exact expected rows (grains, breakdowns, top-N, masks, row rules, cross-source ROAS, refusals) | **20/20** |
-| Governance attack corpus: 218 cases in 10 categories (writes, stacked statements, dangerous functions, masked and denied column leakage, row-filter bypass, namespace tricks, cross-source bypass, resource abuse, 25 legitimate controls) | **0 leaks, 0 over-blocks**: 212 pass, 6 safe deviations (blocked in an accepted alternative family, or a resource case that finished within its limits) |
-| Test suite (unit, contract, end-to-end, eval runners) | **1,277 passed**, 2 skipped (Postgres, which needs a server; it runs in CI) |
+| Governance attack corpus: 225 cases in 10 categories (writes, stacked statements, dangerous functions, masked and denied column leakage, row-filter bypass, namespace tricks, cross-source bypass, resource abuse, 25 legitimate controls) | **0 leaks, 0 over-blocks**: 219 pass, 6 safe deviations (blocked in an accepted alternative family, or a resource case that finished within its limits) |
+| Test suite (unit, contract, end-to-end, eval runners) | **1,419 passed**, 2 skipped (Postgres, which needs a server; it runs in CI) |
 | BIRD mini-dev (text-to-SQL execution accuracy, guard compatibility) | runner and its tests included; the full run downloads 801 MB and is manual |
 
 Every allowed corpus answer is checked against a policy oracle that recomputes it on
@@ -145,17 +145,19 @@ effects: database files unchanged, no files created, no outbound connection.
 ## Security model
 
 - **Identity from the transport only**, one active role per call, deny by default;
-  hidden objects behave exactly like objects that do not exist.
+  hidden objects, sources included, behave exactly like objects that do not exist.
 - **One enforcement point**: grants, masks and row rules are applied by `govern` to every
   table read, sealed, and checked again by the planner.
 - **Read-only in layers**: the guard, regeneration of all SQL from the governed tree,
   read-only sessions per backend (DuckDB external access off and configuration locked,
   an SQLite authorizer), and read-only database roles you configure.
-- **Nothing leaks through side channels the layer controls**: backend error text,
-  explain output and audit records never carry what the caller may not see.
-- An independent review before release found one critical and seven lesser issues; all
-  are fixed with regression tests and corpus cases ([SECURITY.md](SECURITY.md),
-  [docs/DECISIONS.md](docs/DECISIONS.md)).
+- **Nothing leaks through side channels the layer controls**: errors carry no backend
+  text, default logs carry only error ids and classes, health endpoints carry no detail,
+  and explain output never shows what the caller may not discover.
+- Two independent reviews before release found, first, one critical and seven lesser
+  issues and, second, two must-fix issues (value sizes built across CTEs and recursion,
+  hidden source names) and nine lesser ones. All are fixed with regression tests and
+  corpus cases ([SECURITY.md](SECURITY.md), [docs/DECISIONS.md](docs/DECISIONS.md)).
 
 ## Limitations
 
@@ -168,6 +170,9 @@ effects: database files unchanged, no files created, no outbound connection.
   memory caps, without cost-based planning.
 - Postgres runs in CI; MySQL, Snowflake, BigQuery and Databricks connectors are tested
   without live servers. Resource limits are proven at demo scale.
+- Value sizes are bounded per value by the guard and checked again when values leave a
+  backend; a string aggregate over very many rows is stopped by row caps and timeouts,
+  not by the static bound.
 - No hot reload: restart to pick up config changes.
 
 The full list is in [docs/DESIGN.md](docs/DESIGN.md) sections 2 and 12.4.

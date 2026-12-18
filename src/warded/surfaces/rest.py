@@ -21,16 +21,192 @@ GET      /healthz, /readyz           liveness, readiness (no auth)
 Identity: ``Authorization: Bearer <token>`` (or the trusted header). Errors: the
 ``ErrorDetail`` body with ``ErrorSpec.http_status``; ``Retry-After`` for BUSY and
 SOURCE_UNAVAILABLE. Endpoints are sync ``def`` so FastAPI runs them in its threadpool.
+
+Arguments are validated by ``Warded.call`` against the contract models (not by FastAPI),
+so a bad argument is the same INVALID_REQUEST ``ErrorDetail`` as on MCP and the CLI.
+Request bodies are therefore declared as JSON objects whose OpenAPI schema is the
+contract model's.
 """
 
 from __future__ import annotations
 
-from fastapi import FastAPI
+import logging
+import math
+from collections.abc import Callable
+from typing import Any
 
-from warded.service import Warded
+from fastapi import Body, FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel
+
+from warded.context import Credentials
+from warded.contracts import TOOL_MODELS
+from warded.errors import ErrorCode, ErrorDetail, WardedError
+from warded.service import Warded, error_detail
+from warded.types import Surface
 
 __all__ = ["create_app"]
 
+logger = logging.getLogger("warded.rest")
 
-def create_app(app: Warded) -> FastAPI:
-    raise NotImplementedError("WP-6: create_app")
+_PROXY_SECRET_HEADER = "x-warded-proxy-secret"  # noqa: S105 - a header name, not a secret
+_RETRY_CODES = frozenset({ErrorCode.BUSY, ErrorCode.SOURCE_UNAVAILABLE})
+_LIST_PARAMS = frozenset({"kinds"})
+
+
+def _prefix(app: Warded, prefix: str | None) -> str:
+    if prefix is None:
+        config = getattr(app, "config", None)
+        prefix = config.project.server.rest_prefix if config is not None else "/v1"
+    prefix = "/" + prefix.strip("/")
+    return "" if prefix == "/" else prefix
+
+
+def _error_response(detail: ErrorDetail, status: int) -> JSONResponse:
+    headers: dict[str, str] = {}
+    if detail.code in _RETRY_CODES:
+        headers["Retry-After"] = str(max(1, math.ceil(detail.retry_after_s or 1.0)))
+    if detail.code is ErrorCode.UNAUTHENTICATED:
+        headers["WWW-Authenticate"] = "Bearer"
+    return JSONResponse(detail.model_dump(mode="json"), status_code=status, headers=headers)
+
+
+def _warded_error_response(error: WardedError) -> JSONResponse:
+    return _error_response(error_detail(error), error.http_status)
+
+
+def _credentials(request: Request) -> Credentials:
+    headers = {k.lower(): v for k, v in request.headers.items()}
+    auth = headers.pop("authorization", None)
+    bearer = auth[7:].strip() or None if auth and auth[:7].lower() == "bearer " else None
+    if bearer is None and _PROXY_SECRET_HEADER not in headers:
+        raise WardedError(
+            ErrorCode.UNAUTHENTICATED, "Send 'Authorization: Bearer <token>' with every request."
+        )
+    return Credentials(surface=Surface.REST, bearer_token=bearer, headers=headers)
+
+
+def _query_arguments(request: Request, **path: Any) -> dict[str, Any]:
+    args: dict[str, Any] = {}
+    for key in request.query_params:
+        values = request.query_params.getlist(key)
+        args[key] = values if key in _LIST_PARAMS else values[-1]
+    args.update(path)
+    return args
+
+
+def _inline(node: Any, defs: dict[str, Any]) -> Any:
+    """Replace local ``$ref``s with their definitions (the contract models have no cycles),
+    so a request schema is self-contained inside the OpenAPI document."""
+    if isinstance(node, dict):
+        ref = node.get("$ref")
+        if isinstance(ref, str) and ref.startswith("#/$defs/"):
+            target = _inline(defs[ref.removeprefix("#/$defs/")], defs)
+            rest = {k: _inline(v, defs) for k, v in node.items() if k != "$ref"}
+            return {**target, **rest}
+        return {k: _inline(v, defs) for k, v in node.items() if k != "$defs"}
+    if isinstance(node, list):
+        return [_inline(v, defs) for v in node]
+    return node
+
+
+def _body_schema(model: type[BaseModel]) -> dict[str, Any]:
+    schema = model.model_json_schema(mode="validation")
+    inlined = _inline(schema, schema.get("$defs", {}))
+    return {"requestBody": {"required": True, "content": {"application/json": {"schema": inlined}}}}
+
+
+def create_app(app: Warded, *, prefix: str | None = None) -> FastAPI:
+    """The REST API over ``app``. ``prefix`` defaults to ``server.rest_prefix``."""
+    api = FastAPI(
+        title="warded",
+        summary="A governed semantic layer for AI agents.",
+        version="1",
+    )
+    base = _prefix(app, prefix)
+
+    @api.exception_handler(WardedError)
+    async def _on_warded_error(request: Request, exc: WardedError) -> JSONResponse:
+        return _warded_error_response(exc)
+
+    @api.exception_handler(RequestValidationError)
+    async def _on_bad_body(request: Request, exc: RequestValidationError) -> JSONResponse:
+        error = WardedError(ErrorCode.INVALID_REQUEST, "The request body must be a JSON object.")
+        return _warded_error_response(error)
+
+    def run(tool: str, request: Request, arguments: dict[str, Any]) -> Response:
+        credentials = _credentials(request)
+        try:
+            result = app.call(tool, credentials, arguments)
+        except WardedError:
+            raise
+        except Exception:
+            logger.exception("tool %s failed outside the service frame", tool)
+            raise WardedError(ErrorCode.INTERNAL_ERROR) from None
+        # The service already returns a validated contract model: serialize it once
+        # (``response_model`` stays on the route for the OpenAPI document only).
+        return Response(content=result.model_dump_json(), media_type="application/json")
+
+    def get_route(path: str, tool: str) -> None:
+        response_model = TOOL_MODELS[tool][1]
+
+        def endpoint(request: Request) -> Any:
+            return run(tool, request, _query_arguments(request, **request.path_params))
+
+        endpoint.__name__ = tool
+        api.add_api_route(
+            base + path,
+            endpoint,
+            methods=["GET"],
+            response_model=response_model,
+            summary=(TOOL_MODELS[tool][0].__doc__ or tool).strip().splitlines()[0],
+            operation_id=tool,
+        )
+
+    def post_route(path: str, tool: str) -> None:
+        request_model, response_model = TOOL_MODELS[tool]
+
+        def endpoint(request: Request, body: dict[str, Any] = Body(...)) -> Any:  # noqa: B008
+            return run(tool, request, body)
+
+        endpoint.__name__ = tool
+        api.add_api_route(
+            base + path,
+            endpoint,
+            methods=["POST"],
+            response_model=response_model,
+            summary=(request_model.__doc__ or tool).strip().splitlines()[0],
+            operation_id=tool,
+            openapi_extra=_body_schema(request_model),
+        )
+
+    routes: list[tuple[Callable[[str, str], None], str, str]] = [
+        (get_route, "/whoami", "whoami"),
+        (get_route, "/namespace", "list_namespace"),
+        (get_route, "/relations/{name:path}", "describe_relation"),
+        (get_route, "/search", "search_glossary"),
+        (post_route, "/query/semantic", "query_semantic"),
+        (post_route, "/query/sql", "query_sql"),
+        (post_route, "/explain/query", "explain_query"),
+        (post_route, "/explain/grants", "explain_grants"),
+        (get_route, "/audit/grants", "audit_grants"),
+    ]
+    for add, path, tool in routes:
+        add(path, tool)
+
+    @api.get("/healthz", include_in_schema=False)
+    def healthz() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @api.get("/readyz", include_in_schema=False)
+    def readyz() -> JSONResponse:
+        health = getattr(app, "health", None)
+        try:
+            facts = health() if callable(health) else {"status": "ok"}
+        except Exception:
+            logger.exception("readiness check failed")
+            return JSONResponse({"status": "unavailable"}, status_code=503)
+        return JSONResponse(facts)
+
+    return api

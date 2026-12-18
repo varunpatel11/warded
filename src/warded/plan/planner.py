@@ -22,16 +22,200 @@ Steps (docs/DESIGN.md section 9.2):
 3. Warnings: unordered pagination, fragments without pushed filters.
 
 Aggregate pushdown below joins and fusing same-connection fragments are future work.
+
+Invariants kept here (never relaxed):
+
+- The governed query and its scans are never mutated; the planner works on copies, and
+  every governed select reaches a backend only through ``inline_scans`` (verbatim).
+- A conjunct is pushed into a scan fragment only when it reads that scan alone, is
+  built from plain comparisons, boolean logic, arithmetic, literals and columns (no
+  functions, subqueries or casts), and the scan is not on the null-supplying side of an
+  outer join. Pushed conjuncts stay in the remainder too, so pushdown only ever
+  reduces fetched rows; it never changes the answer.
+- Column pruning falls back to every governed column whenever a reference cannot be
+  attributed with certainty (stars, unqualified columns, scope analysis failure).
 """
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+from typing import Final
+
+from sqlglot import exp
+from sqlglot.optimizer.scope import Scope, traverse_scope
+
 from warded.config.models import FederationConfig, LimitsConfig
 from warded.context import CallContext
+from warded.errors import ErrorCode, WardedError
 from warded.interfaces import Catalog
-from warded.ir import GovernedQuery, PageSpec, Plan
+from warded.ir import (
+    Fragment,
+    GovernedQuery,
+    GovernedScan,
+    PageSpec,
+    Plan,
+    inline_scans,
+    iter_scan_refs,
+    make_scan_ref,
+    verify_seal,
+)
+from warded.plan.paging import page_take
+from warded.sql.dialects import profile
+from warded.sql.render import paginate, render
 
-__all__ = ["PlannerImpl"]
+__all__ = ["HUB_DIALECT", "PlannerImpl"]
+
+HUB_DIALECT: Final = "duckdb"
+"""Dialect of the remainder: it runs in the federation engine."""
+
+_PUSHABLE_NODES: Final = (
+    exp.Column,
+    exp.Identifier,
+    exp.Literal,
+    exp.Boolean,
+    exp.Null,
+    exp.EQ,
+    exp.NEQ,
+    exp.GT,
+    exp.GTE,
+    exp.LT,
+    exp.LTE,
+    exp.In,
+    exp.Between,
+    exp.Like,
+    exp.ILike,
+    exp.Is,
+    exp.Not,
+    exp.And,
+    exp.Or,
+    exp.Paren,
+    exp.Neg,
+    exp.Add,
+    exp.Sub,
+    exp.Mul,
+    exp.Div,
+)
+
+_UNSAFE_JOIN_SIDES: Final = frozenset({"RIGHT", "FULL"})
+_PLAIN_JOIN_KINDS: Final = frozenset({"", "INNER", "CROSS"})
+
+
+class _FragmentNames:
+    """Hands out ``f1``, ``f2``, ... skipping every identifier the query already uses, so
+    a fragment table can never be shadowed by a caller's CTE or alias."""
+
+    def __init__(self, tree: exp.Expr) -> None:
+        self._used = {i.name.lower() for i in tree.find_all(exp.Identifier)}
+        self._n = 0
+
+    def next(self) -> str:
+        while True:
+            self._n += 1
+            name = f"f{self._n}"
+            if name not in self._used:
+                self._used.add(name)
+                return name
+
+
+def _no_scan_refs(ast: exp.Expr) -> None:
+    for scan_id, _ in iter_scan_refs(ast):
+        raise WardedError(ErrorCode.INTERNAL_ERROR, f"scan {scan_id} was not planned")
+
+
+def _table_names(ast: exp.Expr) -> set[str]:
+    return {
+        t.name.lower()
+        for t in ast.find_all(exp.Table)
+        if not t.args.get("db") and not t.args.get("catalog")
+    }
+
+
+def _has_full_join(ast: exp.Expr) -> bool:
+    return any((j.side or "").upper() == "FULL" for j in ast.find_all(exp.Join))
+
+
+def _is_ordered(governed: GovernedQuery) -> bool:
+    return governed.bound.has_order_by or governed.ast.args.get("order") is not None
+
+
+def _resolve_source(scope: Scope, name: str) -> object:
+    current: Scope | None = scope
+    while current is not None:
+        if name in current.sources:
+            return current.sources[name]
+        current = current.parent
+    return None
+
+
+def _conjuncts(condition: exp.Expr) -> list[exp.Expr]:
+    if isinstance(condition, exp.And):
+        return list(condition.flatten())
+    if isinstance(condition, exp.Paren) and isinstance(condition.this, exp.And):
+        return list(condition.this.flatten())
+    return [condition]
+
+
+def _pushable(conjunct: exp.Expr, alias: str) -> bool:
+    columns = list(conjunct.find_all(exp.Column))
+    if not columns:
+        return False
+    if any(not isinstance(node, _PUSHABLE_NODES) for node in conjunct.walk()):
+        return False
+    return all(c.table == alias and not isinstance(c.this, exp.Star) for c in columns)
+
+
+class _ColumnUse:
+    """Which governed columns each scan reference needs, from scope analysis."""
+
+    def __init__(self, tree: exp.Expr) -> None:
+        self.needed: dict[int, set[str]] = {}
+        self.need_all: set[int] = set()
+        self.scope_of: dict[int, Scope] = {}
+        try:
+            scopes = list(traverse_scope(tree))
+        except Exception:  # analysis is an optimisation only: fall back to no pruning
+            self.ok = False
+            return
+        self.ok = True
+        for scope in scopes:
+            self.scope_of[id(scope.expression)] = scope
+            self._collect(scope)
+
+    def _tables_in(self, scope: Scope) -> Iterable[exp.Table]:
+        return (s for s in scope.sources.values() if isinstance(s, exp.Table))
+
+    def _collect(self, scope: Scope) -> None:
+        for column in scope.columns:
+            name = column.table
+            if not name:
+                self.need_all.update(id(t) for t in self._tables_in(scope))
+                continue
+            source = _resolve_source(scope, name)
+            if not isinstance(source, exp.Table):
+                continue
+            if isinstance(column.this, exp.Star):
+                self.need_all.add(id(source))
+            else:
+                self.needed.setdefault(id(source), set()).add(column.name)
+        for star in scope.expression.find_all(exp.Star):
+            parent = star.parent
+            if isinstance(parent, exp.Column):
+                source = _resolve_source(scope, parent.table) if parent.table else None
+                if isinstance(source, exp.Table):
+                    self.need_all.add(id(source))
+                else:
+                    self.need_all.update(id(t) for t in self._tables_in(scope))
+            elif isinstance(parent, exp.Select):
+                self.need_all.update(id(t) for t in self._tables_in(scope))
+
+    def columns_for(self, table: exp.Table, governed_columns: list[str]) -> list[str]:
+        if not self.ok or id(table) in self.need_all:
+            return governed_columns
+        wanted = self.needed.get(id(table), set())
+        if wanted - set(governed_columns):
+            return governed_columns  # cannot attribute with certainty: fetch everything
+        chosen = [c for c in governed_columns if c in wanted]
+        return chosen or governed_columns[:1]  # keep the row count when no column is read
 
 
 class PlannerImpl:
@@ -46,7 +230,331 @@ class PlannerImpl:
         source_dialects: dict[str, str],
         source_federation: dict[str, bool],
     ) -> None:
-        raise NotImplementedError("WP-5: PlannerImpl")
+        self._catalog = catalog
+        self._limits = limits
+        self._federation = federation
+        self._source_dialects = dict(source_dialects)
+        self._source_federation = dict(source_federation)
+
+    # ------------------------------------------------------------------ config lookups
+
+    def _dialect(self, source: str) -> str:
+        dialect = self._source_dialects.get(source)
+        if dialect:
+            return dialect
+        try:
+            return self._catalog.source(source).dialect
+        except WardedError as exc:
+            raise WardedError(
+                ErrorCode.INTERNAL_ERROR, f"no dialect configured for source {source}"
+            ) from exc
+
+    def _allows_federation(self, source: str) -> bool:
+        if source in self._source_federation:
+            return self._source_federation[source]
+        try:
+            return self._catalog.source(source).federation
+        except WardedError:
+            return False  # unknown source: fail closed
+
+    def _supports(self, ast: exp.Expr, dialect: str) -> bool:
+        return profile(dialect).supports_full_outer_join or not _has_full_join(ast)
+
+    # ------------------------------------------------------------------ entry point
 
     def plan(self, governed: GovernedQuery, page: PageSpec, ctx: CallContext) -> Plan:
-        raise NotImplementedError("WP-5: PlannerImpl.plan")
+        verify_seal(governed)
+        warnings: list[str] = []
+        if page.offset > 0 and not _is_ordered(governed):
+            warnings.append(
+                "unordered_pagination: the query has no ORDER BY, so pages may overlap or"
+                " skip rows."
+            )
+        sources = sorted(governed.sources)
+        pinned = governed.bound.pinned_source
+        if not sources:
+            if pinned is not None:
+                return self._single(governed, page, ctx, pinned, warnings)
+            return self._hub_only(governed, page, ctx, warnings)
+        if len(sources) == 1:
+            (source,) = sources
+            if self._supports(governed.ast, self._dialect(source)):
+                return self._single(governed, page, ctx, source, warnings)
+            if not (self._federation.enabled and self._allows_federation(source)):
+                raise WardedError(
+                    ErrorCode.UNSUPPORTED_SQL,
+                    f"Source {source!r} cannot run FULL OUTER JOIN and the federation engine"
+                    " is not available for it.",
+                    details={"source": source},
+                )
+            warnings.append(
+                f"Source {source!r} cannot run FULL OUTER JOIN; the join ran in the"
+                " federation engine."
+            )
+            return self._federated(governed, page, ctx, warnings)
+        if not self._federation.enabled:
+            raise WardedError(
+                ErrorCode.CROSS_SOURCE_DENIED,
+                "Cross-source queries are disabled (federation.enabled is false).",
+                hint="Query one source at a time, or use a semantic metric.",
+                details={"sources": list(sources)},
+            )
+        refused = [s for s in sources if not self._allows_federation(s)]
+        if refused:
+            raise WardedError(
+                ErrorCode.CROSS_SOURCE_DENIED,
+                f"Source(s) {', '.join(refused)} do not allow cross-source joins.",
+                hint="Query that source on its own (pinned), or use a semantic metric.",
+                details={"sources": list(sources), "refused": list(refused)},
+            )
+        return self._federated(governed, page, ctx, warnings)
+
+    # ------------------------------------------------------------------ single source
+
+    def _single(
+        self,
+        governed: GovernedQuery,
+        page: PageSpec,
+        ctx: CallContext,
+        source: str,
+        warnings: list[str],
+    ) -> Plan:
+        dialect = self._dialect(source)
+        inlined = inline_scans(governed.ast, governed.scans)
+        paged = paginate(
+            inlined, page_size=page.page_size, offset=page.offset, max_rows=page.max_rows
+        )
+        _no_scan_refs(paged)
+        fragment = Fragment(
+            fragment_id="f1",
+            source=source,
+            dialect=dialect,
+            sql=render(paged, dialect=dialect),
+            row_cap=page_take(page),
+            scan_ids=tuple(sorted(governed.scans)),
+            columns=tuple(governed.ast.named_selects),
+            final=True,
+        )
+        return Plan(
+            query_id=ctx.query_id,
+            governed=governed,
+            fragments=(fragment,),
+            remainder_sql=None,
+            page=page,
+            federated=False,
+            output=governed.output,
+            warnings=tuple(warnings),
+        )
+
+    def _hub_only(
+        self, governed: GovernedQuery, page: PageSpec, ctx: CallContext, warnings: list[str]
+    ) -> Plan:
+        """A query that reads no relation (``SELECT 1``) runs in the empty hub engine."""
+        tree = governed.ast.copy()
+        _no_scan_refs(tree)
+        paged = paginate(tree, page_size=page.page_size, offset=page.offset, max_rows=page.max_rows)
+        return Plan(
+            query_id=ctx.query_id,
+            governed=governed,
+            fragments=(),
+            remainder_sql=render(paged, dialect=HUB_DIALECT),
+            page=page,
+            federated=False,
+            output=governed.output,
+            warnings=tuple(warnings),
+        )
+
+    # ------------------------------------------------------------------ cross source
+
+    def _federated(
+        self, governed: GovernedQuery, page: PageSpec, ctx: CallContext, warnings: list[str]
+    ) -> Plan:
+        tree = governed.ast.copy()
+        names = _FragmentNames(tree)
+        fragments: list[Fragment] = []
+        with_ = tree.args.get("with_")
+        if isinstance(with_, exp.With) and not with_.args.get("recursive"):
+            self._push_ctes(tree, with_, governed, names, fragments)
+        self._push_scans(tree, governed, names, fragments, warnings)
+        _no_scan_refs(tree)
+        paged = paginate(tree, page_size=page.page_size, offset=page.offset, max_rows=page.max_rows)
+        return Plan(
+            query_id=ctx.query_id,
+            governed=governed,
+            fragments=tuple(fragments),
+            remainder_sql=render(paged, dialect=HUB_DIALECT),
+            page=page,
+            federated=True,
+            output=governed.output,
+            warnings=tuple(warnings),
+        )
+
+    def _scan(self, governed: GovernedQuery, scan_id: str) -> GovernedScan:
+        scan = governed.scans.get(scan_id)
+        if scan is None:
+            raise WardedError(ErrorCode.INTERNAL_ERROR, f"scan {scan_id} has no governed select")
+        return scan
+
+    def _push_ctes(
+        self,
+        tree: exp.Expr,
+        with_: exp.With,
+        governed: GovernedQuery,
+        names: _FragmentNames,
+        fragments: list[Fragment],
+    ) -> None:
+        ctes: list[exp.CTE] = [c for c in with_.expressions if isinstance(c, exp.CTE)]
+        order = [c.alias_or_name.lower() for c in ctes]
+        by_name: dict[str, exp.CTE] = {}
+        deps: dict[str, list[str]] = {}
+        source_of: dict[str, str | None] = {}  # CTE -> its single source when pushable
+        for key, cte in zip(order, ctes, strict=True):
+            body = cte.this
+            sources = {self._scan(governed, sid).source for sid, _ in iter_scan_refs(body)}
+            cte_deps = [k for k in order[: order.index(key)] if k in _table_names(body)]
+            for dep in cte_deps:
+                dep_source = source_of.get(dep)
+                sources.add(dep_source if dep_source is not None else "\x00not-pushable")
+            pushable = len(sources) == 1 and "\x00not-pushable" not in sources
+            single = next(iter(sources)) if pushable else None
+            if single is not None and not self._supports(body, self._dialect(single)):
+                single = None
+            by_name[key], deps[key], source_of[key] = cte, cte_deps, single
+
+        referenced: set[str] = set()
+        for table in tree.find_all(exp.Table):
+            if table.args.get("db") or table.args.get("catalog"):
+                continue
+            owner = table.find_ancestor(exp.CTE)
+            owner_key = owner.alias_or_name.lower() if owner is not None else ""
+            if by_name.get(owner_key) is owner and source_of.get(owner_key) is not None:
+                continue  # read inside a pushed CTE: travels with that fragment
+            referenced.add(table.name.lower())
+
+        pushed: set[str] = set()
+        for key in order:
+            source = source_of[key]
+            if source is None:
+                continue
+            pushed.add(key)
+            if key not in referenced:
+                continue  # only read by other pushed CTEs (or dead): no fragment of its own
+            cte = by_name[key]
+            closure: set[str] = set()
+            stack = list(deps[key])
+            while stack:
+                dep = stack.pop()
+                if dep not in closure:
+                    closure.add(dep)
+                    stack.extend(deps[dep])
+            body = cte.this.copy()
+            dep_ctes = [by_name[k].copy() for k in order if k in closure]
+            if dep_ctes:
+                inner = body.args.get("with_")
+                if isinstance(inner, exp.With):
+                    inner.set("expressions", [*dep_ctes, *inner.expressions])
+                else:
+                    body.set("with_", exp.With(expressions=dep_ctes))
+            scan_ids = tuple(sorted({sid for sid, _ in iter_scan_refs(body)}))
+            dialect = self._dialect(source)
+            fragment_ast = inline_scans(body, governed.scans)
+            _no_scan_refs(fragment_ast)
+            fid = names.next()
+            fragments.append(
+                Fragment(
+                    fragment_id=fid,
+                    source=source,
+                    dialect=dialect,
+                    sql=render(fragment_ast, dialect=dialect),
+                    row_cap=self._limits.fragment_max_rows,
+                    scan_ids=scan_ids,
+                    columns=tuple(cte.this.named_selects),
+                )
+            )
+            cte.set("this", exp.select("*").from_(exp.Table(this=exp.to_identifier(fid))))
+
+        remaining = [
+            c for k, c in zip(order, ctes, strict=True) if k not in pushed or k in referenced
+        ]
+        if remaining:
+            with_.set("expressions", remaining)
+        else:
+            tree.set("with_", None)
+
+    def _pushed_conjuncts(self, table: exp.Table, alias: str, use: _ColumnUse) -> list[exp.Expr]:
+        parent = table.parent
+        if isinstance(parent, exp.From):
+            join: exp.Join | None = None
+        elif isinstance(parent, exp.Join):
+            join = parent
+        else:
+            return []
+        select = parent.parent
+        if not isinstance(select, exp.Select):
+            return []
+        scope = use.scope_of.get(id(select))
+        if scope is None or scope.sources.get(alias) is not table:
+            return []
+        joins = select.args.get("joins") or []
+        if any((j.side or "").upper() in _UNSAFE_JOIN_SIDES for j in joins):
+            return []
+        if join is not None and (
+            (join.side or "") != "" or (join.kind or "").upper() not in _PLAIN_JOIN_KINDS
+        ):
+            return []  # null-supplying side of an outer join, or a semi/anti/asof join
+        where = select.args.get("where")
+        if not isinstance(where, exp.Where):
+            return []
+        return [c for c in _conjuncts(where.this) if _pushable(c, alias)]
+
+    def _push_scans(
+        self,
+        tree: exp.Expr,
+        governed: GovernedQuery,
+        names: _FragmentNames,
+        fragments: list[Fragment],
+        warnings: list[str],
+    ) -> None:
+        refs = list(iter_scan_refs(tree))
+        if not refs:
+            return
+        use = _ColumnUse(tree)
+        planned: list[tuple[exp.Table, Fragment, str]] = []
+        for scan_id, table in refs:
+            scan = self._scan(governed, scan_id)
+            alias = table.alias_or_name
+            governed_columns = list(scan.select.named_selects)
+            columns = use.columns_for(table, governed_columns)
+            conjuncts = self._pushed_conjuncts(table, alias, use) if use.ok else []
+            fragment_ast = exp.select(
+                *(exp.column(c, table=alias, quoted=True) for c in columns)
+            ).from_(make_scan_ref(scan_id, alias))
+            if conjuncts:
+                fragment_ast = fragment_ast.where(exp.and_(*(c.copy() for c in conjuncts)))
+            inlined = inline_scans(fragment_ast, governed.scans)
+            _no_scan_refs(inlined)
+            dialect = self._dialect(scan.source)
+            fid = names.next()
+            fragment = Fragment(
+                fragment_id=fid,
+                source=scan.source,
+                dialect=dialect,
+                sql=render(inlined, dialect=dialect),
+                row_cap=self._limits.fragment_max_rows,
+                scan_ids=(scan_id,),
+                columns=tuple(columns),
+            )
+            planned.append((table, fragment, alias))
+            if not conjuncts:
+                warnings.append(
+                    f"Fragment {fid} reads every governed row of {scan.address} from"
+                    f" {scan.source} (no filter could be pushed down)."
+                )
+        for table, fragment, alias in planned:
+            fragments.append(fragment)
+            table.replace(
+                exp.Table(
+                    this=exp.to_identifier(fragment.fragment_id),
+                    alias=exp.TableAlias(this=exp.to_identifier(alias, quoted=True)),
+                )
+            )

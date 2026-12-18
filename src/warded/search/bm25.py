@@ -8,6 +8,11 @@ plural ``s``. Parameters k1 = 1.2, b = 0.75. Ties break by name.
 The leaf name of each document (relation or field name) is indexed twice, so a name
 match outranks a passing mention in a description. Hidden semantic fields are not
 indexed. The index is immutable after construction and safe for concurrent searches.
+
+``build_index(..., hidden=...)`` leaves out the columns and fields a role may not see
+(restricted tags). The service builds one such index per role that has any: a hidden
+column must not match a query, show in a snippet, or shift a score (term frequencies,
+document lengths and IDF are all computed without it).
 """
 
 from __future__ import annotations
@@ -15,7 +20,7 @@ from __future__ import annotations
 import math
 import re
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Literal
 
 from warded.contracts import SearchHit
@@ -96,13 +101,21 @@ class BM25Index:
         ]
 
 
-def _relation_text(rel: Relation, extra: Iterable[str]) -> str:
-    parts = [rel.description or "", *extra, " ".join(c.name for c in rel.columns)]
+HiddenNames = Callable[[Relation], frozenset[str]]
+"""Lower-cased columns (physical relation) or fields (model dataset) to leave out."""
+
+
+def _relation_text(rel: Relation, extra: Iterable[str], hidden: frozenset[str]) -> str:
+    columns = " ".join(c.name for c in rel.columns if c.name.lower() not in hidden)
+    parts = [rel.description or "", *extra, columns]
     return ". ".join(p for p in parts if p)
 
 
-def build_index(catalog: Catalog, registry: SemanticRegistry) -> BM25Index:
-    """Index every catalog relation and every semantic object once (by address)."""
+def build_index(
+    catalog: Catalog, registry: SemanticRegistry, *, hidden: HiddenNames | None = None
+) -> BM25Index:
+    """Index every catalog relation and every semantic object once (by address), without
+    the columns and fields ``hidden`` names."""
     docs: list[tuple[str, DocKind, str]] = []
     seen: set[str] = set()
     semantic = {r.address: r for r in registry.relations()}
@@ -112,6 +125,7 @@ def build_index(catalog: Catalog, registry: SemanticRegistry) -> BM25Index:
             continue
         seen.add(key)
         rel = semantic.get(rel.address, rel)
+        left_out = hidden(rel) if hidden is not None else frozenset()
         extra: list[str] = []
         if rel.kind is RelationKind.METRIC:
             mv = registry.metric(rel.address)
@@ -120,9 +134,9 @@ def build_index(catalog: Catalog, registry: SemanticRegistry) -> BM25Index:
             dv = registry.dataset(rel.address)
             extra = [*dv.synonyms, dv.instructions or ""]
             for f in dv.fields:
-                if f.hidden:
+                if f.hidden or f.name.lower() in left_out:
                     continue
                 text = ". ".join(p for p in (f.description or "", *f.synonyms) if p)
                 docs.append((f"{key}.{format_part(f.name)}", "field", text))
-        docs.append((key, rel.kind, _relation_text(rel, extra)))
+        docs.append((key, rel.kind, _relation_text(rel, extra, left_out)))
     return BM25Index(docs)

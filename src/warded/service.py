@@ -112,6 +112,7 @@ from warded.interfaces import (
     Connector,
     CursorCodec,
     Executor,
+    FieldVisibility,
     IdentityResolver,
     Planner,
     PolicyEngine,
@@ -345,6 +346,8 @@ class Warded:
         self._inflight_lock = threading.Lock()
         self._closed = False
         self._role_limits = {role: self._compute_limits(role) for role in config.policies.roles}
+        self._search_lock = threading.Lock()
+        self._role_search: dict[str, SearchIndex] = {}
 
     @classmethod
     def from_project(cls, path: str | Path, *, environ: Mapping[str, str] | None = None) -> Warded:
@@ -434,10 +437,11 @@ class Warded:
         self, credentials: Credentials, request: SearchGlossaryRequest
     ) -> SearchGlossaryResponse:
         def body(ctx: CallContext, draft: _AuditDraft) -> SearchGlossaryResponse:
-            if self._search is None:
+            index = self._search_index(ctx)
+            if index is None:
                 raise _invalid("Glossary search is disabled on this server (search.enabled).")
             kinds = frozenset(request.kinds) if request.kinds else None
-            hits = self._search.search(
+            hits = index.search(
                 request.query,
                 visible=self._visible(ctx),
                 kinds=kinds,
@@ -916,6 +920,49 @@ class Warded:
 
         return visible
 
+    def _search_index(self, ctx: CallContext) -> SearchIndex | None:
+        """The glossary index for the caller's role. A role that restricted tags hide
+        columns or fields from searches its own index, built once without them, so a
+        hidden column never matches, shows in a snippet or shifts a score (security
+        review 3). Other roles share the server's index."""
+        if self._search is None:
+            return None
+        with self._search_lock:
+            cached = self._role_search.get(ctx.role)
+        if cached is not None:
+            return cached
+        left_out: dict[Address, frozenset[str]] = {}
+        for rel in [*self._registry.relations(), *self._catalog.relations()]:
+            if rel.is_physical:
+                names = self._policy.hidden_columns(ctx, rel)
+            elif rel.kind is RelationKind.MODEL:
+                names = self._policy.hidden_fields(ctx, rel.address)
+            else:
+                names = frozenset()
+            if names:
+                left_out[rel.address] = names
+        index: SearchIndex = self._search
+        if left_out:
+            index = build_index(
+                self._catalog,
+                self._registry,
+                hidden=lambda rel: left_out.get(rel.address, frozenset()),
+            )
+        with self._search_lock:
+            return self._role_search.setdefault(ctx.role, index)
+
+    def _field_visibility(self, ctx: CallContext) -> FieldVisibility:
+        """Model fields the caller may see: not those that read a column restricted tags
+        hide from the role (they resolve exactly like fields that do not exist)."""
+        hidden: dict[Address, frozenset[str]] = {}
+
+        def shown(dataset: Address, name: str) -> bool:
+            if dataset not in hidden:
+                hidden[dataset] = self._policy.hidden_fields(ctx, dataset)
+            return name.lower() not in hidden[dataset]
+
+        return shown
+
     def _page_size(self, requested: int | None, limits: LimitsConfig) -> int:
         size = requested or limits.default_page_size
         return max(1, min(size, limits.max_page_size))
@@ -1050,7 +1097,9 @@ class Warded:
         }
         draft.objects = [*spec.metrics, *spec.dimensions]
         try:
-            bound = self._compiler.compile(spec, visible=self._visible(ctx))
+            bound = self._compiler.compile(
+                spec, visible=self._visible(ctx), fields=self._field_visibility(ctx)
+            )
         except WardedError as exc:
             draft.unresolved = _unresolved_names(exc, spec)
             raise
@@ -1477,19 +1526,22 @@ class Warded:
         queryable = self._policy.can(ctx, rel.address.path, Privilege.QUERY)
         access, explanation = self._field_access(ctx, rel.address)
         tags = {c.name: c.tags for c in rel.columns}
+        # explain_grants lists every field the role may see; a field it leaves out reads a
+        # column restricted tags hide, and is counted in hidden_column_count, never shown
+        # (security review 3: it was listed as clear).
         columns = [
             ColumnDescription(
                 name=f.name,
                 type=f.data_type,
                 description=f.description,
-                access=access.get(f.name, ("clear", None))[0],
-                mask=access.get(f.name, ("clear", None))[1],
+                access=access[f.name][0],
+                mask=access[f.name][1],
                 is_time=f.is_time,
                 time_grains=list(f.time_grains),
                 tags=sorted(tags.get(f.name, frozenset())) if detailed else [],
             )
             for f in view.fields
-            if not f.hidden
+            if not f.hidden and f.name in access
         ]
         relationships = [
             RelationshipDescription(
@@ -1542,21 +1594,21 @@ class Warded:
         metric = self._registry.metric(rel.address)
         queryable = self._policy.can(ctx, rel.address.path, Privilege.QUERY)
         model = rel.address.path.parent()
-        denied: dict[str, set[str] | None] = {}
+        usable: dict[str, set[str]] = {}
         dimensions: list[str] = []
         time_dimensions: list[str] = []
         grains: list[TimeGrain] = []
         for dim in self._registry.dimensions_for(rel.address):
             dataset, _, field_name = dim.partition(".")
-            if dataset not in denied:
+            if dataset not in usable:
                 dataset_path = model.child(dataset)
+                usable[dataset] = set()
                 if self._policy.can(ctx, dataset_path, Privilege.DISCOVER):
                     access, _ = self._field_access(ctx, dataset_path.to_address())
-                    denied[dataset] = {n for n, (a, _) in access.items() if a == "denied"}
-                else:
-                    denied[dataset] = None
-            blocked = denied[dataset]
-            if blocked is None or field_name in blocked:
+                    # fields explain_grants lists and does not deny: a hidden field (one
+                    # that reads a column restricted tags hide) is not listed at all
+                    usable[dataset] = {n for n, (a, _) in access.items() if a != "denied"}
+            if field_name not in usable[dataset]:
                 continue
             dimensions.append(dim)
             view = self._registry.dataset(model.child(dataset).to_address())

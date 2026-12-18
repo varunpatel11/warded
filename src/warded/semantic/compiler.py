@@ -40,7 +40,7 @@ from sqlglot import exp
 
 from warded.contracts import Filter, SemanticQuerySpec
 from warded.errors import ErrorCode, WardedError
-from warded.interfaces import Catalog, SemanticRegistry, Visibility
+from warded.interfaces import Catalog, FieldVisibility, SemanticRegistry, Visibility
 from warded.ir import (
     BoundQuery,
     RequestedObject,
@@ -129,7 +129,13 @@ class SemanticCompilerImpl:
 
     # ------------------------------------------------------------------ entry
 
-    def compile(self, query: SemanticQuerySpec, *, visible: Visibility) -> BoundQuery:
+    def compile(
+        self,
+        query: SemanticQuerySpec,
+        *,
+        visible: Visibility,
+        fields: FieldVisibility | None = None,
+    ) -> BoundQuery:
         if not query.metrics:
             raise WardedError(
                 ErrorCode.INVALID_SEMANTIC_QUERY,
@@ -148,7 +154,7 @@ class SemanticCompilerImpl:
         names = [m.name for m in metrics]
         if len(set(names)) != len(names):
             raise WardedError(ErrorCode.INVALID_SEMANTIC_QUERY, "A metric is requested twice.")
-        return _Compilation(model, metrics, query, visible).run()
+        return _Compilation(model, metrics, query, visible, fields).run()
 
     def _metric(self, name: str, visible: Visibility) -> tuple[ModelSpec, MetricSpec]:
         try:
@@ -192,11 +198,13 @@ class _Compilation:
         metrics: list[MetricSpec],
         query: SemanticQuerySpec,
         visible: Visibility,
+        fields: FieldVisibility | None = None,
     ) -> None:
         self.model = model
         self.metrics = metrics
         self.query = query
         self.visible = visible
+        self.fields = fields
         self.scans: dict[str, ScanRef] = {}
         self.requested: dict[str, set[str]] = {}
         self.leg_aggs: dict[str, exp.Expr] = {}
@@ -204,6 +212,16 @@ class _Compilation:
         self.out_exprs: dict[str, exp.Expr] = {}
 
     # ------------------------------------------------------------------ resolution
+
+    def _shown(self, dataset: str, spec: FieldSpec | None) -> bool:
+        """A field the caller may use: not hidden by the model, in a discoverable dataset,
+        and not reading a column restricted tags hide from the caller."""
+        if spec is None or spec.hidden:
+            return False
+        address = self.model.datasets[dataset].address
+        if not self.visible(address.path):
+            return False
+        return self.fields is None or self.fields(address, spec.name)
 
     def field_ref(self, written: str, role: str) -> tuple[str, FieldSpec]:
         model = self.model
@@ -216,9 +234,7 @@ class _Compilation:
             hits = [
                 (ds.name, ds.fields[written])
                 for ds in model.datasets.values()
-                if written in ds.fields
-                and not ds.fields[written].hidden
-                and self.visible(ds.address.path)
+                if written in ds.fields and self._shown(ds.name, ds.fields[written])
             ]
             if len(hits) > 1:
                 raise WardedError(
@@ -228,11 +244,7 @@ class _Compilation:
                 )
         else:
             hits = []
-        found = [
-            (d, s)
-            for d, s in hits
-            if s is not None and not s.hidden and self.visible(model.datasets[d].address.path)
-        ]
+        found = [(d, s) for d, s in hits if s is not None and self._shown(d, s)]
         if not found:
             raise WardedError(
                 ErrorCode.UNKNOWN_DIMENSION,
@@ -248,9 +260,8 @@ class _Compilation:
         pool = [
             f"{d.name}.{f.name}"
             for d in self.model.datasets.values()
-            if self.visible(d.address.path)
             for f in d.fields.values()
-            if not f.hidden
+            if self._shown(d.name, f)
         ]
         return difflib.get_close_matches(written, pool, n=3)
 
@@ -378,9 +389,17 @@ class _Compilation:
         for s in specs:
             assert s.measure is not None
             measure = model.datasets[s.measure[0]].measures[s.measure[1]]
-            needed |= {ds for ds, _ in field_refs(measure.expr, leg.base)}
+            refs = field_refs(measure.expr, leg.base)
             if s.filter is not None:
-                needed |= {ds for ds, _ in field_refs(s.filter, leg.base)}
+                refs += field_refs(s.filter, leg.base)
+            if self.fields is not None and any(
+                ds in model.datasets and not self.fields(model.datasets[ds].address, name)
+                for ds, name in refs
+            ):
+                # The metric aggregates a column restricted tags hide from the caller: it
+                # is as unknown as the column, and the column is never named.
+                raise WardedError(ErrorCode.UNKNOWN_METRIC, f"No visible metric named {s.name!r}.")
+            needed |= {ds for ds, _ in refs}
         steps = model.join_plan(leg.base, needed)
         aliases: dict[str, str] = {}
         for ds in [leg.base, *(st.target for st in steps)]:

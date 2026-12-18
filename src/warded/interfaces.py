@@ -61,6 +61,7 @@ __all__ = [
     "Connector",
     "CursorCodec",
     "Executor",
+    "FieldVisibility",
     "IdentityResolver",
     "NamespaceChild",
     "Planner",
@@ -76,6 +77,10 @@ __all__ = [
 Visibility = Callable[[NamespacePath], bool]
 """True when the current caller may *discover* the node at this path. Every lookup that
 can produce candidates or listings takes one, so hidden names never leak."""
+
+FieldVisibility = Callable[[Address, str], bool]
+"""True when the current caller may see field ``name`` of the model dataset at
+``address`` (a field that reads a column restricted tags hide is not visible)."""
 
 SourceGate = Callable[[str], bool]
 """True when the current caller may read this source with raw SQL (cross-source gate)."""
@@ -212,11 +217,18 @@ class SemanticRegistry(Protocol):
 
 
 class SemanticCompiler(Protocol):
-    def compile(self, query: SemanticQuerySpec, *, visible: Visibility) -> BoundQuery:
+    def compile(
+        self,
+        query: SemanticQuerySpec,
+        *,
+        visible: Visibility,
+        fields: FieldVisibility | None = None,
+    ) -> BoundQuery:
         """Compile a semantic query into a canonical (DuckDB dialect) bound query whose
         scans are the physical relations behind the datasets used. Raises UNKNOWN_METRIC,
         UNKNOWN_DIMENSION, AMBIGUOUS_NAME, INVALID_SEMANTIC_QUERY, INVALID_GRAIN,
-        NO_JOIN_PATH, AMBIGUOUS_JOIN_PATH or FANOUT_RISK. Admission is not checked here."""
+        NO_JOIN_PATH, AMBIGUOUS_JOIN_PATH or FANOUT_RISK. Admission is not checked here.
+        A field ``fields`` rejects resolves exactly like one that does not exist."""
         ...
 
 
@@ -263,6 +275,16 @@ class PolicyEngine(Protocol):
         self, ctx: CallContext, relation: Relation, *, path: Literal["sql", "semantic"]
     ) -> ScanPolicy:
         """Effective policy for one scan. Raises ROW_POLICY_MISSING or ATTRIBUTE_MISSING."""
+        ...
+
+    def hidden_columns(self, ctx: CallContext, relation: Relation) -> frozenset[str]:
+        """Lower-cased columns of a physical relation that restricted tags hide from the
+        active role. A hidden column behaves exactly like one that does not exist."""
+        ...
+
+    def hidden_fields(self, ctx: CallContext, dataset: Address) -> frozenset[str]:
+        """Lower-cased fields of a model dataset that read a hidden column; they behave
+        exactly like fields that do not exist."""
         ...
 
     def govern(self, ctx: CallContext, bound: BoundQuery) -> GovernedQuery:

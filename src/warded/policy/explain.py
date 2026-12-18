@@ -384,12 +384,12 @@ def _column_views(
     if relation.kind is not RelationKind.MODEL:
         return [], 0
     masked: dict[str, MaskKind] = {}
-    hidden_names: set[str] = set()
     for table in _physical_for(engine, relation):
         cols = engine.column_policy(target, table, "semantic")
         masked.update({k.lower(): m.kind for k, m in cols.masks.items()})
-        visible = {c.name.lower() for c in cols.visible}
-        hidden_names.update(c.name.lower() for c in table.columns if c.name.lower() not in visible)
+    # A field is hidden when its expression reads a column restricted tags hide, whatever
+    # the field is called (security review 3: matching by name listed it as clear).
+    hidden_names = engine.hidden_fields(target, relation.address)
     columns_rule = grant.columns if grant is not None else None
     closed = engine.excluded_fields(target, relation.address)  # join keys to excluded fields
     views = []

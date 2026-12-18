@@ -34,8 +34,11 @@ from __future__ import annotations
 import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from functools import cache
 from typing import Literal
 
+import sqlglot
+import sqlglot.errors
 from sqlglot import exp
 from sqlglot.errors import OptimizeError
 from sqlglot.optimizer.scope import Scope, traverse_scope
@@ -91,6 +94,7 @@ from warded.sql import lineage as _lineage
 from warded.sql import qualify as _qualify
 from warded.sql.scoping import is_reserved_cte, unbound_tables
 from warded.types import (
+    CANONICAL_DIALECT,
     SEMANTIC_SOURCE,
     Address,
     ColumnInfo,
@@ -256,20 +260,60 @@ class PolicyEngineImpl:
                 return rule, rule.name or f"masks[{i}]"
         return None
 
+    def _unhidden_tags(self, ctx: CallContext, relation: Relation) -> frozenset[str]:
+        grant = most_specific_grant(self.grants(ctx), relation.address.path)
+        columns_rule = grant.columns if grant is not None else None
+        return frozenset(columns_rule.allow_restricted_tags if columns_rule is not None else ())
+
+    def _restricted_for(
+        self, relation: Relation, column: ColumnInfo, unhidden: frozenset[str]
+    ) -> bool:
+        tags = effective_tags(self._config, relation.address, column)
+        return bool((tags & self._restricted) - unhidden)
+
+    def hidden_columns(self, ctx: CallContext, relation: Relation) -> frozenset[str]:
+        """Lower-cased columns of a physical relation that restricted tags hide from the
+        active role (no grant unhides them). A hidden column behaves as if it did not
+        exist: in SQL, search, describe, explain and semantic fields alike."""
+        if not relation.is_physical:
+            return frozenset()
+        unhidden = self._unhidden_tags(ctx, relation)
+        return frozenset(
+            c.name.lower() for c in relation.columns if self._restricted_for(relation, c, unhidden)
+        )
+
+    def hidden_fields(self, ctx: CallContext, dataset: Address) -> frozenset[str]:
+        """Lower-cased fields of a model dataset whose expression reads a column that
+        restricted tags hide from the active role. They behave as if they did not exist
+        (UNKNOWN_DIMENSION, absent from describe and search), exactly like the column."""
+        registry = self._registry
+        if registry is None or dataset.source != SEMANTIC_SOURCE:
+            return frozenset()
+        try:
+            view = registry.dataset(dataset)
+            physical = self._catalog.get(view.physical)
+        except WardedError:
+            return frozenset()
+        hidden = self.hidden_columns(ctx, physical)
+        if not hidden:
+            return frozenset()
+        return frozenset(
+            f.name.lower() for f in view.fields if _reads_any(f.expression_sql, hidden)
+        )
+
     def column_policy(self, ctx: CallContext, relation: Relation, path: ScanPath) -> _Columns:
         """Visible, denied and hidden columns, and masks, for one role on one relation."""
         role = self.role_def(ctx)
         grant = most_specific_grant(self.grants(ctx), relation.address.path)
         columns_rule = grant.columns if grant is not None else None
-        unhidden = set(columns_rule.allow_restricted_tags) if columns_rule is not None else set()
+        unhidden = self._unhidden_tags(ctx, relation)
         visible: list[ColumnInfo] = []
         denied: list[str] = []
         hidden = 0
         masks: dict[str, MaskApplied] = {}
         specs: dict[str, MaskSpec] = {}
         for column in relation.columns:
-            tags = effective_tags(self._config, relation.address, column)
-            if (tags & self._restricted) - unhidden:
+            if self._restricted_for(relation, column, unhidden):
                 hidden += 1
                 continue
             if path == "sql" and not column_allowed(columns_rule, column.name):
@@ -568,6 +612,22 @@ class PolicyEngineImpl:
 
 
 # =========================================================================== govern helpers
+
+
+@cache
+def _expression_columns(expression_sql: str) -> frozenset[str] | None:
+    """Lower-cased column names a model field's expression reads, or None when the
+    expression cannot be read (the field then counts as reading every column)."""
+    try:
+        tree = sqlglot.parse_one(expression_sql, read=CANONICAL_DIALECT)
+    except sqlglot.errors.SqlglotError:
+        return None
+    return frozenset(c.name.lower() for c in tree.find_all(exp.Column))
+
+
+def _reads_any(expression_sql: str, columns: frozenset[str]) -> bool:
+    read = _expression_columns(expression_sql)
+    return read is None or bool(read & columns)
 
 
 def _governed_select(

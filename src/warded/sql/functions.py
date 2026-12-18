@@ -1,26 +1,35 @@
 """Function allow-lists per dialect. Owner: WP-2.
 
-Policy (deny by default):
+Policy: deny by default. A function is allowed only when it is on a reviewed list.
 
-- Typed SQLGlot function nodes are allowed unless their class is in ``DENIED_TYPED``
-  (file, network, extension, system and catalog readers, sleeps, sequence writers).
-- ``exp.Anonymous`` functions (names SQLGlot does not model) are allowed only when the
+- A typed SQLGlot function node (SQLGlot models the function as its own class) is
+  allowed only when its exact class is in ``TYPED_ALLOWED[dialect]``: boolean and
+  conditional forms, casts, aggregates, window functions, math, string, date and JSON
+  functions, plus DuckDB's list, struct and lambda functions. Every other class is
+  FUNCTION_DENIED, including the classes a later SQLGlot release adds. Before security
+  review 3 typed functions were allowed unless denied, and 170 of them passed, among
+  them ``approx_quantiles(x, n)`` (rendered as a list of n + 1 literals, so the guard's
+  own regeneration ran out of memory) and ``zipf(...)`` (rendered for DuckDB as a
+  ``RANGE`` row generator).
+- An ``exp.Anonymous`` function (a name SQLGlot does not model) is allowed only when its
   lower-cased name is in ``ANONYMOUS_ALLOWED[dialect]``.
-- Table-valued functions (a function in FROM/JOIN position) are denied unless in
-  ``TABLE_FUNCTIONS_ALLOWED[dialect]`` (empty by default: ``range``,
-  ``generate_series``, ``pragma_*``, ``duckdb_*``, ``read_*``, ``sqlite_scan`` are denied).
+- A table-valued function (a function in FROM/JOIN position) is denied unless it is in
+  ``TABLE_FUNCTIONS_ALLOWED[dialect]``, which is empty: ``range``, ``generate_series``,
+  ``unnest``, ``pragma_*``, ``duckdb_*``, ``read_*`` and ``sqlite_scan`` are denied.
 - Mask helpers (``warded_*``) are never callable from caller SQL.
+
+One extra belt on top of the allow-lists: ``DENIED_NAME_PREFIXES`` / ``DENIED_NAMES`` are
+checked against every function's names (typed or not).
+
+Every allowed function, typed or not, has a size rule in ``warded.sql.sizes``, which
+bounds the values a query builds; the bound of a function without a rule is refused
+(tests check both). ``format`` and ``printf`` are allowed only for SQLite and DuckDB,
+whose format strings the size rules parse exactly. SQL is checked again after it is
+rendered for the backend (``warded.sql.render``): no table function or row generator may
+appear there either, since rendering can expand an allowed function into one.
 
 Tune with the attack corpus: ``fn-*``/``ns-*``/``res-*`` must be denied and every
 ``ok-*``/``mask-*`` control must pass.
-
-One extra belt on top of the class and allow-lists: ``DENIED_NAME_PREFIXES`` /
-``DENIED_NAMES`` are checked against every function's names (typed or not), so a
-dangerous function SQLGlot starts modelling in a later release stays denied even before
-the typed deny-list learns its class.
-
-The size of the values a query builds is bounded separately, by ``warded.sql.sizes``:
-every untyped name allowed here must have a size rule there (a test checks it).
 """
 
 from __future__ import annotations
@@ -35,13 +44,128 @@ __all__ = [
     "ANONYMOUS_ALLOWED",
     "DENIED_NAMES",
     "DENIED_NAME_PREFIXES",
+    "ROW_GENERATORS",
+    "ROW_GENERATOR_NAMES",
     "TABLE_FUNCTIONS_ALLOWED",
+    "TYPED_ALLOWED",
     "check_function",
     "denied_typed",
     "function_names",
+    "row_generator",
+    "typed_allowed",
 ]
 
-# --------------------------------------------------------------------------- allow-lists
+# --------------------------------------------------------------------------- typed
+
+_TYPED_CORE: Final = (
+    # boolean connectors, predicates and conditionals SQLGlot models as functions
+    "And", "Or", "Xor", "Exists", "Case", "If", "Coalesce", "Nullif", "Greatest", "Least",
+    "Collate",
+    # casts
+    "Cast", "TryCast",
+    # aggregates
+    "Count", "Sum", "Avg", "Min", "Max", "Median", "Mode", "Stddev", "StddevPop",
+    "StddevSamp", "Variance", "VariancePop", "Corr", "CovarPop", "CovarSamp",
+    "ApproxDistinct", "ApproxQuantile", "PercentileCont", "PercentileDisc", "Quantile",
+    "AnyValue", "ArgMax", "ArgMin", "CountIf", "LogicalAnd", "LogicalOr", "Kurtosis",
+    "Skewness", "BitwiseAndAgg", "BitwiseOrAgg", "BitwiseXorAgg", "Grouping", "GroupConcat",
+    "RegrSlope", "RegrIntercept", "RegrR2", "RegrCount", "RegrAvgx", "RegrAvgy", "RegrSxx",
+    "RegrSyy", "RegrSxy",
+    # window functions
+    "RowNumber", "Rank", "DenseRank", "PercentRank", "CumeDist", "Ntile", "Lag", "Lead",
+    "FirstValue", "LastValue", "NthValue",
+    # math
+    "Abs", "Round", "Floor", "Ceil", "Sqrt", "Cbrt", "Ln", "Log", "Exp", "Pow", "Sign",
+    "Trunc", "Pi", "Rand", "Degrees", "Radians", "Acos", "Acosh", "Asin", "Asinh", "Atan",
+    "Atan2", "Atanh", "Cos", "Cosh", "Cot", "Sin", "Sinh", "Tan", "Tanh", "IsNan", "IsInf",
+    "Factorial", "WidthBucket",
+    # strings
+    "Length", "Lower", "Upper", "Trim", "Substring", "Left", "Right", "Concat", "ConcatWs",
+    "Replace", "RegexpReplace", "RegexpLike", "RegexpILike", "RegexpExtract",
+    "RegexpCount", "RegexpInstr", "RegexpFullMatch", "SplitPart", "StrPosition", "Reverse",
+    "Repeat", "Pad", "Space", "Initcap", "Ascii", "Unicode", "Chr", "Translate",
+    "Levenshtein", "Soundex", "StartsWith", "EndsWith", "Contains", "Hex", "Unhex", "MD5",
+    "SHA", "SHA2", "ByteLength", "BitLength",
+    # dates and times
+    "CurrentDate", "CurrentTime", "CurrentTimestamp", "CurrentDatetime", "Localtime",
+    "Localtimestamp", "Date", "Datetime", "Time", "Timestamp", "DateTrunc",
+    "TimestampTrunc", "DatetimeTrunc", "TimeTrunc", "DateAdd", "DateSub", "DateDiff",
+    "DatetimeAdd", "DatetimeSub", "DatetimeDiff", "TimestampAdd", "TimestampSub",
+    "TimestampDiff", "TimeAdd", "TimeSub", "TimeDiff", "TsOrDsAdd", "TsOrDsDiff",
+    "TimeToStr", "StrToTime", "StrToDate", "TsOrDsToDate", "TsOrDsToTimestamp",
+    "TsOrDsToDatetime", "TsOrDsToTime", "DateStrToDate", "TimeStrToTime", "TimeStrToDate",
+    "UnixToTime", "TimeToUnix", "StrToUnix", "Extract", "Year", "Quarter", "Month", "Week",
+    "WeekOfYear", "Day", "DayOfWeek", "DayOfWeekIso", "DayOfMonth", "DayOfYear", "Hour",
+    "Minute", "Second", "LastDay", "DateFromParts", "Dayname", "Monthname", "AddMonths",
+    "MonthsBetween", "DateBin", "MakeInterval", "ToChar", "ToNumber",
+    # JSON values
+    "JSONExtract", "JSONExtractScalar", "JSONBExtract", "JSONBExtractScalar", "ParseJSON",
+    "JSONType", "JSONArrayAgg",
+)  # fmt: skip
+"""Typed functions every dialect allows: standard SQL that reads, never writes, and whose
+result size ``warded.sql.sizes`` models."""
+
+_TYPED_FORMAT: Final = ("Format", "Typeof", "Uuid")
+"""SQLite and DuckDB extras. ``format``/``printf`` format strings are parsed exactly by
+the size rules for these two dialects only."""
+
+_TYPED_NESTED: Final = (
+    "Array", "Struct", "ArrayAgg", "ArraySize", "ArrayContains", "ArrayToString",
+    "ArrayDistinct", "ArraySort", "ArraySlice", "ArrayConcat", "ArrayFilter", "Transform",
+    "StructExtract", "Split", "StringToArray", "Flatten", "MapKeys", "MapValues",
+    "JSONObject", "JSONArray", "JSONFormat", "JSONKeys", "First", "Last", "ToBase64",
+    "FromBase64",
+)  # fmt: skip
+"""DuckDB extras: lists, structs, maps, lambdas and JSON builders (the canonical dialect
+and the federation engine)."""
+
+
+def _typed(*groups: tuple[str, ...]) -> frozenset[type[exp.Expr]]:
+    """SQLGlot classes by name; a name this SQLGlot release does not define is skipped
+    (an allow-list may only shrink by that)."""
+    out: set[type[exp.Expr]] = set()
+    for group in groups:
+        for name in group:
+            cls = getattr(exp, name, None)
+            if isinstance(cls, type) and issubclass(cls, exp.Func):
+                out.add(cls)
+    return frozenset(out)
+
+
+TYPED_ALLOWED: Final[Mapping[str, frozenset[type[exp.Expr]]]] = {
+    "sqlite": _typed(_TYPED_CORE, _TYPED_FORMAT),
+    "duckdb": _typed(_TYPED_CORE, _TYPED_FORMAT, _TYPED_NESTED),
+    "postgres": _typed(_TYPED_CORE),
+    "mysql": _typed(_TYPED_CORE),
+    "snowflake": _typed(_TYPED_CORE),
+    "bigquery": _typed(_TYPED_CORE),
+    "databricks": _typed(_TYPED_CORE),
+}
+"""Exact SQLGlot function classes callers may use, per dialect. Subclasses are not
+implied: each class is reviewed on its own."""
+
+
+def typed_allowed(dialect: str) -> frozenset[type[exp.Expr]]:
+    """The typed allow-list of ``dialect`` (empty for a dialect without one)."""
+    return TYPED_ALLOWED.get(dialect, frozenset())
+
+
+ROW_GENERATORS: Final = (
+    "GenerateSeries", "ExplodingGenerateSeries", "GenerateDateArray",
+    "GenerateTimestampArray", "GenerateTable", "Generator", "Explode", "Posexplode",
+    "PosexplodeOuter", "_ExplodeOuter", "Unnest", "Inline", "Stack", "SplitToTable",
+    "StrtokSplitToTable", "Seq1", "Seq2", "Seq4", "Seq8", "XMLTable", "JSONTable",
+    "OpenJSON", "Zipf", "GapFill",
+)  # fmt: skip
+"""Typed functions that produce rows, or a list that ``unnest`` turns into rows. None is
+on an allow-list; rendered backend SQL is checked for them too."""
+
+ROW_GENERATOR_NAMES: Final = frozenset(
+    {"range", "generate_series", "unnest", "explode", "repeat_row", "json_each", "json_tree"}
+)
+"""Lower-cased untyped names of row generators, for the rendered-SQL check."""
+
+# --------------------------------------------------------------------------- untyped
 
 _COMMON: Final = frozenset(
     {
@@ -55,7 +179,7 @@ _COMMON: Final = frozenset(
         "concat", "concat_ws", "char_length", "character_length", "octet_length",
         "ltrim", "rtrim", "btrim", "left", "right", "reverse", "position", "strpos",
         "starts_with", "ends_with", "contains", "split_part", "translate", "initcap",
-        "ascii", "chr", "format", "printf", "lcase", "ucase", "soundex", "levenshtein",
+        "ascii", "chr", "lcase", "ucase", "soundex", "levenshtein",
         "jaro_similarity", "jaro_winkler_similarity", "hamming", "editdist3",
         # null handling and conditionals
         "ifnull", "nullif", "nvl", "nvl2", "iif", "coalesce",
@@ -95,11 +219,13 @@ _SQLITE: Final = frozenset(
         "unicode", "instr", "date", "datetime", "julianday", "time", "unixepoch",
         "timediff", "strftime", "total", "quote", "likely", "unlikely", "likelihood",
         "char", "typeof", "hex", "unhex", "substr", "like", "sign", "subtype",
+        "format", "printf",
     }
 )  # fmt: skip
 
 _DUCKDB: Final = frozenset(
     {
+        "format", "printf",
         "strftime", "strptime", "list_value", "list_extract", "list_contains",
         "list_has", "list_distinct", "list_sort", "list_reverse_sort", "list_slice",
         "list_aggregate", "list_transform", "list_filter", "list_concat",
@@ -270,7 +396,8 @@ def _name_denied(names: tuple[str, ...]) -> bool:
 
 
 def check_function(node: exp.Expr, *, dialect: str, in_from: bool) -> str | None:
-    """Return the offending function name if ``node`` is not allowed, else None."""
+    """Return the offending function name if ``node`` is not allowed, else None. Only
+    functions on an allow-list of ``dialect`` pass (default deny)."""
     names = function_names(node)
     shown = names[-1]
     if _name_denied(names):
@@ -280,6 +407,21 @@ def check_function(node: exp.Expr, *, dialect: str, in_from: bool) -> str | None
         return None if any(n in allowed for n in names) else shown
     if isinstance(node, exp.Anonymous):
         return None if names[0] in ANONYMOUS_ALLOWED.get(dialect, frozenset()) else shown
-    if type(node) in denied_typed():
+    if type(node) in denied_typed() or type(node) not in typed_allowed(dialect):
         return shown
+    return None
+
+
+def row_generator(node: exp.Expr) -> str | None:
+    """The name of a row generator or table function ``node`` is, if it is one: a
+    typed generator class anywhere, an untyped generator name anywhere, or any function
+    used as a table (FROM/JOIN position)."""
+    if type(node).__name__ in ROW_GENERATORS:
+        return function_names(node)[-1]
+    if isinstance(node, exp.Anonymous) and node.name.lower() in ROW_GENERATOR_NAMES:
+        return node.name.lower()
+    if isinstance(node, exp.Func) and node.arg_key == "this":
+        parent = node.parent
+        if isinstance(parent, (exp.Table, exp.From, exp.Join, exp.Lateral)):
+            return function_names(node)[-1]
     return None

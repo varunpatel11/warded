@@ -2,25 +2,28 @@
 
 from __future__ import annotations
 
+import sqlglot
 from sqlglot import exp
-from sqlglot.errors import ErrorLevel, UnsupportedError
+from sqlglot.errors import ErrorLevel, ParseError, TokenError, UnsupportedError
 
 from warded.errors import ErrorCode, WardedError
 from warded.sql.dialects import profile
+from warded.sql.functions import row_generator
 
-__all__ = ["paginate", "render"]
+__all__ = ["check_rendered", "paginate", "render"]
 
 
 def render(ast: exp.Expr, *, dialect: str) -> str:
     """Apply the dialect profile's transforms to a copy of ``ast`` (time truncation, hash
     masks, null-safe equality, ...) and generate SQL with comments dropped and
-    unsupported constructs raised as UNSUPPORTED_SQL. Never returns caller text."""
+    unsupported constructs raised as UNSUPPORTED_SQL. Never returns caller text. The SQL
+    is checked again as the backend will read it (``check_rendered``)."""
     prof = profile(dialect)
     prepared = prof.prepare(ast)
     try:
         # normalize_functions=False keeps helper names exactly as registered
         # (``warded_sha256``); backends treat function names case-insensitively.
-        return prepared.sql(
+        sql = prepared.sql(
             dialect=prof.name,
             comments=False,
             unsupported_level=ErrorLevel.RAISE,
@@ -32,6 +35,36 @@ def render(ast: exp.Expr, *, dialect: str) -> str:
             f"The query uses a construct {dialect} cannot run.",
             details={"construct": str(error).splitlines()[0][:200], "dialect": dialect},
         ) from None
+    check_rendered(sql, dialect=prof.name)
+    return sql
+
+
+def check_rendered(sql: str, *, dialect: str) -> None:
+    """Refuse rendered backend SQL that holds a table function or a row generator
+    (FUNCTION_DENIED). The guard checked the caller's SQL; rendering for another dialect
+    can expand an allowed-looking function into one (SQLGlot renders ``zipf`` for DuckDB
+    as a ``RANGE`` subquery), so the text the backend will run is parsed and checked
+    again. SQL that cannot be read back is refused (UNSUPPORTED_SQL)."""
+    try:
+        trees = sqlglot.parse(sql, read=dialect)
+    except (ParseError, TokenError):
+        raise WardedError(
+            ErrorCode.UNSUPPORTED_SQL,
+            f"The query could not be rendered safely for {dialect}.",
+            details={"construct": "rendered_sql", "dialect": dialect},
+        ) from None
+    for tree in trees:
+        if tree is None:
+            continue
+        for node in tree.walk():
+            found = row_generator(node)
+            if found is not None:
+                raise WardedError(
+                    ErrorCode.FUNCTION_DENIED,
+                    f"The query renders to the row generator '{found}' for {dialect}.",
+                    hint="Remove the function that expands into it.",
+                    details={"function": found, "dialect": dialect},
+                )
 
 
 def _int_value(node: exp.Expr | None) -> int | None:

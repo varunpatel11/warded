@@ -3,20 +3,28 @@ project. The decisions behind each fix are in docs/DECISIONS.md section 7.
 
 M1. A REST request body is limited before it is read, and credentials are checked from
     the headers before any body is parsed.
+F1. DuckDB spills only into a sandbox worker's private directory, at most
+    limits.max_spill_mb, and nothing is left behind however the worker stops.
 F3. A PIVOT or UNPIVOT statement nested in a query, and any assertion SQLGlot's own
     analysis fails on caller SQL, end in UNSUPPORTED_SQL, never INTERNAL_ERROR.
+F6. The zygote stops when the last sandbox closes.
 """
 
 from __future__ import annotations
 
+import contextlib
+import dataclasses
 import http.client
 import json
 import os
+import re
 import select
 import shutil
+import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -32,9 +40,13 @@ from support.project import DEMO_TOKENS, with_project
 from tests_paths import DEMO_DIR
 from warded.audit.sinks import MemorySink
 from warded.config import LoadedConfig
+from warded.config.models import DuckDBSource, FederationConfig, LimitsConfig
+from warded.connectors import create_connector
 from warded.context import Credentials
 from warded.contracts import ExplainQueryRequest, QuerySqlRequest
 from warded.errors import ErrorCode, WardedError
+from warded.exec.federation import FederationEngine
+from warded.sandbox import _Zygote
 from warded.service import Warded, _unexpected_error, serve_contained
 from warded.surfaces import rest
 from warded.surfaces.mcp_server import build_http_app
@@ -569,3 +581,203 @@ def test_f6_the_zygote_stops_when_the_last_service_closes(tmp_path: Path, demo_d
     assert facts["users"] == 0 and facts["left"] is True
     for pid in facts["pids"]:
         assert not Path(f"/proc/{pid}").exists()
+
+
+# =========================================================================== F1
+
+SPILLING = (
+    "SELECT count(*) FROM (SELECT DISTINCT a.date, b.date, c.date, a.campaign_id"
+    " FROM ad_spend_daily a, ad_spend_daily b, ad_spend_daily c) t"
+)
+
+
+def _spill_config(demo_config: LoadedConfig, **limits: Any) -> LoadedConfig:
+    """The demo with a 256 MB worker and its DuckDB source at DuckDB's smallest budget."""
+    config = with_project(demo_config, limits={"max_memory_mb": 256, **limits})
+    sources = [
+        s.model_copy(update={"memory_limit_mb": 64}) if s.type == "duckdb" else s
+        for s in config.sources.sources
+    ]
+    return dataclasses.replace(
+        config, sources=config.sources.model_copy(update={"sources": sources})
+    )
+
+
+def _rows(app: Warded, who: str, sql: str, source: str | None = None) -> list[list[object]]:
+    return app.query_sql(as_(who), QuerySqlRequest(sql=sql, source=source)).rows
+
+
+def _wait_until(done: Callable[[], bool], timeout: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not done():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.02)
+
+
+def test_f1_spill_files_stay_in_the_workers_directory_and_under_the_cap(
+    make_app: Make, demo_config: LoadedConfig, demo_data: Path
+) -> None:
+    app, _ = make_app(config=_spill_config(demo_config, max_spill_mb=32))
+    runtime = _Zygote._runtime
+    zygote = _Zygote._shared
+    assert runtime is not None and zygote is not None
+    assert runtime.stat().st_mode & 0o777 == 0o700
+    cwd = Path(os.readlink(f"/proc/{zygote.process.pid}/cwd"))  # the workers' too
+    strays = [demo_data / "marketing.duckdb.tmp", cwd / ".tmp"]  # DuckDB's defaults
+    seen: dict[str, int] = {}
+    stray: set[str] = set()
+    stop = threading.Event()
+
+    def watch() -> None:
+        while not stop.is_set():
+            for path in runtime.rglob("*"):
+                with contextlib.suppress(OSError):
+                    if path.is_file():
+                        key = str(path.relative_to(runtime))
+                        seen[key] = max(seen.get(key, 0), path.stat().st_size)
+            stray.update(str(p) for p in strays if p.exists())
+            time.sleep(0.005)
+
+    watcher = threading.Thread(target=watch)
+    watcher.start()
+    try:
+        error = _error(app, "ada", SPILLING, "marketing")
+    finally:
+        stop.set()
+        watcher.join()
+    # The spill cap (32 MB), not the 256 MB worker limit, stopped it: DuckDB's own error.
+    assert error.code is ErrorCode.RESULT_TOO_LARGE
+    assert error.details["source"] == "marketing", error.details
+    assert seen, "the query did not spill"
+    assert all(re.fullmatch(r"worker-[^/]+/source-marketing/[^/]+", key) for key in seen), seen
+    assert sum(seen.values()) <= 32 * 1024 * 1024
+    assert not stray
+    app.close()
+    assert list(runtime.glob("worker-*")) == []  # every worker's files are gone
+
+
+def test_f1_a_stopped_or_killed_worker_leaves_no_spill_files(
+    make_app: Make, demo_config: LoadedConfig
+) -> None:
+    app, _ = make_app(config=_spill_config(demo_config, max_spill_mb=32))
+    sandbox = app._components.sandbox
+    assert sandbox is not None
+    assert _rows(app, "ada", "SELECT 1 AS x") == [[1]]
+    (worker,) = sandbox._idle
+    spill = worker.spill
+    assert spill is not None and spill.parent == _Zygote._runtime
+    assert spill.stat().st_mode & 0o777 == 0o700
+    leftover = spill / "source-marketing" / "duckdb_temp_storage-0.tmp"  # as DuckDB leaves it
+    leftover.parent.mkdir()
+    leftover.write_bytes(b"x" * 4096)
+    os.kill(worker.pid, signal.SIGKILL)  # stopped by something else: the OOM killer
+    _wait_until(lambda: not worker.alive())
+    assert _rows(app, "ada", "SELECT 2 AS x") == [[2]]  # a new worker, not the dead one
+    _wait_until(lambda: not spill.exists())
+    # a worker the server stops at the deadline loses its directory as well
+    slow, _ = make_app(config=_spill_config(demo_config, request_timeout_s=0.5))
+    assert _rows(slow, "ada", "SELECT 1 AS x") == [[1]]
+    slow_sandbox = slow._components.sandbox
+    assert slow_sandbox is not None
+    (busy,) = slow_sandbox._idle
+    busy_spill = busy.spill
+    assert busy_spill is not None
+    sql = "SELECT 1 AS x WHERE 1 IN (" + ",".join(["1"] * 45_000) + ")"
+    with pytest.raises(WardedError) as exc:
+        slow.explain_query(as_("ada"), ExplainQueryRequest(sql=sql))
+    assert exc.value.code is ErrorCode.TIMEOUT
+    _wait_until(lambda: not busy_spill.exists())
+
+
+_SERVER_DIES = """
+import json, os, signal, sys
+from warded.context import Credentials
+from warded.contracts import QuerySqlRequest
+from warded.sandbox import _Zygote
+from warded.service import Warded
+from warded.types import Surface
+
+app = Warded.from_project(sys.argv[1], environ={})
+who = Credentials(surface=Surface.PYTHON, local_subject="ada")
+app.query_sql(who, QuerySqlRequest(sql="SELECT 1 AS x"))
+worker = next(iter(app._components.sandbox._idle))
+print(json.dumps({
+    "runtime": str(_Zygote._runtime), "spill": str(worker.spill),
+    "zygote": _Zygote._shared.process.pid, "worker": worker.pid,
+}), flush=True)
+os.kill(os.getpid(), signal.SIGKILL)
+"""
+
+
+@pytest.mark.skipif(not Path("/proc/self").exists(), reason="needs /proc")
+def test_f1_the_zygote_cleans_up_when_the_server_dies(tmp_path: Path, demo_data: Path) -> None:
+    project = _project_copy(tmp_path)
+    died = subprocess.run(
+        [sys.executable, "-c", _SERVER_DIES, str(project / "warded.yaml")],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        cwd=project,
+    )
+    assert died.returncode == -signal.SIGKILL, died.stderr
+    facts = json.loads(died.stdout.strip().splitlines()[-1])
+    runtime, spill = Path(facts["runtime"]), Path(facts["spill"])
+    assert spill.parent == runtime
+    _wait_until(lambda: not runtime.exists(), timeout=15)
+    _wait_until(lambda: not Path(f"/proc/{facts['worker']}").exists(), timeout=15)
+    _wait_until(lambda: not Path(f"/proc/{facts['zygote']}").exists(), timeout=15)
+
+
+def test_f1_duckdb_spills_only_where_it_is_told(
+    tmp_path: Path, demo_data: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import duckdb
+
+    monkeypatch.chdir(tmp_path)  # DuckDB's default for in-memory databases is ./.tmp
+    db = tmp_path / "m.duckdb"
+    shutil.copy(demo_data / "marketing.duckdb", db)
+    source = DuckDBSource(name="m", type="duckdb", path=str(db), memory_limit_mb=64)
+    limits = LimitsConfig(max_spill_mb=8)
+    settings = (
+        "SELECT current_setting('temp_directory') AS t,"
+        " current_setting('max_temp_directory_size') AS m"
+    )
+    with duckdb.connect(":memory:", config={"max_temp_directory_size": "8MB"}) as reference:
+        eight_mb = reference.execute(settings).fetchall()[0][1]
+
+    def query(connector: Any, sql: str) -> list[tuple[object, ...]]:
+        return list(connector.execute(sql, max_rows=10, timeout_s=30).rows)
+
+    plain = create_connector(source, project_dir=tmp_path, limits=limits)
+    try:  # outside a sandbox worker: no spilling at all
+        assert query(plain, settings)[0][0] == ""
+        with pytest.raises(WardedError) as off:
+            query(plain, SPILLING)
+        assert off.value.code is ErrorCode.RESULT_TOO_LARGE
+    finally:
+        plain.close()
+    worker_dir = tmp_path / "worker"
+    worker_dir.mkdir()
+    spilling = create_connector(source, project_dir=tmp_path, limits=limits, spill_dir=worker_dir)
+    try:  # in a worker: into its own directory, at most max_spill_mb
+        assert query(spilling, settings)[0] == (str(worker_dir / "source-m"), eight_mb)
+        with pytest.raises(WardedError) as capped:
+            query(spilling, SPILLING)
+        assert capped.value.code is ErrorCode.RESULT_TOO_LARGE
+    finally:
+        spilling.close()
+    generated = (
+        "SELECT count(*) FROM (SELECT DISTINCT md5(range::VARCHAR) AS s"
+        " FROM range(3000000) ORDER BY s)"
+    )
+    engine_config = FederationConfig(memory_limit_mb=64, threads=1)
+    with FederationEngine(engine_config, spill_dir=worker_dir, max_spill_mb=8) as engine:
+        where = engine.run(settings, max_rows=1, timeout_s=10).rows[0]
+        assert str(where[0]).startswith(str(worker_dir / "federation-")) and where[1] == eight_mb
+        with pytest.raises(WardedError) as hub:
+            engine.run(generated, max_rows=1, timeout_s=30)
+        assert hub.value.code is ErrorCode.RESULT_TOO_LARGE
+    with FederationEngine(engine_config) as engine:
+        assert engine.run(settings, max_rows=1, timeout_s=10).rows[0][0] == ""
+    assert not (tmp_path / ".tmp").exists() and not (tmp_path / "m.duckdb.tmp").exists()
+    assert sorted(p.name for p in worker_dir.iterdir()) == []  # DuckDB removed its own

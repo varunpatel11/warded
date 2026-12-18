@@ -30,6 +30,7 @@ import random
 import time
 from collections.abc import Mapping, Sequence
 from concurrent.futures import FIRST_EXCEPTION, Future, ThreadPoolExecutor, wait
+from pathlib import Path
 from typing import Final
 
 from pydantic import JsonValue
@@ -84,12 +85,14 @@ class ExecutorImpl:
         federation: FederationConfig,
         cache: ResultCache | None = None,
         config_version: str = "",
+        spill_dir: Path | None = None,
     ) -> None:
         self._connectors = dict(connectors)
         self._limits = limits
         self._federation = federation
         self._cache = cache
         self._config_version = config_version
+        self._spill_dir = spill_dir  # a sandbox worker's own directory, or no spilling
 
     # ------------------------------------------------------------------ public
 
@@ -140,7 +143,9 @@ class ExecutorImpl:
                     },
                 )
         take = page_take(plan.page)
-        with FederationEngine(self._federation) as engine:
+        with FederationEngine(
+            self._federation, spill_dir=self._spill_dir, max_spill_mb=self._limits.max_spill_mb
+        ) as engine:
             for outcome in outcomes:
                 frag = outcome.fragment
                 engine.load(frag.fragment_id, _typed_columns(plan, outcome), outcome.result.rows)

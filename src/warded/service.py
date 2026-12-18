@@ -279,6 +279,7 @@ def build_components(
     snapshots: Mapping[str, SourceSnapshot | None] | None = None,
     cursor_secret: bytes | None = None,
     worker: bool = False,
+    spill_dir: Path | None = None,
 ) -> WardedComponents:
     """Connectors -> physical catalog -> semantic registry -> catalog -> policy engine
     (fails on lint errors) -> compiler -> planner -> executor (+ cache) -> cursor codec ->
@@ -286,7 +287,8 @@ def build_components(
 
     ``worker=True`` builds a sandbox worker's components: the server's ``snapshots``
     instead of introspection, its ``cursor_secret``, no identity, audit, search or
-    sandbox of its own."""
+    sandbox of its own, and DuckDB spilling into the worker's private ``spill_dir``
+    (outside a worker, DuckDB never spills)."""
     project = config.project
     limits = project.limits
     connectors: dict[str, Connector] = {}
@@ -294,7 +296,7 @@ def build_components(
     try:
         for source in config.sources.sources:
             connectors[source.name] = create_connector(
-                source, project_dir=config.project_dir, limits=limits
+                source, project_dir=config.project_dir, limits=limits, spill_dir=spill_dir
             )
         physical = build_physical(config, connectors, snapshots=snapshots)
         registry = build_registry(config.models, physical=physical.lookup)
@@ -320,6 +322,7 @@ def build_components(
             federation=project.federation,
             cache=cache,
             config_version=config.version,
+            spill_dir=spill_dir,
         )
         key = cursor_secret if cursor_secret is not None else _cursor_key(config, environ)
         codec = HmacCursorCodec(key, ttl_s=project.cursor.ttl_s)
@@ -1979,6 +1982,7 @@ def sandbox_worker_app(spec: SandboxSpec) -> Warded:
         snapshots=spec.snapshots,
         cursor_secret=spec.cursor_key,
         worker=True,
+        spill_dir=Path(spec.spill_dir) if spec.spill_dir is not None else None,
     )
     return Warded(spec.config, environ=os.environ, components=parts)
 

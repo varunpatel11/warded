@@ -201,6 +201,13 @@
           "title": "Max Rows",
           "type": "integer"
         },
+        "max_spill_mb": {
+          "default": 1024,
+          "description": "Most disk each DuckDB database a sandbox worker opens (a DuckDB source, or the federation engine of one query) may fill with data spilled out of memory, in the worker's private directory under the system temporary directory, which the server removes when the worker exits or is stopped. 0 turns spilling off. Without the sandbox spilling is off, and an operation that does not fit in DuckDB's memory limit fails with RESULT_TOO_LARGE.",
+          "minimum": 0,
+          "title": "Max Spill Mb",
+          "type": "integer"
+        },
         "max_sql_chars": {
           "default": 100000,
           "minimum": 100,

@@ -33,12 +33,19 @@ from warded.interfaces import Connector
 __all__ = ["create_connector"]
 
 
-def create_connector(source: SourceConfig, *, project_dir: Path, limits: LimitsConfig) -> Connector:
+def create_connector(
+    source: SourceConfig,
+    *,
+    project_dir: Path,
+    limits: LimitsConfig,
+    spill_dir: Path | None = None,
+) -> Connector:
     """Build the connector for one configured source.
 
     Imports optional drivers lazily. A missing driver raises CONFIG_INVALID naming the
     extra to install, e.g. ``pip install 'warded[postgres]'``. Does not connect yet;
-    the first ``introspect``/``execute``/``ping`` does.
+    the first ``introspect``/``execute``/``ping`` does. ``spill_dir`` is where a DuckDB
+    source may spill (a sandbox worker's private directory); None turns spilling off.
     """
     if isinstance(source, SqliteSource):
         from warded.connectors.sqlite_conn import SqliteConnector
@@ -47,7 +54,7 @@ def create_connector(source: SourceConfig, *, project_dir: Path, limits: LimitsC
     if isinstance(source, DuckDBSource):
         from warded.connectors.duckdb_conn import DuckDBConnector
 
-        return DuckDBConnector(source, project_dir=project_dir, limits=limits)
+        return DuckDBConnector(source, project_dir=project_dir, limits=limits, spill_dir=spill_dir)
     if isinstance(
         source, PostgresSource | MySQLSource | SnowflakeSource | BigQuerySource | DatabricksSource
     ):

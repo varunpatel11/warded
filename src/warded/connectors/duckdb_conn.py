@@ -5,7 +5,10 @@ Hardening on every connection, in this order:
 - ``duckdb.connect(path, read_only=True, config={...})`` with
   ``enable_external_access = false`` (no files, HTTP, S3, replacement scans on paths),
   ``autoinstall_known_extensions = false``, ``autoload_known_extensions = false``,
-  ``memory_limit`` and ``threads`` from the source config
+  ``memory_limit`` and ``threads`` from the source config, and spilling confined
+  (``spill_settings``): to ``<spill_dir>/source-<name>`` with ``max_temp_directory_size``
+  = ``limits.max_spill_mb`` in a sandbox worker, off everywhere else. DuckDB's default
+  (``<database>.tmp`` beside the source file, up to 90% of the free disk) is never used.
 - then ``SET lock_configuration = true`` so SQL cannot change any setting
 - timeout: a ``Watchdog`` calls ``connection.interrupt()``; interrupted statements
   raise TIMEOUT; out-of-memory raises RESULT_TOO_LARGE
@@ -46,7 +49,7 @@ from warded.ir import (
 )
 from warded.types import RelationKind, SourceType
 
-__all__ = ["DuckDBConnector"]
+__all__ = ["DuckDBConnector", "spill_settings"]
 
 DEFAULT_SCHEMA: Final = "main"
 _SYSTEM_SCHEMAS: Final = frozenset({"information_schema", "pg_catalog"})
@@ -69,12 +72,33 @@ ORDER BY schema_name, table_name, column_index
 """
 
 
-class DuckDBConnector:
-    """Implements ``warded.interfaces.Connector`` for DuckDB files."""
+def spill_settings(directory: Path | None, max_mb: int) -> dict[str, Any]:
+    """DuckDB settings for data spilled out of memory: into ``directory`` (DuckDB creates
+    it on the first spill and removes it when the database closes) and at most
+    ``max_mb``, or no spilling at all when there is no directory or no budget. An
+    explicit empty ``temp_directory`` is what keeps DuckDB from its defaults: a
+    ``<database>.tmp`` directory beside the database file, ``.tmp`` in the working
+    directory for an in-memory database, and up to 90% of the free disk."""
+    if directory is None or max_mb <= 0:
+        return {"temp_directory": ""}
+    return {"temp_directory": str(directory), "max_temp_directory_size": f"{max_mb}MB"}
 
-    def __init__(self, config: DuckDBSource, *, project_dir: Path, limits: LimitsConfig) -> None:
+
+class DuckDBConnector:
+    """Implements ``warded.interfaces.Connector`` for DuckDB files. ``spill_dir`` is the
+    private directory of a sandbox worker (None: spilling off)."""
+
+    def __init__(
+        self,
+        config: DuckDBSource,
+        *,
+        project_dir: Path,
+        limits: LimitsConfig,
+        spill_dir: Path | None = None,
+    ) -> None:
         self._config = config
         self._limits = limits
+        self._spill = spill_dir / f"source-{config.name}" if spill_dir is not None else None
         self._path = resolve_project_path(project_dir, config.path).resolve()
         self._lock = threading.Lock()
         self._db: duckdb.DuckDBPyConnection | None = None
@@ -119,6 +143,7 @@ class DuckDBConnector:
                 "autoload_known_extensions": False,
                 "memory_limit": f"{self._config.memory_limit_mb}MB",
                 "threads": self._config.threads,
+                **spill_settings(self._spill, self._limits.max_spill_mb),
             }
             try:
                 db = duckdb.connect(str(self._path), read_only=True, config=settings)

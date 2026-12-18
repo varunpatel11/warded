@@ -165,6 +165,16 @@ class LimitsConfig(_Cfg):
         " above it the worker is stopped and the call fails with RESULT_TOO_LARGE. Each"
         " DuckDB database a worker opens is limited to half of it.",
     )
+    max_spill_mb: int = Field(
+        default=1024,
+        ge=0,
+        description="Most disk each DuckDB database a sandbox worker opens (a DuckDB source,"
+        " or the federation engine of one query) may fill with data spilled out of memory,"
+        " in the worker's private directory under the system temporary directory, which the"
+        " server removes when the worker exits or is stopped. 0 turns spilling off. Without"
+        " the sandbox spilling is off, and an operation that does not fit in DuckDB's"
+        " memory limit fails with RESULT_TOO_LARGE.",
+    )
 
     @model_validator(mode="after")
     def _ordered(self) -> Self:

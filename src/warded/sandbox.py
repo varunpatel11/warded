@@ -23,12 +23,20 @@ server down:
   call's deadline (``request_timeout_s``, or the role's lower limit): the call ends with
   TIMEOUT, whatever stage it was in (a guard analysis, a plan, a statement).
 - **Crashes.** A worker that dies while running a call ends that call only, with
-  INTERNAL_ERROR (logged). The next call gets a new worker. Every outcome is audited by
-  the server.
+  INTERNAL_ERROR (logged). The next call gets a new worker, and an idle worker that died
+  (the kernel's OOM killer picks workers first) is replaced before it is given a call.
+  Every outcome is audited by the server.
+- **Disk.** DuckDB spills data out of memory only in workers, each into a private
+  directory of its own under the process's runtime directory (``warded-*`` in the
+  system temporary directory, mode 0700), at most ``limits.max_spill_mb`` per DuckDB
+  database; never beside a source database or in the working directory. The server
+  removes a worker's directory once the worker has exited, however it stopped. The
+  runtime directory is removed when the last sandbox closes, or by the zygote when the
+  server dies (after it has stopped the workers still running).
 
 Workers are forked by a zygote (``warded._zygote``): one helper process per server,
 started with the first sandbox (which waits until it has imported warded, so no call
-pays for that), that forks a worker on request.
+pays for that) and stopped when the last one closes, that forks a worker on request.
 A new worker therefore costs a fork and building the components from the server's
 configuration (the server's source snapshots are reused: workers never introspect). A
 worker serves one call at a time and is reused until it is killed, its call ran out of
@@ -46,20 +54,25 @@ false).
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import json
 import logging
 import os
 import pickle
+import select
+import shutil
 import signal
 import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from multiprocessing.connection import Connection
+from pathlib import Path
 from typing import Any, ClassVar, Final
 
 from pydantic import JsonValue
@@ -91,6 +104,8 @@ _GRACE_S: Final = 0.5
 
 _START_TIMEOUT_S: Final = 60.0
 _STOP_WAIT_S: Final = 5.0
+_EXIT_WAIT_S: Final = 10.0
+"""How long the server waits for a stopped worker to exit before removing its files."""
 _MAX_REPLY_BYTES: Final = 256 * 1024 * 1024
 _RECYCLE_FRACTION: Final = 0.5
 _PAGE_SIZE: Final = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
@@ -132,6 +147,8 @@ class SandboxSpec:
     config: LoadedConfig
     snapshots: Mapping[str, SourceSnapshot | None]
     cursor_key: bytes
+    spill_dir: str | None = None
+    """The worker's private directory for DuckDB spill files (set for each worker)."""
 
     @property
     def max_memory_mb(self) -> int:
@@ -171,9 +188,15 @@ def _recv_exact(sock: socket.socket, size: int) -> bytes:
 class _Zygote:
     """The server's helper process that forks workers (``warded._zygote``). One per
     server process, shared by every open sandbox (``attach``/``detach`` count them),
-    restarted if it dies, and stopped when the last sandbox closes."""
+    restarted if it dies, and stopped when the last sandbox closes.
+
+    It comes with the process's runtime directory (``warded-*`` under the system
+    temporary directory, mode 0700), which holds one private spill directory per worker.
+    The directory is removed when the last sandbox closes, and by the zygote itself when
+    the server dies (it then stops the workers still running first)."""
 
     _shared: ClassVar[_Zygote | None] = None
+    _runtime: ClassVar[Path | None] = None
     _users: ClassVar[int] = 0
     _shared_lock: ClassVar[threading.Lock] = threading.Lock()
 
@@ -183,14 +206,20 @@ class _Zygote:
         with cls._shared_lock:
             cls._users += 1
             try:
+                if cls._runtime is None:
+                    cls._runtime = Path(tempfile.mkdtemp(prefix="warded-"))
                 cls._running()
             except BaseException:
                 cls._users -= 1
+                if cls._users == 0 and cls._runtime is not None:
+                    shutil.rmtree(cls._runtime, ignore_errors=True)
+                    cls._runtime = None
                 raise
 
     @classmethod
     def detach(cls) -> None:
-        """One open sandbox fewer: stop the zygote when none is left."""
+        """One open sandbox fewer: stop the zygote and remove the runtime directory when
+        none is left."""
         with cls._shared_lock:
             if cls._users == 0:
                 return
@@ -198,8 +227,11 @@ class _Zygote:
             if cls._users:
                 return
             zygote, cls._shared = cls._shared, None
+            runtime, cls._runtime = cls._runtime, None
         if zygote is not None:
             zygote.stop()
+        if runtime is not None:
+            shutil.rmtree(runtime, ignore_errors=True)
 
     @classmethod
     def shared(cls) -> _Zygote:
@@ -216,13 +248,16 @@ class _Zygote:
         if zygote is None or zygote.process.poll() is not None:
             if zygote is not None:
                 zygote.stop()  # it died: release its socket
-            zygote = cls._shared = cls()
+            if cls._runtime is None:  # pragma: no cover - attach creates it first
+                raise OSError("no runtime directory")
+            zygote = cls._shared = cls(cls._runtime)
         return zygote
 
-    def __init__(self) -> None:
+    def __init__(self, runtime: Path) -> None:
+        self.runtime = runtime
         ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         self.process = subprocess.Popen(  # noqa: S603 - this interpreter, our own module
-            [sys.executable, "-m", "warded._zygote", str(theirs.fileno())],
+            [sys.executable, "-m", "warded._zygote", str(theirs.fileno()), str(runtime)],
             pass_fds=[theirs.fileno()],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,  # MCP stdio owns the server's standard output
@@ -286,10 +321,16 @@ class _Worker:
     the pid alone: the server never signals a process that merely reused the pid."""
 
     def __init__(self, spec: SandboxSpec) -> None:
-        payload = pickle.dumps(spec)
+        self.spill: Path | None = None  # removed once the worker has exited (``kill``)
         try:
-            self.pid, sock = _Zygote.shared().fork(payload)
+            zygote = _Zygote.shared()
+            if spec.config.project.limits.max_spill_mb > 0:
+                self.spill = Path(tempfile.mkdtemp(prefix="worker-", dir=zygote.runtime))
+                spec = dataclasses.replace(spec, spill_dir=str(self.spill))
+            self.pid, sock = zygote.fork(pickle.dumps(spec))
         except OSError as exc:
+            if self.spill is not None:
+                shutil.rmtree(self.spill, ignore_errors=True)
             raise WardedError(
                 ErrorCode.INTERNAL_ERROR, f"sandbox worker did not start ({exc})"
             ) from None
@@ -339,6 +380,27 @@ class _Worker:
             raise _WorkerLostError("died") from None
         return self._receive(deadline, rss_limit)
 
+    def alive(self) -> bool:
+        """False once the worker has exited (stopped by the server, or by anything else:
+        the kernel's OOM killer picks workers first). Without a pidfd or ``/proc`` there
+        is no telling, and the worker counts as alive."""
+        if self._gone:
+            return False
+        try:
+            if self.conn.poll(0):  # an idle worker has nothing to say: its end is closed
+                return False
+        except (OSError, EOFError, ValueError):
+            return False
+        if self._pidfd is not None:
+            try:
+                return not select.select([self._pidfd], [], [], 0)[0]
+            except (OSError, ValueError):
+                return False
+        stat = _proc_stat(self.pid)
+        if stat is None:
+            return not memory_enforced()
+        return self._started is None or stat[0] == self._started
+
     def rss(self) -> int | None:
         """The worker's resident memory, or None when it cannot be read or the pid now
         belongs to another process."""
@@ -347,7 +409,9 @@ class _Worker:
             return None
         return stat[1]
 
-    def kill(self) -> None:
+    def kill(self, *, wait: bool = False) -> threading.Thread | None:
+        """Stop the worker (SIGKILL) and remove its spill directory once it has exited:
+        before returning when ``wait`` is set, else in the background thread returned."""
         if not self._gone:
             self._gone = True
             with contextlib.suppress(OSError):
@@ -357,12 +421,51 @@ class _Worker:
                     stat = _proc_stat(self.pid)
                     if self._started is None or (stat is not None and stat[0] == self._started):
                         os.kill(self.pid, signal.SIGKILL)
-        if self._pidfd is not None:
-            with contextlib.suppress(OSError):
-                os.close(self._pidfd)
-            self._pidfd = None
         with contextlib.suppress(OSError):
             self.conn.close()
+        pidfd, self._pidfd = self._pidfd, None
+        spill, self.spill = self.spill, None
+        if spill is None:
+            if pidfd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(pidfd)
+            return None
+        if wait:
+            _remove_when_gone(self.pid, self._started, pidfd, spill)
+            return None
+        cleanup = threading.Thread(
+            target=_remove_when_gone,
+            args=(self.pid, self._started, pidfd, spill),
+            name="warded-spill-cleanup",
+            daemon=True,
+        )
+        cleanup.start()
+        return cleanup
+
+
+def _remove_when_gone(pid: int, started: int | None, pidfd: int | None, path: Path) -> None:
+    """Wait (at most ``_EXIT_WAIT_S``) until a stopped worker has exited, then remove its
+    spill directory: a process that has exited writes nothing more. The pidfd (or the
+    start time in ``/proc``) tells the worker from a later process with its pid."""
+    deadline = time.monotonic() + _EXIT_WAIT_S
+    try:
+        while time.monotonic() < deadline:
+            if pidfd is not None:
+                try:
+                    if select.select([pidfd], [], [], 0.05)[0]:
+                        break
+                except (OSError, ValueError):
+                    break
+            else:
+                stat = _proc_stat(pid)
+                if stat is None or (started is not None and stat[0] != started):
+                    break
+                time.sleep(0.01)
+    finally:
+        if pidfd is not None:
+            with contextlib.suppress(OSError):
+                os.close(pidfd)
+    shutil.rmtree(path, ignore_errors=True)
 
 
 class Sandbox:
@@ -383,6 +486,7 @@ class Sandbox:
         self._spec = spec
         self._idle: list[_Worker] = []
         self._busy: set[_Worker] = set()
+        self._cleanups: list[threading.Thread] = []  # spill directories being removed
         self._lock = threading.Lock()
         self._closed = False
         limit_mb = spec.max_memory_mb
@@ -404,20 +508,35 @@ class Sandbox:
         return self._spec.max_memory_mb
 
     def _take(self, worker: _Worker | None) -> _Worker | None:
-        """Under the lock: mark ``worker`` busy, or pop an idle one when it is None."""
+        """Mark ``worker`` busy, or pop an idle one when it is None."""
         with self._lock:
-            if self._closed:
+            if not self._closed:
+                if worker is None and self._idle:
+                    worker = self._idle.pop()
                 if worker is not None:
-                    worker.kill()
-                raise WardedError(ErrorCode.SOURCE_UNAVAILABLE, "The service is shutting down.")
-            if worker is None and self._idle:
-                worker = self._idle.pop()
-            if worker is not None:
-                self._busy.add(worker)
-            return worker
+                    self._busy.add(worker)
+                return worker
+        if worker is not None:
+            worker.kill(wait=True)
+        raise WardedError(ErrorCode.SOURCE_UNAVAILABLE, "The service is shutting down.")
+
+    def _retire(self, worker: _Worker) -> None:
+        """Stop a worker that is no longer busy; ``close`` waits for its files to go."""
+        cleanup = worker.kill()
+        with self._lock:
+            self._busy.discard(worker)
+            if cleanup is not None:
+                self._cleanups = [t for t in self._cleanups if t.is_alive()]
+                self._cleanups.append(cleanup)
 
     def _acquire(self) -> _Worker:
-        worker = self._take(None) or self._take(_Worker(self._spec))
+        """An idle worker that is still alive (a dead one is cleared away: the kernel's
+        OOM killer picks workers first), else a new one."""
+        while (idle := self._take(None)) is not None:
+            if idle.alive():
+                return idle
+            self._retire(idle)  # gone already: close its socket, remove its spill files
+        worker = self._take(_Worker(self._spec))
         if worker is None:  # pragma: no cover - _take returns the worker it is given
             raise WardedError(ErrorCode.INTERNAL_ERROR, "no sandbox worker")
         return worker
@@ -427,11 +546,11 @@ class Sandbox:
             rss = worker.rss()
             keep = rss is not None and rss <= self._rss_limit * _RECYCLE_FRACTION
         with self._lock:
-            self._busy.discard(worker)
             if keep and not self._closed:
+                self._busy.discard(worker)
                 self._idle.append(worker)
                 return
-        worker.kill()
+        self._retire(worker)
 
     def run(self, tool: str, request: Mapping[str, JsonValue], ctx: CallContext) -> Outcome:
         """Run one query tool call in a worker. The worker's own errors come back in the
@@ -444,9 +563,7 @@ class Sandbox:
                 payload, deadline=ctx.deadline + _GRACE_S, rss_limit=self._rss_limit
             )
         except _WorkerLostError as lost:
-            worker.kill()
-            with self._lock:
-                self._busy.discard(worker)
+            self._retire(worker)
             raise self._lost_error(lost.reason, ctx) from None
         except BaseException:
             self._release(worker, keep=False)
@@ -491,9 +608,12 @@ class Sandbox:
             workers = [*self._idle, *self._busy]
             self._idle.clear()
             self._busy.clear()
+            cleanups, self._cleanups = self._cleanups, []
         for worker in workers:
-            worker.kill()
-        _Zygote.detach()
+            worker.kill(wait=True)
+        for cleanup in cleanups:  # workers retired earlier
+            cleanup.join(_EXIT_WAIT_S)
+        _Zygote.detach()  # every spill directory of this sandbox is gone by now
 
 
 def _call_payload(tool: str, request: Mapping[str, JsonValue], ctx: CallContext) -> bytes:

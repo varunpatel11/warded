@@ -2,7 +2,10 @@
 
 Configuration before any data is loaded: ``enable_external_access = false``,
 ``autoload_known_extensions = false``, ``memory_limit`` and ``threads`` from
-``federation``, then ``lock_configuration = true``. Fragment rows are loaded as tables
+``federation``, spilling confined to ``<spill_dir>/federation-<id>`` and
+``limits.max_spill_mb`` in a sandbox worker and off elsewhere (never DuckDB's default
+``.tmp`` in the working directory), then ``lock_configuration = true``. Fragment rows are
+loaded as tables
 named by fragment id with column types from the governed output (bulk insert; use
 Arrow when ``pyarrow`` is importable). Memory exhaustion raises RESULT_TOO_LARGE; a
 watchdog interrupt raises TIMEOUT. The engine is closed after every query.
@@ -24,6 +27,7 @@ from collections.abc import Sequence
 from datetime import date, datetime
 from datetime import time as dtime
 from decimal import Decimal
+from pathlib import Path
 from typing import Final
 
 import duckdb
@@ -31,6 +35,7 @@ from pydantic import JsonValue
 
 from warded.config.models import FederationConfig
 from warded.connectors.base import backend_error_class
+from warded.connectors.duckdb_conn import spill_settings
 from warded.errors import ErrorCode, WardedError
 from warded.ir import FetchResult, RawColumn
 from warded.types import DataType
@@ -203,10 +208,18 @@ def _coerce_text(value: object) -> object:
 
 
 class FederationEngine:
-    """One in-memory, locked-down DuckDB for one cross-source query. Not shared."""
+    """One in-memory, locked-down DuckDB for one cross-source query. Not shared.
+    ``spill_dir`` is a sandbox worker's private directory (None: spilling off)."""
 
-    def __init__(self, config: FederationConfig) -> None:
+    def __init__(
+        self,
+        config: FederationConfig,
+        *,
+        spill_dir: Path | None = None,
+        max_spill_mb: int = 0,
+    ) -> None:
         self._closed = False
+        spill = spill_dir / f"federation-{uuid.uuid4().hex[:12]}" if spill_dir else None
         try:
             self._con = duckdb.connect(
                 ":memory:",
@@ -217,6 +230,7 @@ class FederationEngine:
                     "allow_community_extensions": False,
                     "memory_limit": f"{int(config.memory_limit_mb)}MB",
                     "threads": int(config.threads),
+                    **spill_settings(spill, max_spill_mb),
                 },
             )
             self._con.execute("SET lock_configuration = true")

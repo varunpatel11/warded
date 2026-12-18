@@ -355,9 +355,15 @@ Decisions:
   documentation says 128 to leave room for other Python versions, plus four bytes per
   byte of text (strings outside the Basic Multilingual Plane take four bytes per
   character). The default of 10,000 values bounds a 1 MiB body's parse to about 5 MiB
-  and leaves room for semantic `in` filters of thousands of values; an SQL string counts
-  as one value however many commas it holds. A nesting-depth limit would not help: the
-  amplification comes from width, and depth is already bounded by the parser.
+  of objects (about 9 MiB at the peak on REST, which holds the decoded text while it
+  parses) and leaves room for semantic `in` filters of thousands of values; an SQL string
+  counts as one value however many commas it holds, while an object member counts two
+  (its `:` and the `,` or `{` before it). A nesting-depth limit would not help: the
+  amplification comes from width, and depth is already bounded by the parser. An
+  independent check compared the count with what `json.loads` and
+  `pydantic_core.from_json` consumed before they stopped, on about 20 million generated
+  and mutated inputs (escapes, BOMs, non-ASCII text, NaN, prefixes followed by garbage),
+  and found no input where a parser built more than the count allows.
 - **Parse on the event loop, not in a thread pool behind a semaphore.** `json.loads`
   holds the GIL for the whole parse, so a parse in a thread lets the event loop run no
   more than a parse on it; the event loop already parses one body at a time, so at most
@@ -373,10 +379,18 @@ Decisions:
   resolver. Every request to the MCP endpoint now needs credentials, `initialize` and
   `tools/list` included, as the MCP authorization spec expects of a protected server.
   Refusals are JSON-RPC errors with `id` null (the request was never read) and the
-  `ErrorDetail` as `data`, which the SDK's client surfaces to its caller; they are
-  audited with the endpoint's path as the tool, as the tool is unknown. `/healthz` and
-  unknown paths pass through, unaudited, as on REST. The SDK's own body limit stays,
-  behind the gate.
+  `ErrorDetail` as `data`, which the SDK's client surfaces to its caller. The SDK's own
+  body limit stays, behind the gate.
+- **The gate fails closed.** Its first version gated only requests whose path equalled
+  the endpoint's. An independent check of this fix found `/mcp%0A` past it: uvicorn
+  unquotes the target to `/mcp\n`, the comparison failed, and Starlette's route pattern
+  `^/mcp$` still matched (Python's `$` matches before a final newline), so the SDK parsed
+  an unauthenticated 1 MiB body again (23 MiB traced). The gate no longer decides which
+  paths are the endpoint: every request but `/healthz` needs credentials and a counted
+  body, so an unknown path gets 401 before 404. Refusals are audited when the SDK's own
+  endpoint route matches the request (the router's test, not a second one), with the
+  endpoint's path as the tool, as the tool is unknown; others are not, as on REST. REST
+  was not affected: its credentials are checked inside each route, after routing.
 - **Owner locks, not pid files.** The kernel releases a `flock` however its holder ends,
   so a lock that can be taken means the owner is gone. A pid can be reused, the same pid
   names different processes in different pid namespaces (containers sharing a temporary

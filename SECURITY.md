@@ -48,8 +48,10 @@ project: expect a reply within a week, and a fix or a documented limitation afte
   arrives, for the audit record. A known caller's body is counted on its bytes before it
   is parsed, and refused above `limits.max_request_values` (default 10,000) values, so
   parsing it builds at most about 128 bytes per value plus four bytes per byte of text
-  (about 5 MiB for a 1 MiB body; unchecked, 1 MiB of empty lists parsed to 25 MB). At
-  most `server.max_connections` (64) connections are open at once, idle keep-alive ones
+  (about 5 MiB for a 1 MiB body, about 9 MiB at the peak with the decoded text; unchecked,
+  1 MiB of empty lists parsed to 25 MB). On MCP over HTTP every request but the health
+  check passes the gate, so no spelling of a path reaches the SDK ungated. At most
+  `server.max_connections` (64) connections are open at once, idle keep-alive ones
   included.
 - **Containment is the resource guarantee.** The three tools that take a caller's query
   (`query_sql`, `query_semantic`, `explain_query`) run in sandbox worker processes, from

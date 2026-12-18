@@ -156,9 +156,10 @@ class LimitsConfig(_Cfg):
         default=10_000,
         ge=100,
         description="Most JSON values an HTTP request body (REST and MCP over HTTP) may"
-        " hold: every array element, object member and nested array or object counts. A"
-        " body is counted on its bytes before it is parsed, and one with more is refused"
-        " with INVALID_REQUEST; a body without valid credentials is never parsed.",
+        " hold, counted on its bytes before it is parsed: an array element counts one, an"
+        " object member two (its key and its value), an empty array or object one. A body"
+        " with more is refused with INVALID_REQUEST; a body without valid credentials is"
+        " never parsed.",
     )
     sandbox: bool = Field(
         default=True,

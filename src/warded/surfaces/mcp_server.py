@@ -15,12 +15,15 @@ targeting protocol revision 2026-07-28 (stateless; no sessions). Owner: WP-6.
   never carry identity.
 - Streamable HTTP has warded's own gate in front of the SDK (security review 5, N1;
   ``build_http_app``): ``BodyLimit`` (413 above ``limits.max_request_bytes``, 431 above
-  16 KiB of headers, closing the connection), then, for the MCP endpoint, the
-  credentials in the headers (401 when they do not resolve; the body is only hashed for
-  the audit record, never parsed) and a count of the body's JSON values (400 above
-  ``limits.max_request_values``). Only then does the SDK read and parse the request.
-  Every refusal on the MCP endpoint is audited (``tool`` is the endpoint's path, as the
-  request was never read) and answered as a JSON-RPC error with ``id`` null and the
+  16 KiB of headers, closing the connection), then, for every request but the health
+  check, the credentials in the headers (401 when they do not resolve; the body is only
+  hashed for the audit record, never parsed) and a count of the body's JSON values (400
+  above ``limits.max_request_values``). Only then does the SDK read and parse the
+  request. The gate does not try to tell which paths the SDK serves as its endpoint: a
+  path the two read differently would pass ungated (``/mcp%0A`` arrives as
+  ``"/mcp\\n"``, which Starlette's ``^/mcp$`` still matches). A refusal of a request the
+  SDK's endpoint route matches is audited (``tool`` is the endpoint's path, as the
+  request was never read); every refusal is a JSON-RPC error with ``id`` null and the
   ``ErrorDetail`` as ``data``, which the SDK's client surfaces to the caller.
 - Errors: a ``WardedError`` other than INTERNAL_ERROR becomes a tool result with
   ``isError: true``, ``structuredContent`` = ``ErrorDetail`` and a one-line text copy;
@@ -61,6 +64,7 @@ from pydantic import BaseModel, ConfigDict
 from starlette.datastructures import Headers
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, Response
+from starlette.routing import Match, Route
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from warded.context import Credentials
@@ -245,23 +249,30 @@ def _jsonrpc_error(error: WardedError, status: int) -> JSONResponse:
     return JSONResponse(body, status_code=status, headers=headers)
 
 
-class _Gate:
-    """Pure ASGI, in front of the SDK's application: a request to the MCP endpoint
-    reaches the SDK only with credentials that resolve and a body of at most
-    ``limits.max_request_values`` JSON values (see the module docstring). Other paths
-    (``/healthz``, unknown ones) pass through; the SDK serves no tool on them."""
+_HEALTH = "/healthz"
+"""The one path of the MCP application that needs no identity."""
 
-    def __init__(self, sdk: ASGIApp, *, app: Warded, path: str, max_values: int) -> None:
+
+class _Gate:
+    """Pure ASGI, in front of the SDK's application: every HTTP request but the health
+    check reaches the SDK only with credentials that resolve and a body of at most
+    ``limits.max_request_values`` JSON values (see the module docstring). Fail closed:
+    an unknown path is refused 401 before it is answered 404. Refusals of a request the
+    SDK's endpoint route matches (``endpoint``, the router's own test) are audited, like
+    REST's tool routes; others are not."""
+
+    def __init__(self, sdk: ASGIApp, *, app: Warded, endpoint: Route, max_values: int) -> None:
         self.sdk = sdk
         self.app = app
-        self.path = path
+        self.endpoint = endpoint
         self.max_values = max_values
 
-    def gated(self, scope: Scope) -> bool:
-        return scope["type"] == "http" and _route_path(scope) == self.path
+    def audited(self, scope: Scope) -> bool:
+        """True when the SDK would serve the request as its MCP endpoint."""
+        return self.endpoint.matches(scope)[0] is not Match.NONE
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if not self.gated(scope):
+        if scope["type"] != "http" or _route_path(scope) == _HEALTH:
             await self.sdk(scope, receive, send)
             return
         request = Request(scope, receive)  # receive is BodyLimit's: 413 past the limit
@@ -269,7 +280,7 @@ class _Gate:
         refusal = await anyio.to_thread.run_sync(admitted, self.app, found, missing)
         if refusal is not None:  # never parsed: hashed as it is read, for the audit
             fingerprint = await body_fingerprint(request.stream())
-            answer = partial(self.refuse, found, refusal, refusal.http_status, fingerprint)
+            answer = partial(self.refuse, scope, found, refusal, refusal.http_status, fingerprint)
             await (await anyio.to_thread.run_sync(answer))(scope, receive, send)
             return
         try:
@@ -278,7 +289,7 @@ class _Gate:
             return
         if json_values(body, self.max_values) > self.max_values:
             too_many = too_many_values(self.max_values)
-            answer = partial(self.refuse, found, too_many, 400, body_digest(body))
+            answer = partial(self.refuse, scope, found, too_many, 400, body_digest(body))
             await (await anyio.to_thread.run_sync(answer))(scope, receive, send)
             return
         pending = [body]
@@ -292,30 +303,42 @@ class _Gate:
         await self.sdk(scope, replay, send)
 
     def refuse(
-        self, found: Credentials, error: WardedError, status: int, fingerprint: str | None = None
+        self,
+        scope: Scope,
+        found: Credentials,
+        error: WardedError,
+        status: int,
+        fingerprint: str | None = None,
     ) -> Response:
-        """Audit a refusal on the MCP endpoint, then answer with it."""
-        try:
-            self.app.refuse(self.path, found, error, fingerprint=fingerprint)
-        except WardedError as refused:
-            error = refused  # carries the query id (or INTERNAL_ERROR: audit failed)
+        """Audit a refusal of a request for the MCP endpoint, then answer any refusal."""
+        if self.audited(scope):
+            try:
+                self.app.refuse(self.endpoint.path, found, error, fingerprint=fingerprint)
+            except WardedError as refused:
+                error = refused  # carries the query id (or INTERNAL_ERROR: audit failed)
         status = status if error.code is ErrorCode.INVALID_REQUEST else error.http_status
         return _jsonrpc_error(error, status)
 
     async def transport_refusal(self, scope: Scope, error: WardedError, status: int) -> Response:
         """``BodyLimit``'s 413 or 431, audited for the MCP endpoint."""
-        if not self.gated(scope):
-            return _jsonrpc_error(error, status)
         found, _ = credentials(Headers(scope=scope), Surface.MCP)
-        return await anyio.to_thread.run_sync(partial(self.refuse, found, error, status))
+        return await anyio.to_thread.run_sync(partial(self.refuse, scope, found, error, status))
+
+
+def _endpoint_route(sdk: Any, path: str) -> Route:
+    """The SDK application's route for the MCP endpoint."""
+    for route in sdk.routes:
+        if isinstance(route, Route) and route.path == path:
+            return route
+    raise RuntimeError(f"the MCP SDK's application has no route at {path!r}")
 
 
 def build_http_app(app: Warded, *, host: str = "127.0.0.1", path: str = "/mcp") -> Any:
     """The Streamable HTTP application (``stateless_http=True``, ``json_response=True``)
-    behind warded's gate (``_Gate`` inside ``BodyLimit``): nothing reaches the SDK
-    without credentials that resolve, a body within ``limits.max_request_bytes`` and
-    ``limits.max_request_values``, and headers within 16 KiB. The SDK's own body limit
-    is set to the same size, behind ours."""
+    behind warded's gate (``_Gate`` inside ``BodyLimit``): nothing but the health check
+    reaches the SDK without credentials that resolve, a body within
+    ``limits.max_request_bytes`` and ``limits.max_request_values``, and headers within
+    16 KiB. The SDK's own body limit is set to the same size, behind ours."""
     limits = app.config.project.limits
     sdk = build_mcp_server(app).streamable_http_app(
         streamable_http_path=path,
@@ -324,7 +347,9 @@ def build_http_app(app: Warded, *, host: str = "127.0.0.1", path: str = "/mcp") 
         host=host,
         max_request_body_size=limits.request_body_limit,
     )
-    gate = _Gate(sdk, app=app, path=path, max_values=limits.max_request_values)
+    gate = _Gate(
+        sdk, app=app, endpoint=_endpoint_route(sdk, path), max_values=limits.max_request_values
+    )
     return BodyLimit(gate, max_bytes=limits.request_body_limit, refusal=gate.transport_refusal)
 
 

@@ -23,7 +23,8 @@ What one HTTP request can make the server hold, before and after its caller is k
   (``json_values``), and one with more than ``limits.max_request_values`` values is
   refused (INVALID_REQUEST). Parsed JSON takes up to about 128 bytes per value plus up
   to four bytes per byte of text, so a 1 MiB body within the default 10,000 values
-  parses to at most about 5 MiB; uncounted, 1 MiB of empty lists parsed to 25 MB.
+  parses to at most about 5 MiB, and REST also holds the decoded text while it parses
+  (about 9 MiB at the peak); uncounted, 1 MiB of empty lists parsed to 25 MB.
 - **Connections.** ``serve`` sets uvicorn's ``limit_concurrency`` to
   ``server.max_connections``. uvicorn counts open connections, idle keep-alive ones
   included, and requests in progress, and answers 503 to a request beyond either.
@@ -132,8 +133,8 @@ def too_many_values(limit: int) -> WardedError:
     return WardedError(
         ErrorCode.INVALID_REQUEST,
         f"The request body holds more than {limit} JSON values (limits.max_request_values).",
-        hint="Send fewer filter values or arguments; every array element, object member and"
-        " nested array or object counts.",
+        hint="Send fewer filter values or arguments: an array element counts one value, an"
+        " object member two.",
         details={"limit": "max_request_values", "max_request_values": limit},
     )
 

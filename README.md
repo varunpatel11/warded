@@ -213,11 +213,13 @@ open connection, idle keep-alive ones included:
 - A known caller's body is read whole, at most `limits.max_request_bytes` (1 MiB), held
   in about two copies while it is joined (three on MCP over HTTP, whose SDK keeps its
   own). It is counted before it is parsed and refused above
-  `limits.max_request_values` (10,000). Parsing builds at most about 128 bytes per JSON
-  value plus four bytes per byte of text, so a 1 MiB body within the limit parses to at
-  most about 5 MiB (about 2 MiB when its text is ASCII). Bodies are parsed one at a
-  time, on the event loop, and only the parsed arguments stay while the call runs (on
-  MCP over HTTP, the SDK's parsed message as well).
+  `limits.max_request_values` (10,000; an array element counts one value, an object
+  member two). Parsing builds at most about 128 bytes per JSON value plus four bytes per
+  byte of text, so a 1 MiB body within the limit parses to at most about 5 MiB (about
+  2 MiB when its text is ASCII); while REST parses it, the decoded text takes up to
+  4 MiB more. Bodies are parsed one at a time, on the event loop, and only the parsed
+  arguments stay while the call runs (on MCP over HTTP, the SDK's parsed message as
+  well).
 - The worst case is `server.max_connections` times these.
 
 Measured on the demo with 10 concurrent bodies of 1 MiB of empty lists, the shape that

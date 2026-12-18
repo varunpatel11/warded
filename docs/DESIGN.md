@@ -837,7 +837,7 @@ working directory), within its share of `max_spill_mb`.
 | worker memory | `max_memory_mb` 1,024 per worker (sandbox on, Linux): resident memory checked every 10 ms, while the worker starts and while it runs a call | RESULT_TOO_LARGE (`details.limit: max_memory_mb`); INTERNAL_ERROR while starting |
 | spill disk | `max_spill_mb` 1,024 per worker, split evenly over the DuckDB databases it can open (each DuckDB source, one federation engine), in its private directory; no spilling outside workers | RESULT_TOO_LARGE |
 | request body | `max_request_bytes`, default the larger of 1 MiB and 8 x `max_sql_chars` (REST and MCP over HTTP), checked before the body is read | HTTP 413, closing the connection; INVALID_REQUEST with `details.limit: max_request_bytes` (on MCP over HTTP inside a JSON-RPC error) |
-| request values | `max_request_values` 10,000 JSON values per body (REST and MCP over HTTP), counted on its bytes before it is parsed; a body without valid credentials is never parsed | HTTP 400, INVALID_REQUEST with `details.limit: max_request_values` |
+| request values | `max_request_values` 10,000 JSON values per body (REST and MCP over HTTP; an array element counts one, an object member two), counted on its bytes before it is parsed; a body without valid credentials is never parsed | HTTP 400, INVALID_REQUEST with `details.limit: max_request_values` |
 | HTTP connections | `server.max_connections` 64 open connections (idle keep-alive ones included) or requests in progress; request line and headers 16 KiB | HTTP 503; HTTP 400 from h11 while the head is incomplete, 431 (INVALID_REQUEST, `details.limit: max_header_bytes`) once it is whole |
 | reply size | 256 MiB of JSON per call from a worker | RESULT_TOO_LARGE (`details.limit: reply_bytes`) |
 | concurrency | 8 global, 4 per principal | BUSY with `retry_after_s` |
@@ -1040,13 +1040,16 @@ descriptions, so prose alone goes stale).
 Transports: stdio (local identity fixed at launch) and Streamable HTTP
 (`stateless_http=True`, `json_response=True`, bearer token per request). Tool handlers
 are async and run the core in a worker thread. Over Streamable HTTP, warded's own gate
-sits in front of the SDK, with the limits of 10.2: a request to the MCP endpoint
-(`initialize` and `tools/list` included) reaches the SDK only with credentials that
-resolve (else 401 with `WWW-Authenticate: Bearer`; its body is hashed for the audit
-record, never parsed), a body within `max_request_bytes` (else 413, closing the
-connection) and `max_request_values` (else 400), and headers within 16 KiB (else 431).
-Refusals are JSON-RPC errors with `id` null and the `ErrorDetail` as `data`, audited with
-the endpoint's path as the tool; `/healthz` and unknown paths pass through, unaudited.
+sits in front of the SDK, with the limits of 10.2: every request but `/healthz` (the MCP
+endpoint, `initialize` and `tools/list` included, and unknown paths, which get 401
+before 404) reaches the SDK only with credentials that resolve (else 401 with
+`WWW-Authenticate: Bearer`; its body is hashed for the audit record, never parsed), a
+body within `max_request_bytes` (else 413, closing the connection) and
+`max_request_values` (else 400), and headers within 16 KiB (else 431). The gate does not
+decide which paths are the endpoint: `/mcp%0A` reaches the router as `/mcp\n`, which
+its `^/mcp$` still matches, so an exact comparison would let it pass. Refusals are
+JSON-RPC errors with `id` null and the `ErrorDetail` as `data`; those of requests the
+SDK's endpoint route matches are audited with its path as the tool.
 
 ### 10.2 REST
 

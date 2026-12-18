@@ -49,8 +49,10 @@ service runs: a body over the limit (INVALID_REQUEST with HTTP 413 and
 ``details.limit = "max_request_bytes"``; no fingerprint, as the body was not read) or
 headers over the limit (431), no or unknown credentials (UNAUTHENTICATED), a body that is
 not a JSON object or holds too many values (INVALID_REQUEST). A body that was read but
-not parsed is fingerprinted from its bytes (``sha256-body:``); a GET request's query
-parameters are not read at all when its credentials are refused.
+not parsed is fingerprinted from its bytes (``sha256-body:``). A refused request's query
+parameters are never made into arguments or recorded; FastAPI itself splits the query
+string into ``request.query_params`` before any route runs (within the 16 KiB limit on
+request line and headers).
 
 ``/healthz`` and ``/readyz`` need no identity, so they answer only whether the service is
 up: no source names, statuses or config version. Authenticated callers see the sources
@@ -309,7 +311,7 @@ def create_app(app: Warded, *, prefix: str | None = None) -> FastAPI:
         def endpoint(request: Request) -> Any:
             found, missing = _credentials(request.headers)
             refusal = admitted(app, found, missing)
-            if refusal is not None:  # its query parameters are not even read
+            if refusal is not None:  # its query parameters are never used or recorded
                 return refuse(tool, found, refusal)
             return run(tool, found, _query_arguments(request, lists, **request.path_params))
 

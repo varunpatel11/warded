@@ -139,7 +139,8 @@ Fixed before release, after five rounds of security review (details in
   before any tool checked the token. Now neither surface parses or tokenizes anything of
   a request without valid credentials: its body is only hashed as it arrives
   (`sha256-body:` in the audit record), and MCP over HTTP has warded's own gate in front
-  of the SDK (401, and 413 with the connection closed, before the SDK reads a byte). A
+  of the SDK, on every path but the health check (401, and 413 with the connection
+  closed, before the SDK reads a byte). A
   known caller's body is counted before it is parsed: above `limits.max_request_values`
   (new, default 10,000) JSON values it is INVALID_REQUEST. JSON is read as UTF-8 only.
   The service hashes, and never tokenizes, the SQL of a caller whose credentials are

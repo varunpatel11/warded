@@ -488,7 +488,9 @@ def test_n1_mcp_counts_a_known_callers_body_before_the_sdk_parses_it(
     assert event.sql_fingerprint == _body_hash(raw)
 
 
-def test_n1_mcp_still_serves_known_callers_and_leaves_other_paths_alone(make_app: Make) -> None:
+def test_n1_mcp_still_serves_known_callers_and_only_the_health_check_is_open(
+    make_app: Make,
+) -> None:
     app, sink = make_app()
     listing = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
     query = _mcp_call({"sql": "SELECT email FROM customers ORDER BY id LIMIT 2", "source": "shop"})
@@ -496,12 +498,38 @@ def test_n1_mcp_still_serves_known_callers_and_leaves_other_paths_alone(make_app
         tools = client.post("/mcp", json=listing, headers={**MCP, **bearer("ana")})
         rows = client.post("/mcp", json=query, headers={**MCP, **bearer("ana")})
         assert client.get("/healthz").status_code == 200
-        assert client.get("/elsewhere").status_code == 404
+        assert client.get("/elsewhere").status_code == 401  # fail closed: 401 before 404
+        assert client.get("/elsewhere", headers=bearer("ana")).status_code == 404
     assert tools.status_code == 200
     assert [t["name"] for t in tools.json()["result"]["tools"]] == list(TOOL_MODELS)
     assert rows.status_code == 200
     assert rows.json()["result"]["structuredContent"]["rows"] == [["***"], ["***"]]
-    assert [e.tool for e in sink.events] == ["query_sql"]  # health and 404 are not audited
+    assert [e.tool for e in sink.events] == ["query_sql"]  # health, unknown paths: no record
+
+
+@pytest.mark.parametrize(
+    ("path", "audited"),
+    [
+        ("/mcp%0A", True),  # arrives as "/mcp\n", which the SDK's ^/mcp$ route still matches
+        ("/mcp%0a", True),
+        ("/m%63p", True),
+        ("/mcp/", False),
+        ("//mcp", False),
+        ("/MCP", False),
+        ("/healthz%0A", False),
+    ],
+)
+def test_n1_no_path_variant_reaches_the_sdk_without_credentials(
+    make_app: Make, parsed: list[str], path: str, audited: bool
+) -> None:
+    app, sink = make_app()
+    raw = json.dumps(_mcp_call({"sql": _sql()})).encode()
+    with TestClient(build_http_app(app), base_url="http://127.0.0.1:8790") as client:
+        posted = client.post(path, content=raw, headers=MCP)
+        streamed = client.get(path, headers={**MCP, "Accept": "text/event-stream"})
+    assert (posted.status_code, streamed.status_code) == (401, 401)
+    assert parsed == []  # the SDK neither buffered nor parsed anything
+    assert [e.tool for e in sink.events] == (["/mcp"] * 2 if audited else [])
 
 
 def _leaves_mid_body(api: Any, path: str, headers: dict[str, str]) -> list[dict[str, Any]]:
@@ -650,6 +678,7 @@ def test_n1_live_mcp_gate_with_a_real_client(tmp_path: Path, demo_data: Path) ->
         for _ in range(2):
             assert http_post(port, raw, MCP, path="/mcp")[0] == 401
             assert http_post(port, raw, known, path="/mcp")[0] == 400
+        assert http_post(port, raw, MCP, path="/mcp%0A")[0] == 401  # "/mcp\n" to the router
         start = memory(pid)
         unknown = _concurrently(lambda: http_post(port, raw, MCP, path="/mcp")[0])
         after_unknown = memory(pid)

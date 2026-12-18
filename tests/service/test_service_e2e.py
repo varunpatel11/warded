@@ -147,7 +147,8 @@ def test_explain_shows_fragments_and_policies(app: Warded) -> None:
             semantic=SemanticQuerySpec(metrics=["roas"], dimensions=["campaigns.channel"])
         ),
     )
-    assert exp.federated and {f.source for f in exp.fragments} == {"shop", "marketing"}
+    # mo cannot discover shop: its fragments are named "semantic" (security review 3)
+    assert exp.federated and {f.source for f in exp.fragments} == {"semantic", "marketing"}
     assert any(p.row_rules for p in exp.policies)
 
 

@@ -299,7 +299,9 @@ def test_f6_explain_hides_what_the_caller_cannot_discover(app: Warded) -> None:
     mo = app.explain_query(as_("mo"), ExplainQueryRequest(semantic=spec))
     text = mo.model_dump_json()
     assert "main.customers" not in text and "email" not in text and "__warded_t" not in text
-    assert {f.source for f in mo.fragments} == {"shop"}
+    # shop is hidden from mo: its fragments carry no backend name or dialect (review 3)
+    assert {(f.source, f.dialect) for f in mo.fragments} == {("semantic", "semantic")}
+    assert mo.sources == ["semantic"] and "shop" not in text and "sqlite" not in text
     assert {r for p in mo.policies for r in p.row_rules} >= {"region_customers"}
     assert {p.relation for p in mo.policies} <= {
         "semantic.default.commerce.customers",
@@ -320,14 +322,16 @@ def test_f6_cross_source_explain_hides_only_the_hidden_side(app: Warded) -> None
     )
     hidden = "-- hidden: reads relations your role cannot discover"
     marketing = [f.sql for f in roas.fragments if f.source == "marketing"]
-    shop = [f.sql for f in roas.fragments if f.source == "shop"]
+    shop = [f.sql for f in roas.fragments if f.source == "semantic"]  # named for review 3
     assert len(marketing) == 3 and len(shop) == 2
+    assert roas.sources == ["marketing", "semantic"]
     # mo may discover marketing: its fragments are shown whole, with the EMEA row rule
     assert all("FROM main.campaigns AS __warded_t WHERE" in sql for sql in marketing)
     assert all("__warded_t.region = 'EMEA'" in sql for sql in marketing)
     # ... but not shop: those fragments, and the remainder joining them, are hidden
     assert shop == [hidden, hidden] and roas.remainder_sql == hidden
     assert "main.orders" not in roas.model_dump_json()
+    assert "shop" not in roas.model_dump_json() and "sqlite" not in roas.model_dump_json()
 
 
 def test_f6_result_warnings_name_hidden_relations_by_their_datasets(app: Warded) -> None:

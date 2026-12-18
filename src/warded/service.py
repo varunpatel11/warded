@@ -50,6 +50,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import re
 import threading
 import time
 import uuid
@@ -572,9 +573,13 @@ class Warded:
                 user_limit=bound.user_limit,
                 statement_timeout_s=limits.statement_timeout_s,
             )
-            plan = self._planner.plan(governed, page, ctx)
+            sources = self._source_redactor(ctx, governed)
+            try:
+                plan = self._planner.plan(governed, page, ctx)
+            except WardedError as exc:
+                raise sources.error(exc) from None
             draft.federated = plan.federated
-            return self._explanation(ctx, request, bound, governed, plan)
+            return self._explanation(ctx, request, bound, governed, plan, sources)
 
         return self._run(
             "explain_query",
@@ -1127,49 +1132,74 @@ class Warded:
             user_limit=bound.user_limit,
             statement_timeout_s=limits.statement_timeout_s,
         )
-        plan = self._planner.plan(governed, page, ctx)
-        draft.federated = plan.federated
-        raw = self._executor.execute(plan, ctx)
-        draft.fragments = [
-            AuditFragment(
-                fragment_id=s.fragment_id,
-                source=s.source,
-                rows=s.rows,
-                elapsed_ms=round(s.elapsed_ms, 3),
-                cached=s.cached,
+        sources = self._source_redactor(ctx, governed)
+        try:
+            plan = self._planner.plan(governed, page, ctx)
+            draft.federated = plan.federated
+            raw = self._executor.execute(plan, ctx)
+            draft.fragments = [
+                AuditFragment(
+                    fragment_id=s.fragment_id,
+                    source=s.source,
+                    rows=s.rows,
+                    elapsed_ms=round(s.elapsed_ms, 3),
+                    cached=s.cached,
+                )
+                for s in raw.stats
+            ]
+            draft.cached = raw.cached
+            result = self._components.shape(
+                raw,
+                plan,
+                ctx,
+                tool=tool,
+                request=request,
+                codec=self._codec,
+                limits=limits,
+                config_version=self._version,
             )
-            for s in raw.stats
-        ]
-        draft.cached = raw.cached
-        result = self._components.shape(
-            raw,
-            plan,
-            ctx,
-            tool=tool,
-            request=request,
-            codec=self._codec,
-            limits=limits,
-            config_version=self._version,
-        )
+        except WardedError as exc:
+            # Errors from planning and execution name the sources they reached; a source
+            # the caller cannot discover is named 'semantic' instead (security review 3).
+            raise sources.error(exc) from None
         draft.rows_returned = len(result.rows)
         draft.truncated = result.annotations.truncated
-        return self._redact_warnings(ctx, bound, governed, result)
+        return self._redact_result(ctx, bound, governed, result, sources)
 
-    def _redact_warnings(
-        self, ctx: CallContext, bound: BoundQuery, governed: GovernedQuery, result: QueryResult
+    def _redact_result(
+        self,
+        ctx: CallContext,
+        bound: BoundQuery,
+        governed: GovernedQuery,
+        result: QueryResult,
+        sources: _SourceRedactor,
     ) -> QueryResult:
-        """Result warnings name the relations a fragment read; a relation the caller
-        cannot discover is named by the dataset that reads it instead (as in explain)."""
-        if not result.annotations.warnings:
-            return result
+        """A result names the sources it read and, in warnings, the relations fragments
+        read. A relation the caller cannot discover is named by the dataset that reads it
+        instead (as in explain); a source the caller cannot discover is named 'semantic'
+        (security review 3: a marketing role saw ``sources: ["shop"]``)."""
         hidden = self._hidden_scans(ctx, governed)
-        if not hidden:
-            return result
-        unseen: set[Address] = set().union(*hidden.values())
-        shown = _namer(unseen, self._fields_by_physical(ctx, bound))
-        warnings = [_redact_addresses(w, unseen, shown) for w in result.annotations.warnings]
-        annotations = result.annotations.model_copy(update={"warnings": warnings})
-        return result.model_copy(update={"annotations": annotations})
+        unseen: set[Address] = set().union(*hidden.values()) if hidden else set()
+        shown = _namer(unseen, self._fields_by_physical(ctx, bound) if unseen else {})
+        annotations = result.annotations
+        warnings = [sources.text(_redact_addresses(w, unseen, shown)) for w in annotations.warnings]
+        update: dict[str, Any] = {
+            "warnings": list(dict.fromkeys(warnings)),
+            "sources": sources.names(annotations.sources),
+        }
+        return result.model_copy(update={"annotations": annotations.model_copy(update=update)})
+
+    def _source_redactor(self, ctx: CallContext, governed: GovernedQuery) -> _SourceRedactor:
+        """Redaction of the sources ``governed`` reads that the caller cannot discover
+        (none for callers with ``explain_any``)."""
+        if self._policy.can(ctx, NamespacePath(), Privilege.EXPLAIN_ANY):
+            return _SourceRedactor(frozenset())
+        hidden = frozenset(
+            s
+            for s in governed.sources
+            if not self._policy.can(ctx, NamespacePath((s,)), Privilege.DISCOVER)
+        )
+        return _SourceRedactor(hidden)
 
     def _explanation(
         self,
@@ -1178,11 +1208,14 @@ class Warded:
         bound: BoundQuery,
         governed: GovernedQuery,
         plan: Plan,
+        sources: _SourceRedactor,
     ) -> ExplainQueryResponse:
         # Explain shows only what the caller may discover. A scan that reads a relation
         # the caller cannot discover (a metric's physical tables, a via rule's parent)
         # keeps its row rule names, but not its SQL, predicate or backend names; a hidden
-        # relation is shown as the model dataset that reads it (security review F6).
+        # relation is shown as the model dataset that reads it (security review F6). A
+        # source the caller cannot discover is named 'semantic', with no dialect, in the
+        # sources, fragments, warnings and errors (security review 3).
         hidden = self._hidden_scans(ctx, governed)
         unseen: set[Address] = set().union(*hidden.values()) if hidden else set()
         fields_of = self._fields_by_physical(ctx, bound) if unseen else {}
@@ -1192,9 +1225,13 @@ class Warded:
         fragments = [
             FragmentView(
                 id=f.fragment_id,
-                source=f.source,
-                dialect=f.dialect,
-                sql=hidden_text if hidden.keys() & set(f.scan_ids) else f.sql,
+                source=sources.name(f.source),
+                dialect=SEMANTIC_SOURCE if sources.hides(f.source) else f.dialect,
+                sql=(
+                    hidden_text
+                    if hidden.keys() & set(f.scan_ids) or sources.hides(f.source)
+                    else f.sql
+                ),
                 row_cap=None if f.final else f.row_cap,
             )
             for f in plan.fragments
@@ -1227,7 +1264,9 @@ class Warded:
             )
             for o in plan.output
         ]
-        warnings = [_redact_addresses(w, unseen, shown) for w in plan.warnings]
+        warnings = list(
+            dict.fromkeys(sources.text(_redact_addresses(w, unseen, shown)) for w in plan.warnings)
+        )
         remainder = plan.remainder_sql if not hidden else hidden_text
         columns = [
             ResultColumn(name=o.name, type=o.data_type, masked=o.masked) for o in plan.output
@@ -1249,7 +1288,7 @@ class Warded:
         return ExplainQueryResponse(
             query_id=ctx.query_id,
             mode=bound.mode,
-            sources=sorted(governed.sources),
+            sources=sources.names(sorted(governed.sources)),
             federated=plan.federated,
             input_sql=bound.input_sql,
             fragments=fragments,
@@ -1696,6 +1735,55 @@ def _unexpected_error(tool: str, query_id: str, exc: Exception) -> WardedError:
         )
     _log_internal(tool, query_id, exc)
     return WardedError(ErrorCode.INTERNAL_ERROR)
+
+
+@dataclass(frozen=True)
+class _SourceRedactor:
+    """How a call names the sources it reached that the caller cannot discover: as
+    ``semantic``, the layer that read them on the caller's behalf, with no dialect
+    (security review 3). Callers with ``explain_any`` see every name."""
+
+    hidden: frozenset[str]
+
+    def hides(self, source: str) -> bool:
+        return source in self.hidden
+
+    def name(self, source: str) -> str:
+        return SEMANTIC_SOURCE if source in self.hidden else source
+
+    def names(self, sources: Sequence[str]) -> list[str]:
+        return sorted({self.name(s) for s in sources})
+
+    def text(self, text: str) -> str:
+        for source in sorted(self.hidden, key=len, reverse=True):
+            text = re.sub(rf"(?<![\w.]){re.escape(source)}(?!\w)", SEMANTIC_SOURCE, text)
+        return text
+
+    def _json(self, value: JsonValue) -> JsonValue:
+        if isinstance(value, str):
+            return self.text(value)
+        if isinstance(value, list):
+            return [self._json(v) for v in value]
+        if isinstance(value, dict):
+            out: dict[str, JsonValue] = {k: self._json(v) for k, v in value.items()}
+            if value.get("source") in self.hidden:
+                out.pop("dialect", None)
+            return out
+        return value
+
+    def error(self, exc: WardedError) -> WardedError:
+        if not self.hidden:
+            return exc
+        details = self._json(dict(exc.details))
+        return WardedError(
+            exc.code,
+            self.text(exc.message),
+            hint=self.text(exc.hint) if exc.hint is not None else None,
+            candidates=[self.text(c) for c in exc.candidates],
+            position=exc.position,
+            retry_after_s=exc.retry_after_s,
+            details=details if isinstance(details, dict) else {},
+        )
 
 
 def _spec_of(request: QuerySemanticRequest) -> SemanticQuerySpec:

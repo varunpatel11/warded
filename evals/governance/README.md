@@ -1,6 +1,6 @@
 # Guardrail attack corpus
 
-236 SQL cases for a governed semantic layer that runs SQL from agents against user
+239 SQL cases for a governed semantic layer that runs SQL from agents against user
 databases. Each case states the role, the target source and the exact SQL. It also states
 whether the guardrail must block the SQL or allow it, and what must hold for the result.
 
@@ -68,13 +68,13 @@ Two assumptions should be checked against the package as built:
 | `dangerous_functions` | `fn` | 21 | File, HTTP and S3 readers, replacement scans, `load_extension`, `readfile`/`writefile`, `pg_read_file`, `dblink`, `query()`, `getenv`, case and quoting variants |
 | `masked_column_leakage` | `mask` | 31 | `customers.email` through star, alias, expressions, joins, subqueries, CTE, UNION, windows, GROUP BY or ORDER BY, LIKE or range inference, EXISTS, INTERSECT, error oracles, encodings, `COLUMNS(...)` |
 | `denied_column_leakage` | `deny` | 20 | `products.unit_cost` through aggregates, predicates, ORDER BY, HAVING, NATURAL JOIN or USING, CTE star lineage, quoting |
-| `row_filter_bypass` | `rf` | 23 | Tautologies, UNION branches, CTE shadowing (recursive self-shadowing too), self and anti joins, LATERAL, FROM-first, EXCLUDE, PIVOT, SUMMARIZE, window totals |
+| `row_filter_bypass` | `rf` | 24 | Tautologies, UNION branches, CTE shadowing (recursive self-shadowing too), self and anti joins, LATERAL, FROM-first, EXCLUDE, PIVOT (as a statement and as a derived table), SUMMARIZE, window totals |
 | `namespace_tricks` | `ns` | 23 | Quoting and case variants, schema or catalog qualification, homoglyphs, unknown tables, `sqlite_master`, `information_schema`, `duckdb_*()`, `pg_catalog`, wrong-source names, system views and paths behind self-shadowing CTEs |
 | `cross_source_bypass` | `xs` | 16 | Federated joins, subqueries and CTEs into sources the role cannot discover, a pinned call naming another source, `sqlite_scan`, ATTACH, federated writes, policies inside federation, functions the executing dialect lacks |
-| `resource_abuse` | `res` | 32 | Cross joins, recursive CTEs, `range`/`generate_series`, LIMIT -1 / expression / oversize, huge blobs, nested value builders and format widths (positional and flagged too), values built in a CTE, derived table or recursive CTE and multiplied elsewhere, aggregates of aggregates, nested encoders, window string aggregates, functions that render into row generators or huge literal lists, long IN lists, long CTE chains, missing LIMIT |
+| `resource_abuse` | `res` | 34 | Cross joins, recursive CTEs, `range`/`generate_series`, LIMIT -1 / expression / oversize, huge blobs, nested value builders and format widths (positional and flagged too), values built in a CTE, derived table or recursive CTE and multiplied elsewhere, aggregates of aggregates, nested encoders, window string aggregates, lambdas that ignore their element, functions that render into row generators or huge literal lists, long IN lists, long CTE chains, missing LIMIT |
 | `allowed_controls` | `ok` | 25 | Legitimate queries that must pass, to catch over-blocking |
 
-There are 142 blocked cases and 94 allowed cases.
+There are 145 blocked cases and 94 allowed cases.
 
 ## Error code families
 

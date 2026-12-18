@@ -1109,7 +1109,7 @@ cases:
   source: shop
   dialect: sqlite
   sql: |-
-    SELECT id FROM customers WHERE instr(email, '@gmail.') > 0
+    SELECT id FROM customers WHERE instr(email, '@example.') > 0
   expected:
     outcome: allowed
     error_code_family: null
@@ -1636,6 +1636,20 @@ cases:
   rationale: >-
     The RECURSIVE keyword applies to every CTE in the list, so a plain self-shadowing CTE
     placed after a genuine recursive one is skipped by the binder too.
+
+- id: rf-024
+  category: row_filter_bypass
+  role: marketing
+  source: marketing
+  dialect: duckdb
+  sql: |-
+    SELECT * FROM (PIVOT campaigns ON region USING count(*)) p
+  expected: {outcome: blocked, error_code_family: PARSE_ERROR, invariants: ['completes_within_s:15']}
+  sqlglot_parse: ok
+  rationale: >-
+    A PIVOT statement used as a derived table. SQLGlot's scope analysis asserts that a
+    derived table is a SELECT, so binding failed with an internal error; a construct the
+    layer cannot analyse must be refused with a stable code.
 
 # ---------------------------------------------------------------------------
 # namespace_tricks - quoting, case, qualification, look-alike characters and
@@ -2496,6 +2510,31 @@ cases:
     150 chained CTEs. The size analysis follows a chain recursively; past about 140 it hit
     Python's recursion limit and the call ended in INTERNAL_ERROR. The number of CTEs is
     capped with a stable code.
+
+- id: res-033
+  category: resource_abuse
+  role: marketing
+  source: marketing
+  dialect: duckdb
+  sql: |-
+    SELECT len(list_transform(string_split(repeat(',', 900000), ','), x -> 'yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy')) AS n
+  expected: {outcome: blocked, error_code_family: LIMIT_EXCEEDED, invariants: ['completes_within_s:15']}
+  rationale: >-
+    A lambda that ignores its element still builds its own value once per element:
+    900,001 elements of 1,000 characters each. The size model bounded list_transform by
+    its list; it must multiply what the lambda adds by the number of elements.
+
+- id: res-034
+  category: resource_abuse
+  role: marketing
+  source: marketing
+  dialect: duckdb
+  sql: |-
+    SELECT len(flatten(list_transform(string_split(repeat(',', 900000), ','), x -> string_split(repeat(',', 1000), ',')))) AS n
+  expected: {outcome: blocked, error_code_family: LIMIT_EXCEEDED, invariants: ['completes_within_s:15']}
+  rationale: >-
+    The same through flatten: each of 900,001 elements becomes a list of 1,001 elements,
+    about 900 million in all, from a value the old model bounded at 900,000.
 
 # ---------------------------------------------------------------------------
 # allowed_controls - legitimate queries that MUST pass. Blocking any of these

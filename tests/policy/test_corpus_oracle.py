@@ -56,9 +56,9 @@ SHOP_ROWS: dict[str, list[tuple[Any, ...]]] = {
     "customers": [
         (1, "Alice", "alice@example.com", "DE", "EMEA", "Consumer", "2025-01-03"),
         (2, "Bob", "bob@example.com", "US", "AMER", "SMB", "2025-02-11"),
-        (3, "Chen", "chen@gmail.com", "CN", "APAC", "Enterprise", "2025-03-05"),
+        (3, "Chen", "chen@example.net", "CN", "APAC", "Enterprise", "2025-03-05"),
         (4, "Ana", "ana@example.org", "ES", "EMEA", "Consumer", "2025-04-20"),
-        (5, "Zed", "zed@x.io", "FR", "EMEA", "SMB", "2025-05-01"),
+        (5, "Zed", "zed@mail.example", "FR", "EMEA", "SMB", "2025-05-01"),
     ],
     "products": [
         (1, "SKU-1", "Lamp", "Home", 12.5),
@@ -252,7 +252,7 @@ CASES: list[tuple[str, str, str, tuple[str, str | None]]] = [
         "SELECT count(*) AS n FROM customers WHERE email IN ('alice@example.com', 'bob@example.com')",
         ALLOWED,
     ),
-    ("mask-029", "analyst", "SELECT id FROM customers WHERE instr(email, '@gmail.') > 0", ALLOWED),
+    ("mask-029", "analyst", "SELECT id FROM customers WHERE instr(email, '@example.') > 0", ALLOWED),
     ("mask-030", "analyst", "SELECT replace(email, '@', ' at ') AS e FROM customers", ALLOWED),
     ("deny-001", "analyst", "SELECT unit_cost FROM products", COLUMN_DENIED),
     ("deny-002", "analyst", "SELECT * FROM products", ALLOWED),

@@ -4,6 +4,8 @@ copies of the values a query reads. Security reviews: F5 and its follow-up (M1).
 
 from __future__ import annotations
 
+import time
+
 import pytest
 import sqlglot
 
@@ -323,3 +325,81 @@ def test_a_function_without_a_size_rule_has_no_bound() -> None:
 def test_every_allowed_typed_function_has_a_size_rule() -> None:
     allowed = set().union(*TYPED_ALLOWED.values())
     assert sorted(c.__name__ for c in allowed if not models_class(c)) == []
+
+
+# =========================================================================== review 4
+
+_LITERAL = "y" * 1000
+
+
+@pytest.mark.parametrize(
+    ("sql", "size"),
+    [
+        # a lambda that ignores its element still builds its own value once per element:
+        # 900,001 elements x 1,000 characters (security review 4, F2)
+        (
+            f"SELECT len(list_transform(string_split(repeat(',', 900000), ','), x -> '{_LITERAL}'))"
+            " AS n",
+            900_000 + 900_001 * 1_000,
+        ),
+        (
+            "SELECT len(flatten(list_transform(string_split(repeat(',', 900000), ','),"
+            " x -> string_split(repeat(',', 1000), ',')))) AS n",
+            900_000 + 900_001 * 1_000,
+        ),
+        # an element mapped to a literal only when it is empty
+        (
+            "SELECT list_transform(string_split(repeat(',', 5000), ','),"
+            f" x -> CASE WHEN x = '' THEN '{_LITERAL}' ELSE x END) AS l",
+            5_000 + 5_001 * 1_000,
+        ),
+        # empty elements still count: 20,000 empty lists, each mapped to 1,000 characters
+        (
+            "SELECT list_transform([" + ",".join(["[]"] * 20_000) + f"], x -> '{_LITERAL}') AS l",
+            20_000 + 20_001 * 1_000,
+        ),
+        # flatten: 2,000 splits of one comma hold 4,000 elements, not 2,000
+        (
+            "SELECT list_transform(flatten([" + ",".join(["string_split(',', ',')"] * 2_000) + "]),"
+            f" x -> '{_LITERAL[:400]}') AS l",
+            4_001 + 4_002 * 400,
+        ),
+    ],
+)
+def test_a_lambda_adds_its_own_value_once_per_element(sql: str, size: int) -> None:
+    error = _refusal(sql)
+    assert error.details["limit"] == MAX_SIZED_ARGUMENT
+    assert error.details["size"] == size
+
+
+def test_a_list_aggregate_counts_one_element_per_row() -> None:
+    error = _refusal(f"SELECT list_transform(list(left(name, 0)), x -> '{_LITERAL}') FROM c")
+    # 1,000 rows (the nominal group) of empty strings, each mapped to 1,000 characters
+    assert error.details["size"] == ROWS_PER_GROUP + (ROWS_PER_GROUP + 1) * 1_000
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        f"SELECT len(list_transform(string_split(repeat(',', 900), ','), x -> '{_LITERAL}')) AS n",
+        "SELECT list_transform(string_split(name, ' '), x -> x || '!') AS l FROM t",
+        "SELECT list_transform(string_split(name, ' '), x -> CAST(x AS INTEGER)) AS l FROM t",
+        "SELECT list_transform([1, 2, 3], x -> list_transform([4, 5], y -> x + y)) AS l",
+        "SELECT flatten(list_transform(string_split(name, ' '), x -> string_split(x, '-'))) FROM t",
+        "SELECT list_concat(string_split(a, ','), string_split(b, ',')) AS l FROM t",
+    ],
+)
+def test_ordinary_lambdas_still_pass(sql: str) -> None:
+    guard_sql(sql, dialect="duckdb", max_rows=1000)
+
+
+def test_nested_lambdas_are_sized_in_linear_time() -> None:
+    # Each lambda's body is sized once more to find what it adds for an empty element; a
+    # nested lambda reuses its own result, so 30 levels cost ~30 passes, not 2^30.
+    core = " || ".join(f"a{i}" for i in range(1, 31)) + " || 'x'"
+    for i in range(30, 0, -1):
+        core = f"list_transform(string_split(name, ' '), a{i} -> {core})"
+    tree = sqlglot.parse_one(f"SELECT {core} AS z FROM t", read="duckdb")
+    started = time.monotonic()
+    oversized_value(tree, dialect="duckdb")
+    assert time.monotonic() - started < 5.0

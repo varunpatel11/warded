@@ -25,9 +25,16 @@ reads. A value read is one stored value (one column of one row).
   (the format string is parsed completely, and one the parser cannot read is refused);
   ``replace``/``regexp_replace`` multiply by the replacement when it can be longer than
   the text it replaces; ``array_to_string`` and ``list_aggregate`` multiply by their
-  separator; ``list_transform`` multiplies by its lambda when the lambda grows an
-  element; encoders (``hex``, ``to_base64``, ``to_json``, text casts, ...) multiply by a
-  small constant. Counts, lengths, widths and format strings must be literals.
+  separator; encoders (``hex``, ``to_base64``, ``to_json``, text casts, ...) multiply by
+  a small constant. Counts, lengths, widths and format strings must be literals.
+- Lists: a list whose bound is ``s`` holds at most ``s + 1`` elements. Every element of
+  a list literal and every row of a list aggregate counts at least one unit, a split
+  counts its text, ``flatten`` adds one unit per inner list and ``list_concat`` one per
+  list it joins, so the count stays within the bound. ``list_transform`` maps each
+  element to its lambda's value: what an element becomes is bounded by the lambda's
+  value over the whole list, and what the lambda adds whatever the element holds (its
+  body sized with the parameters bound to an empty element) multiplies by the element
+  count (security review 4: a lambda that ignored its element was counted once).
 - String and list aggregates multiply what one row contributes, literal text and data
   units alike, by ``ROWS_PER_GROUP`` (a nominal group size). An aggregate of an
   aggregate therefore multiplies twice, through any CTE, derived table or recursion.
@@ -52,7 +59,8 @@ statement timeout and ``max_value_bytes`` bound those.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Sequence
+from collections import ChainMap
+from collections.abc import Callable, Iterator, MutableMapping, Sequence
 from dataclasses import dataclass
 from typing import Final
 
@@ -142,6 +150,13 @@ def _join(sizes: Iterator[Size] | Sequence[Size]) -> Size:
     for size in sizes:
         out = out.join(size)
     return out
+
+
+def _element(size: Size) -> Size:
+    """One element of a list: at least one character, so a list's bound also bounds how
+    many elements it holds (an empty string or list is still an element). It grows with
+    ``size``, as every rule here does."""
+    return Size(max(size.chars, 1), size.data)
 
 
 @dataclass(frozen=True, slots=True)
@@ -458,7 +473,7 @@ _PART: Final = _classes(
     "JSONBExtract", "JSONBExtractScalar", "JSONExtractArray", "JSONValueArray",
     "StructExtract", "ArraySlice", "ArrayDistinct", "ArraySort", "ArrayReverse",
     "ArrayCompact", "ArrayRemove", "ArrayFilter", "ArrayFirst", "ArrayLast", "ArrayMax",
-    "ArrayMin", "ArrayExcept", "Flatten", "Explode", "Posexplode", "Unnest", "MapKeys",
+    "ArrayMin", "ArrayExcept", "Explode", "Posexplode", "Unnest", "MapKeys",
     "MapValues", "JSONKeys", "Unhex", "FromBase64", "FromBase32", "Base64DecodeString",
     "Base64DecodeBinary", "TryBase64DecodeString", "TryBase64DecodeBinary",
     "HexDecodeString", "TryHexDecodeString", "TryHexDecodeBinary", "ParseJSON", "Lower",
@@ -468,11 +483,14 @@ _PART: Final = _classes(
 """Functions whose result is at most the size of their first input."""
 
 _SUM: Final = _classes(
-    "Concat", "DPipe", "Array", "Struct", "Map", "VarMap", "ArrayConcat", "ArrayAppend",
-    "ArrayPrepend", "ArrayInsert", "ArrayUnion", "ArrayIntersect", "MapCat", "Tuple",
-    "Overlay", "Stuff", "MapInsert", "ObjectInsert", "List",
+    "Concat", "DPipe", "Struct", "Map", "VarMap", "ArrayAppend", "ArrayPrepend",
+    "ArrayInsert", "ArrayUnion", "ArrayIntersect", "MapCat", "Tuple", "Overlay", "Stuff",
+    "MapInsert", "ObjectInsert",
 )  # fmt: skip
 """Builders whose result is at most the sum of their inputs."""
+
+_LIST_BUILDERS: Final = _classes("Array", "List")
+"""List literals: the sum of their elements, each at least one unit (``_element``)."""
 
 _GROWTH: Final[tuple[tuple[tuple[type[exp.Expr], ...], int], ...]] = (
     (_classes("Hex", "LowerHex", "ToBase64", "ToBase32", "Base64Encode"), 2),
@@ -510,7 +528,7 @@ or a list of literal fractions)."""
 _BUILDERS: Final = _classes(
     "Repeat", "Pad", "Space", "Format", "ConcatWs", "Replace", "RegexpReplace",
     "ArrayToString", "Transform", "Substring", "Left", "Right", "Chr", "Case", "If", "Cast",
-    "TryCast",
+    "TryCast", "Flatten", "ArrayConcat",
 )  # fmt: skip
 """Functions with a size rule of their own in ``_Sizer._function``."""
 
@@ -520,7 +538,7 @@ def models_class(cls: type[exp.Expr]) -> bool:
     without a model is refused (no bound), so every allowed class must be modelled."""
     groups = (
         _PASS_THROUGH, _AGGREGATES, _QUANTILES, _BUILDERS, _FIXED_NODES, _PICK, _PART, _SUM,
-        _TO_TEXT, *(classes for classes, _ in _GROWTH),
+        _LIST_BUILDERS, _TO_TEXT, *(classes for classes, _ in _GROWTH),
     )  # fmt: skip
     return any(issubclass(cls, group) for group in groups)
 
@@ -587,15 +605,14 @@ _ANON_PART: Final = frozenset(
         "list_extract", "list_distinct", "list_sort", "list_reverse_sort", "list_slice",
         "list_filter", "array_slice", "string_split", "str_split", "string_to_array",
         "struct_extract", "map_keys", "map_values", "map_extract", "element_at",
-        "flatten", "from_base64", "url_decode", "unhex", "substr", "mid", "convert_from",
+        "from_base64", "url_decode", "unhex", "substr", "mid", "convert_from",
     }
 )  # fmt: skip
 _ANON_SUM: Final = frozenset(
-    {
-        "concat", "list_concat", "list_value", "array_value", "struct_pack",
-        "struct_insert", "row", "map", "json_patch",
-    }
+    {"concat", "struct_pack", "struct_insert", "row", "map", "json_patch"}
 )  # fmt: skip
+_ANON_LISTS: Final = frozenset({"list_value", "array_value"})  # list literals
+_ANON_LIST_JOINS: Final = frozenset({"list_concat", "array_concat", "array_cat"})
 _ANON_GROWTH: Final[dict[str, int]] = {
     "hex": 2,
     "base64": 2,
@@ -628,8 +645,11 @@ _ANON_AGGREGATES: Final[dict[str, int]] = {
 }
 _ANON_JOIN: Final = frozenset({"array_to_string", "list_aggregate", "concat_ws"})
 _ANON_BUILDERS: Final = frozenset(
-    {"repeat", "lpad", "rpad", "space", "format", "printf", "replace", "regexp_replace"}
-)
+    {
+        "repeat", "lpad", "rpad", "space", "format", "printf", "replace", "regexp_replace",
+        "flatten",
+    }
+)  # fmt: skip
 _ANON_LAMBDA_MAP: Final = frozenset({"list_transform", "array_transform", "list_apply"})
 _ANON_CHARS: Final = frozenset({"chr", "char"})  # one character per argument
 
@@ -641,6 +661,8 @@ def tracked_name(name: str) -> bool:
         or name in _ANON_PICK
         or name in _ANON_PART
         or name in _ANON_SUM
+        or name in _ANON_LISTS
+        or name in _ANON_LIST_JOINS
         or name in _ANON_GROWTH
         or name in _ANON_TO_TEXT
         or name in _ANON_AGGREGATES
@@ -703,9 +725,11 @@ class _Sizer:
     def __init__(self, dialect: str | None) -> None:
         reader = Dialect.get_or_raise(dialect) if dialect else Dialect()
         self._reader = reader
-        self.bounds: dict[int, Size] = {}
+        self.bounds: MutableMapping[int, Size] = {}
         self.done: dict[int, _Outputs] = {}
         self.active: dict[int, _Outputs] = {}  # recursive CTE bodies being iterated
+        self.own: dict[int, Size] = {}  # lambda -> its body's size for an empty element
+        self.empty: set[int] = set()  # lambdas whose parameters are bound to nothing
 
     # ------------------------------------------------------------------ names
 
@@ -941,6 +965,8 @@ class _Sizer:
             if isinstance(current, exp.Lambda) and any(
                 p.name.lower() == name.lower() for p in current.expressions
             ):
+                if id(current) in self.empty:
+                    return ZERO  # sizing what the body adds for an empty element
                 owner = current.parent
                 listed = [
                     a
@@ -1043,6 +1069,10 @@ class _Sizer:
             return self._join_list(node, node.this, node.args.get("expression"))
         if isinstance(node, exp.Transform):
             return self._map_lambda(node, node.this, node.args.get("expression"))
+        if isinstance(node, exp.Flatten):
+            return self._flatten(node.this)
+        if isinstance(node, exp.ArrayConcat):
+            return self._list_join(args)
         if isinstance(node, (exp.Substring, exp.Left, exp.Right)):
             key = "length" if isinstance(node, exp.Substring) else "expression"
             return self._prefix(node.this, node.args.get(key))
@@ -1064,6 +1094,8 @@ class _Sizer:
             return _join(self._of(a) for a in picks)
         if isinstance(node, _PART):
             return self._of(node.this) if isinstance(node.this, exp.Expr) else ZERO
+        if isinstance(node, _LIST_BUILDERS):
+            return _sum(_element(self._of(a)) for a in args)
         if isinstance(node, _SUM):
             return _sum(self._of(a) for a in args)
         for classes, factor in _GROWTH:
@@ -1094,6 +1126,12 @@ class _Sizer:
             return self._of(arg(0))
         if name in _ANON_SUM:
             return _sum(self._of(a) for a in args)
+        if name in _ANON_LISTS:
+            return _sum(_element(self._of(a)) for a in args)
+        if name in _ANON_LIST_JOINS:
+            return self._list_join(args)
+        if name == "flatten":
+            return self._flatten(arg(0))
         if name in _ANON_GROWTH:
             return _sum(self._of(a) for a in args).times(_ANON_GROWTH[name])
         if name in _ANON_TO_TEXT:
@@ -1144,9 +1182,10 @@ class _Sizer:
                 "a string or list aggregate over a window builds one aggregate per row, so"
                 " the total size has no bound",
             )
-        # Every row of the group contributes its value: an aggregate of an aggregate (in a
-        # CTE, a derived table or a recursive term) multiplies by the group size twice.
-        return (value + separator).times(ROWS_PER_GROUP)
+        # Every row of the group contributes its value, and at least one unit (a list
+        # aggregate holds one element per row): an aggregate of an aggregate (in a CTE, a
+        # derived table or a recursive term) multiplies by the group size twice.
+        return (_element(value) + separator).times(ROWS_PER_GROUP)
 
     def _format(
         self,
@@ -1205,11 +1244,56 @@ class _Sizer:
         return _product(node, listed + ONE, self._of(separator) + ONE)
 
     def _map_lambda(self, node: exp.Expr, items: exp.Expr | None, body: exp.Expr | None) -> Size:
+        """``list_transform``: each element maps to the lambda's value. That value is at
+        most what the element becomes, bounded by the lambda over the whole list (or the
+        list itself, when the lambda shrinks elements), plus what the lambda adds whatever
+        the element holds (``own``), once per element. A list of bound ``s`` holds at
+        most ``s + 1`` elements (see the module docstring)."""
         listed = self._of(items)
-        result = self._of(body.this) if isinstance(body, exp.Lambda) else self._of(body)
-        if result.within(listed):
-            return listed  # each element maps to no more than itself
-        return _product(node, listed + ONE, result)
+        if isinstance(body, exp.Lambda):
+            result, own = self._of(body.this), self._own(body)
+        else:  # not a lambda: every element maps to this same value
+            result = own = self._of(body)
+        mapped = result.join(listed)
+        if own == ZERO:
+            return mapped  # each element maps to what it holds: x, upper(x), x || x
+        return mapped + _product(node, listed + ONE, own)
+
+    def _own(self, lam: exp.Lambda) -> Size:
+        """What ``lam``'s body holds when its parameters are empty: what it adds to every
+        element whatever the element holds. The body is sized again with the parameters
+        bound to ZERO into an overlay, leaving the real bounds untouched. A lambda nested
+        in that body reuses the value its own sizing stored (computed with the outer
+        parameters bound to their lists, an upper bound of the value here, as every rule
+        grows with its inputs), so each body is sized once more per enclosing lambda."""
+        key = id(lam)
+        if self.empty and key in self.own:  # inside another lambda's pass
+            return self.own[key]
+        real = self.bounds
+        overlay: dict[int, Size] = {}
+        self.bounds = ChainMap(overlay, real)
+        self.empty.add(key)
+        try:
+            for node in _owned(lam):
+                overlay[id(node)] = self._bound(node, lam)
+        finally:
+            self.empty.discard(key)
+            self.bounds = real
+        own = overlay.get(id(lam.this), ZERO)
+        self.own[key] = own
+        return own
+
+    def _flatten(self, items: exp.Expr | None) -> Size:
+        """``flatten``: the inner lists' elements, at most the list's own bound, plus one
+        unit per inner list, as each inner list of bound ``s`` holds up to ``s + 1``
+        elements (so the result's bound still bounds its element count)."""
+        listed = self._of(items)
+        return listed + listed + ONE
+
+    def _list_join(self, lists: list[exp.Expr]) -> Size:
+        """``list_concat``: the lists, plus one unit per list joined to another (each may
+        hold one element more than its bound)."""
+        return _sum(self._of(a) for a in lists) + ONE.times(max(0, len(lists) - 1))
 
     def _other_lambda(self, node: exp.Expr, args: list[exp.Expr]) -> Size:
         listed = _join(self._of(a) for a in args if not isinstance(a, exp.Lambda))

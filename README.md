@@ -5,7 +5,8 @@ YAML files. Agents discover data step by step, query curated metrics or guarded 
 and ask why they can or cannot see something. Every call is checked against role
 grants, column masks and row rules at one enforcement point, and every call is audited.
 
-Version 0.1.0. Python 3.12, Apache-2.0.
+Version 0.1.0. Python 3.12, Apache-2.0. Runs on Linux (tested in CI) and macOS (not
+tested in CI); not on Windows, except under WSL 2 or in a Linux container.
 
 ## Why
 
@@ -166,13 +167,15 @@ effects: database files unchanged, no files created, no outbound connection.
 - **Functions are default-deny**: only a per-dialect list of reviewed functions runs.
 - **Containment is the resource guarantee**: each query runs in a sandbox worker with a
   memory limit and a hard deadline; the guard's static size bounds are defence in depth.
-- Three independent reviews before release found, first, one critical and seven lesser
+- Four security reviews before publication found: first, one critical and seven lesser
   issues; second, two must-fix issues (value sizes built across CTEs and recursion,
   hidden source names) and nine lesser ones; third, three must-fix issues (resource
   exhaustion past the static checks, default-allow functions, size model bugs), two
   high (hidden source names on semantic paths, restricted columns discoverable) and four
-  lesser ones. All are fixed with regression tests and corpus cases
-  ([SECURITY.md](SECURITY.md), [docs/DECISIONS.md](docs/DECISIONS.md)).
+  lesser ones; fourth, one high (an unauthenticated REST request could make the server
+  read a body of any size), one medium (DuckDB spill files unbounded and left behind)
+  and six lesser ones. All are fixed with regression tests, and corpus cases where an
+  attack is a query ([SECURITY.md](SECURITY.md), [docs/DECISIONS.md](docs/DECISIONS.md)).
 
 ## Limitations
 
@@ -189,11 +192,13 @@ effects: database files unchanged, no files created, no outbound connection.
 - The guard's static size bounds are best-effort: a string aggregate over very many
   rows, or anything else they miss, is stopped by the sandbox's memory limit or the
   deadline, not by the guard.
-- The sandbox's memory limit needs Linux (`/proc`); on macOS only the deadline is
-  enforced, and platforms without `fork` must run with `limits.sandbox: false` and
-  contain the process another way. Memory is sampled every 10 ms, and workers run as
-  the server's user: containment bounds resources, not privilege. Each worker costs
-  about 0.3 ms per call and about 57 MB while idle.
+- Platforms: Linux is supported and tested in CI. macOS should work but is not tested
+  in CI, and there only the deadline is enforced (worker memory is read from `/proc`).
+  Windows is not supported: the sandbox needs `fork`, so the default
+  `limits.sandbox: true` stops the server at startup; use WSL 2 or a Linux container.
+  `limits.sandbox: false` turns containment off and is only for hosts that contain the
+  process another way. Memory is sampled every 10 ms, and workers run as the server's
+  user: containment bounds resources, not privilege.
 - Metrics whose definitions read a column hidden by restricted tags are still listed
   (they refuse to run, without naming the column); describe shows how many columns are
   hidden, not which.
@@ -226,8 +231,8 @@ uv run python scripts/gen_schemas.py     # after changing a contract model
 Varun Patel designed and directed this project. Claude (Anthropic) helped implement
 it: drafting code, tests and documentation under his review. The build ran as seven
 parallel work packages against contracts written first, followed by an integration step
-and two independent security reviews; [docs/BUILD-PLAN.md](docs/BUILD-PLAN.md) and
-[docs/DECISIONS.md](docs/DECISIONS.md) record how.
+and four rounds of security review with fixes; [docs/BUILD-PLAN.md](docs/BUILD-PLAN.md)
+and [docs/DECISIONS.md](docs/DECISIONS.md) record how.
 
 ## Licence
 

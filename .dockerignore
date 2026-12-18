@@ -1,0 +1,17 @@
+.git
+.github
+.venv
+**/__pycache__
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.warded
+demo/data
+docs
+tests
+evals
+reports
+*.sqlite
+*.duckdb
+.env
+.env.*

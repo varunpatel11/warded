@@ -1,4 +1,4 @@
-"""Shared fixtures. Architect-owned: work packages add fixtures in their own test folders.
+"""Shared fixtures. Each test folder adds the fixtures only it needs in its own conftest.
 
 Markers:
 

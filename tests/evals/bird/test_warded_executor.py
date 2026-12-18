@@ -1,9 +1,9 @@
-"""The BIRD ``--executor warded`` mode, against a fake ``Warded`` (WP-6 is not built yet).
+"""The BIRD ``--executor warded`` mode, against a fake ``Warded``.
 
 The fake runs the pinned SQL on the SQLite file and pages it two rows at a time, so the
 tests cover project generation (validated by the real config loader), cursor paging,
-error mapping and the guard-compatibility summary. The integrator reruns the oracle
-self-test end to end with the real service.
+error mapping and the guard-compatibility summary without the BIRD download. The oracle
+self-test runs end to end with the real service in the manual BIRD workflow.
 """
 
 from __future__ import annotations

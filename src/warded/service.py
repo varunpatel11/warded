@@ -41,8 +41,8 @@ Tool bodies:
   another principal resolves that principal from ``policies.yaml`` bindings).
 - ``whoami``: principal, roles, active role, attributes.
 
-Components are built by ``build_components`` (the integration order of
-docs/BUILD-PLAN.md section 12) or injected as a ``WardedComponents`` (tests, embedding).
+Components are built by ``build_components`` (in the wiring order of
+docs/BUILD-PLAN.md section 4) or injected as a ``WardedComponents`` (tests, embedding).
 """
 
 from __future__ import annotations

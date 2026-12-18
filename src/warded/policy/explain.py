@@ -11,7 +11,7 @@ principals, excluded and masked columns, row rules, and risk flags: wildcard_gra
 allow_all_rows, unmasked_tagged_column, restricted_tag_allowed, no_row_rule,
 view_exposed. It appends the lint findings for that path.
 
-Choices made here (documented in docs/handoff/WP-4.md):
+Choices made here:
 
 - A name the caller cannot discover gets verdict ``denied`` with a neutral summary,
   whether or not it exists, so explain never confirms hidden objects. ``not_configured``

@@ -7,7 +7,7 @@ masks and row rules at one enforcement point, and every call is audited.
 
 | | |
 |---|---|
-| Status | v1 design, frozen for the parallel build (18 Dec 2026) |
+| Status | v1 design (18 Dec 2026); later decisions in [DECISIONS.md](DECISIONS.md) |
 | Owner | Varun Patel |
 | Language | Python 3.12 |
 | Licence | Apache-2.0 |

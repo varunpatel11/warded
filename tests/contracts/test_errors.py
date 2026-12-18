@@ -7,7 +7,7 @@ import re
 from warded.errors import ERROR_SPECS, ErrorCode, ErrorFamily, Position, Stage, WardedError
 
 # Snapshot. Adding a code is fine (append here). Renaming or removing one is a breaking
-# change and needs a contract change request (docs/BUILD-PLAN.md).
+# change to the public API: agents branch on these codes.
 STABLE_CODES = {
     "INVALID_REQUEST", "INVALID_CURSOR", "CURSOR_EXPIRED", "TOOL_RETIRED",
     "UNAUTHENTICATED", "ROLE_NOT_ASSIGNED", "BUSY",

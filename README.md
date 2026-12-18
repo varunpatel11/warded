@@ -173,7 +173,7 @@ The full list is in [docs/DESIGN.md](docs/DESIGN.md) sections 2 and 12.4.
 src/warded/          the package: contracts at the top level, components in subpackages
 demo/                demo project: SQLite shop + DuckDB marketing, models, roles, cases
 evals/               semantic cases, the attack corpus and its validator, the BIRD runner
-docs/                DESIGN.md, DECISIONS.md, BUILD-PLAN.md, handoff notes, JSON Schemas
+docs/                DESIGN.md, DECISIONS.md, BUILD-PLAN.md, JSON Schemas
 tests/               unit, contract, end-to-end and eval tests
 ```
 
@@ -191,9 +191,9 @@ uv run python scripts/gen_schemas.py     # after changing a contract model
 
 Varun Patel designed and directed this project. Claude (Anthropic) helped implement
 it: drafting code, tests and documentation under his review. The build ran as seven
-parallel work packages against frozen contracts, followed by an integration step and an
-independent security review; [docs/BUILD-PLAN.md](docs/BUILD-PLAN.md),
-[docs/handoff/](docs/handoff/) and [docs/DECISIONS.md](docs/DECISIONS.md) record how.
+parallel work packages against contracts written first, followed by an integration step
+and two independent security reviews; [docs/BUILD-PLAN.md](docs/BUILD-PLAN.md) and
+[docs/DECISIONS.md](docs/DECISIONS.md) record how.
 
 ## Licence
 

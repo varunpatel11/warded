@@ -1,8 +1,9 @@
-"""Test doubles for the demo namespace, so packages can test without WP-1.
+"""Test doubles for the demo namespace, for unit tests that should not introspect the
+demo databases.
 
-``demo_relations()`` mirrors what WP-1's introspection must produce for the demo
-databases (columns, logical types, backend names, tags, row security). It is
-architect-owned: if the generator's schema changes, update it here once.
+``demo_relations()`` mirrors what introspection produces for the demo databases
+(columns, logical types, backend names, tags, row security); the catalog tests compare
+the two. If the generator's schema changes, update it here once.
 
 ``FakeCatalog`` implements the ``Catalog`` protocol with *simplified* resolution (exact
 address, or a unique case-insensitive suffix). It is a stand-in, not the spec: the real

@@ -1,6 +1,6 @@
 name: evals
 
-# Optional BIRD mini-dev run (docs/BUILD-PLAN.md section 9). Manual only: the dataset is
+# Optional BIRD mini-dev run (evals/bird/README.md). Manual only: the dataset is
 # ~801 MB, licensed CC BY-SA 4.0, downloaded at run time and never committed. The semantic
 # suite and the attack corpus run in ci.yml on every change (pytest -m eval).
 

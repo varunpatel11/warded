@@ -23,7 +23,7 @@ relation's row security is ``required`` and none match, raise ROW_POLICY_MISSING
 Columns in compiled predicates are qualified with ``SCAN_ALIAS`` (the governed scan's
 table alias), so they always read the raw backend column even when the governed select
 projects a masked value under the same name. ``use`` needs the top-level ``row_rules``:
-pass them as ``named`` (an optional keyword added to the stub signature).
+pass them as ``named``.
 """
 
 from __future__ import annotations
@@ -361,7 +361,7 @@ def explain_rule(
 
     ``named`` resolves ``use``; ``parent_scan`` (when given) shows the parent's real
     governed key select in ``via`` predicates instead of a symbolic one. Both are
-    optional keywords added to the stub signature."""
+    optional."""
     rules = named or {}
     tree = _Explainer(principal, rules).tree(rule, ())
     try:

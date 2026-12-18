@@ -1,7 +1,7 @@
 """Core value types shared by every package.
 
-FROZEN CONTRACT. Builders must not change this module during the parallel build.
-Propose changes to the coordinator; see docs/BUILD-PLAN.md "Contract changes".
+FROZEN CONTRACT. Every package depends on these types, and the JSON Schemas in
+docs/schemas/ are generated from them: change them deliberately (docs/BUILD-PLAN.md).
 
 Naming model (docs/DESIGN.md section 5):
 

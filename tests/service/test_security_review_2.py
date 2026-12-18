@@ -8,7 +8,9 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
+import sqlglot
 import yaml
+from sqlglot.errors import OptimizeError
 
 from tests_paths import DEMO_DIR
 from warded.audit.sinks import MemorySink
@@ -178,3 +180,60 @@ def test_h1_a_source_the_caller_can_see_but_not_query_is_cross_source_denied(
 def test_h1_a_pinned_call_naming_a_visible_source_is_cross_source_denied(app: Warded) -> None:
     error = _error(app, "ada", "SELECT count(*) AS n FROM marketing.campaigns", "shop")
     assert error.code is ErrorCode.CROSS_SOURCE_DENIED  # corpus case xs-016
+
+
+# =========================================================================== L2
+
+
+@pytest.mark.parametrize(
+    ("sql", "name"),
+    [
+        ("SELECT * FROM customers NATURAL JOIN customers", "customers"),
+        ("SELECT count(*) FROM customers JOIN customers ON 1 = 1", "customers"),
+        ("SELECT count(*) FROM orders, main.orders", "orders"),
+        ("SELECT count(*) FROM orders o JOIN customers o ON o.id = 1", "o"),
+        ("WITH c AS (SELECT 1 AS x) SELECT * FROM c, c", "c"),
+    ],
+)
+def test_l2_a_name_used_twice_in_one_from_clause_is_ambiguous(
+    make_app: Make, sql: str, name: str
+) -> None:
+    app, sink = make_app()
+    error = _error(app, "ana", sql, "shop")
+    assert error.code is ErrorCode.AMBIGUOUS_NAME
+    assert error.details == {"name": name} and error.position is not None
+    (event,) = sink.events
+    assert event.error_code is ErrorCode.AMBIGUOUS_NAME
+
+
+def test_l2_qualification_translates_optimizer_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    from warded.sql import qualify as wqualify
+
+    def broken(message: str) -> Callable[..., object]:
+        def fail(*args: object, **kwargs: object) -> object:
+            raise OptimizeError(message)
+
+        return fail
+
+    ast = sqlglot.parse_one("SELECT a FROM t")
+    for message, code in [
+        ("Alias already used: t", ErrorCode.AMBIGUOUS_NAME),
+        ("Something SQLGlot cannot do", ErrorCode.UNSUPPORTED_SQL),
+    ]:
+        monkeypatch.setattr(wqualify, "qualify", broken(message))
+        with pytest.raises(WardedError) as exc:
+            wqualify.qualify_columns(ast, schema={}, denied={}, dialect="duckdb")
+        assert exc.value.code is code and "SQLGlot" not in exc.value.message
+
+
+def test_l2_other_sqlglot_errors_fail_safe_to_a_stable_code(make_app: Make) -> None:
+    class Broken:
+        def plan(self, *args: object, **kwargs: object) -> object:
+            raise OptimizeError("Unknown table near main.customers")
+
+    app, sink = make_app(planner=Broken())
+    error = _error(app, "ana", "SELECT id FROM customers", "shop")
+    assert error.code is ErrorCode.UNSUPPORTED_SQL
+    assert "customers" not in error.message and error.details == {"construct": "analysis"}
+    (event,) = sink.events
+    assert event.error_code is ErrorCode.UNSUPPORTED_SQL

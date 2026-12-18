@@ -45,6 +45,7 @@ from warded.types import DataType
 __all__ = [
     "WRITTEN_META",
     "GovernedSchema",
+    "analysis_error",
     "columns_by_scan",
     "mapping_schema",
     "mark_written",
@@ -178,30 +179,59 @@ def qualify_columns(
     """Return a qualified copy of ``ast`` (``sqlglot.optimizer.qualify`` with
     ``validate_qualify_columns``). An unresolved column raises COLUMN_DENIED when it is in
     ``denied`` for a scan in scope (discoverable but not readable), otherwise
-    UNKNOWN_COLUMN with candidates from the schema and the reference's ``Position``."""
+    UNKNOWN_COLUMN with candidates from the schema and the reference's ``Position``.
+
+    Any other failure of SQLGlot's scope analysis is a property of the caller's SQL, not
+    an internal fault: a name used for two FROM items raises AMBIGUOUS_NAME, anything else
+    UNSUPPORTED_SQL. SQLGlot's own message is never returned."""
     reader = Dialect.get_or_raise(dialect)
     ctx = _Context(schema, denied, reader)
     tree = normalize_identifiers(ast.copy(), dialect=reader)
 
-    _precheck(tree, ctx)
     try:
-        qualified = qualify(
-            tree,
-            dialect=reader,
-            schema=mapping_schema(schema, dialect),
-            expand_stars=True,
-            validate_qualify_columns=False,
-            quote_identifiers=True,
-            identify=False,
-        )
+        _precheck(tree, ctx)
+        try:
+            qualified = qualify(
+                tree,
+                dialect=reader,
+                schema=mapping_schema(schema, dialect),
+                expand_stars=True,
+                validate_qualify_columns=False,
+                quote_identifiers=True,
+                identify=False,
+            )
+        except (OptimizeError, SchemaError) as error:
+            match = _ERROR_NAME.search(str(error))
+            if match is None:
+                raise
+            name = next(g for g in match.groups() if g)
+            raise ctx.error(name, _find_column(tree, name)) from None
+        _validate(qualified, ctx)
     except (OptimizeError, SchemaError) as error:
-        match = _ERROR_NAME.search(str(error))
-        if match is None:
-            raise
-        name = next(g for g in match.groups() if g)
-        raise ctx.error(name, _find_column(tree, name)) from None
-    _validate(qualified, ctx)
+        raise analysis_error(error) from None
     return qualified
+
+
+_ALIAS_USED = re.compile(r"Alias already used: (?P<name>\S+)")
+
+
+def analysis_error(error: Exception) -> WardedError:
+    """The stable error for a failure of SQLGlot's scope analysis on caller SQL."""
+    found = _ALIAS_USED.search(str(error))
+    if found is not None:
+        name = found.group("name")
+        return WardedError(
+            ErrorCode.AMBIGUOUS_NAME,
+            f"The name {name!r} is used for more than one table in one FROM clause.",
+            hint="Give each table in the FROM clause its own alias.",
+            details={"name": name},
+        )
+    return WardedError(
+        ErrorCode.UNSUPPORTED_SQL,
+        "The query's names could not be resolved unambiguously.",
+        hint="Alias every table and qualify columns with those aliases.",
+        details={"construct": "name resolution"},
+    )
 
 
 def mark_written(tree: exp.Expr) -> exp.Expr:

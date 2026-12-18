@@ -32,6 +32,8 @@ Always
     ``FROM '/etc/passwd'``) is unknown; semantic relations are not SQL tables in v1.
     A source the caller cannot discover does not exist for it: its name is read as any
     other name part, so ``hidden.table`` fails exactly like ``missing.table``.
+    Two FROM items of one SELECT with the same name (``customers NATURAL JOIN
+    customers``) -> AMBIGUOUS_NAME: every reference to the name would be ambiguous.
 
 Implementation notes:
 
@@ -348,6 +350,42 @@ def _tables_of(
     return out
 
 
+def _from_names(select: exp.Select, binder: _Binder) -> list[tuple[str, exp.Expr]]:
+    """``(name, item)`` for the FROM and JOIN items of ``select``: the alias, or the
+    table's own name, under the dialect's identifier rules."""
+    items: list[exp.Expr] = []
+    from_ = select.args.get("from_")
+    if isinstance(from_, exp.From):
+        items.append(from_.this)
+    items.extend(j.this for j in select.args.get("joins") or [] if isinstance(j, exp.Join))
+    out: list[tuple[str, exp.Expr]] = []
+    for item in items:
+        alias = item.args.get("alias")
+        if isinstance(alias, exp.TableAlias) and isinstance(alias.this, exp.Identifier):
+            out.append((binder.norm(alias.this), item))
+        elif isinstance(item, exp.Table) and isinstance(item.this, exp.Identifier):
+            out.append((binder.norm(item.this), item))
+    return out
+
+
+def _check_from_names(tree: exp.Expr, binder: _Binder) -> None:
+    """Two FROM items of one SELECT may not share a name (``customers NATURAL JOIN
+    customers``): every reference to it would be ambiguous, and column qualification
+    could not tell the items apart."""
+    for select in tree.find_all(exp.Select):
+        seen: set[str] = set()
+        for name, item in _from_names(select, binder):
+            if name in seen:
+                raise WardedError(
+                    ErrorCode.AMBIGUOUS_NAME,
+                    f"The name {name!r} is used for more than one table in one FROM clause.",
+                    hint="Give each table in the FROM clause its own alias.",
+                    position=binder.position(item),
+                    details={"name": name},
+                )
+            seen.add(name)
+
+
 def _rename_ctes(tree: exp.Expr, refs: list[tuple[exp.Table, exp.CTE]]) -> None:
     """Give every CTE a reserved name and point the references resolved to it there.
 
@@ -403,6 +441,7 @@ def bind_sql(
     )
     regenerated = ast.sql(dialect=dialect, comments=False)
     tree = ast.copy()
+    _check_from_names(tree, binder)
 
     scans: dict[str, ScanRef] = {}
     relations: dict[Address, Relation] = {}

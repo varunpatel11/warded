@@ -16,8 +16,10 @@ Per call, every method follows the same frame:
 7. Always emit the audit event (outcome ok / denied / error). When the sink fails and
    ``audit.required`` is true, the call fails with INTERNAL_ERROR and returns no data.
 8. ``WardedError`` propagates to the surface with ``query_id`` set (so
-   ``to_detail()`` carries it). Any other exception is logged with the query id and
-   re-raised as ``WardedError(INTERNAL_ERROR)`` without its message.
+   ``to_detail()`` carries it). A SQLGlot error that escaped the toolkit's own
+   translation is a property of the caller's SQL: UNSUPPORTED_SQL. Any other exception
+   is logged with the query id and re-raised as ``WardedError(INTERNAL_ERROR)`` without
+   its message.
 
 Tool bodies:
 
@@ -683,6 +685,19 @@ class Warded:
                     query_id,
                     exc.details["error_id"],
                 )
+        except sqlglot.errors.SqlglotError as exc:
+            # SQLGlot failed on the caller's SQL somewhere its errors are not translated:
+            # refuse the query with a stable code (security review 2, L2).
+            logger.warning(
+                "SQL analysis failed in %s (query_id=%s): %s", tool, query_id, type(exc).__name__
+            )
+            logger.debug("SQL analysis failure (query_id=%s)", query_id, exc_info=exc)
+            error = WardedError(
+                ErrorCode.UNSUPPORTED_SQL,
+                "The query could not be analysed safely.",
+                hint="Simplify the query: alias every table and qualify columns.",
+                details={"construct": "analysis"},
+            )
         except Exception:
             logger.exception("internal error in %s (query_id=%s)", tool, query_id)
             error = WardedError(ErrorCode.INTERNAL_ERROR)

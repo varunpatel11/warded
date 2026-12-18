@@ -1,0 +1,587 @@
+"""Containment: query tools run in sandbox worker processes. Owner: WP-6.
+
+Everything that handles a caller's query runs in a worker process, never in the server
+process: SQLGlot parsing, the guard's size analysis and regeneration round trip,
+binding, govern, planning, rendering, every backend statement (DuckDB and SQLite sources
+and the federation engine) and shaping. The server process authenticates, admits, keeps
+the audit log and serves metadata tools; it hands ``query_sql``, ``query_semantic`` and
+``explain_query`` to a worker and waits for the answer.
+
+The static checks (the guard's size bounds, the function allow-list) are defence in
+depth. This module is the guarantee that a query which gets past them cannot take the
+server down:
+
+- **Memory.** While a worker runs a call, the server reads the worker's resident memory
+  every ``_POLL_S`` and kills it once it exceeds ``limits.max_memory_mb``: the call ends
+  with RESULT_TOO_LARGE (``details.limit = "max_memory_mb"``). Each DuckDB database a
+  worker opens is limited to half of ``max_memory_mb``, so DuckDB's own operators stop
+  cleanly first. Workers ask the kernel to pick them first under memory pressure
+  (``oom_score_adj``). Resident memory, not ``RLIMIT_AS``: DuckDB reserves about 8 GB of
+  address space per database it opens, so any address-space limit low enough to matter
+  stops DuckDB from opening a database at all (docs/DECISIONS.md section 6).
+- **Time.** The server kills a worker that has not answered ``_GRACE_S`` after the
+  call's deadline (``request_timeout_s``, or the role's lower limit): the call ends with
+  TIMEOUT, whatever stage it was in (a guard analysis, a plan, a statement).
+- **Crashes.** A worker that dies while running a call ends that call only, with
+  INTERNAL_ERROR (logged). The next call gets a new worker. Every outcome is audited by
+  the server.
+
+Workers are forked by a zygote (``warded._zygote``): one helper process per server,
+started with the first sandbox, that has imported warded and forks a worker on request.
+A new worker therefore costs a fork and building the components from the server's
+configuration (the server's source snapshots are reused: workers never introspect). A
+worker serves one call at a time and is reused until it is killed, its call ran out of
+memory, or it holds more than half of ``max_memory_mb`` after a call. Messages from a
+worker are JSON, never pickles: the server does not deserialise code from a process
+that ran untrusted SQL. The sandbox needs ``fork`` and Unix sockets (Linux, macOS);
+memory is measured where ``/proc`` exists (Linux), elsewhere only the deadline applies
+(``memory_enforced`` is false).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import logging
+import os
+import pickle
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from multiprocessing.connection import Connection
+from typing import Any, ClassVar, Final
+
+from pydantic import JsonValue
+
+from warded.config.loader import LoadedConfig
+from warded.context import CallContext
+from warded.errors import ErrorCode, Position, WardedError
+from warded.ir import SourceSnapshot
+
+__all__ = [
+    "Outcome",
+    "Sandbox",
+    "SandboxSpec",
+    "error_to_json",
+    "memory_enforced",
+    "memory_error",
+    "supported",
+    "worker_main",
+]
+
+logger = logging.getLogger("warded")
+
+_POLL_S: Final = 0.01
+"""How often the server checks a busy worker's memory."""
+
+_GRACE_S: Final = 0.5
+"""How long after the call's deadline a worker may take to report its own TIMEOUT."""
+
+_START_TIMEOUT_S: Final = 60.0
+_MAX_REPLY_BYTES: Final = 256 * 1024 * 1024
+_RECYCLE_FRACTION: Final = 0.5
+_PAGE_SIZE: Final = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
+_HEADER: Final = struct.Struct("!Q")
+_PID: Final = struct.Struct("!q")
+
+
+def supported() -> bool:
+    """True when this platform can run sandbox workers (``fork`` and fd passing)."""
+    return hasattr(os, "fork") and hasattr(socket, "send_fds") and hasattr(socket, "AF_UNIX")
+
+
+def memory_enforced() -> bool:
+    """True when worker memory can be measured on this platform (``/proc``)."""
+    return os.path.exists(f"/proc/{os.getpid()}/stat")
+
+
+def _proc_stat(pid: int) -> tuple[int, int] | None:
+    """``(start time, resident bytes)`` of a process from ``/proc/<pid>/stat``, or None.
+    The start time tells a worker from a later process that reused its pid."""
+    try:
+        with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace") as fh:
+            text = fh.read()
+        fields = text[text.rindex(")") + 2 :].split()
+        return int(fields[19]), int(fields[21]) * _PAGE_SIZE  # stat fields 22 and 24
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+# =========================================================================== spec
+
+
+@dataclass(frozen=True)
+class SandboxSpec:
+    """What a worker needs to build the same components as the server: the loaded
+    configuration, the server's source snapshots (None: unavailable) and the cursor
+    signing key, so cursors from any worker or the server verify everywhere."""
+
+    config: LoadedConfig
+    snapshots: Mapping[str, SourceSnapshot | None]
+    cursor_key: bytes
+
+    @property
+    def max_memory_mb(self) -> int:
+        return self.config.project.limits.max_memory_mb
+
+
+@dataclass
+class Outcome:
+    """A worker's answer: the tool's response as JSON, or the error it ended with, and
+    the audit facts it gathered."""
+
+    result: dict[str, Any] | None
+    error: WardedError | None
+    draft: dict[str, Any] = field(default_factory=dict)
+
+
+# =========================================================================== server side
+
+
+class _WorkerLostError(Exception):
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason  # "timeout", "memory", "died"
+
+
+def _recv_exact(sock: socket.socket, size: int) -> bytes:
+    chunks: list[bytes] = []
+    while size > 0:
+        chunk = sock.recv(min(size, 1 << 20))
+        if not chunk:
+            raise OSError("the sandbox zygote closed its socket")
+        chunks.append(chunk)
+        size -= len(chunk)
+    return b"".join(chunks)
+
+
+class _Zygote:
+    """The server's helper process that forks workers (``warded._zygote``). One per
+    server process, shared by every sandbox, restarted if it dies."""
+
+    _shared: ClassVar[_Zygote | None] = None
+    _shared_lock: ClassVar[threading.Lock] = threading.Lock()
+
+    @classmethod
+    def shared(cls) -> _Zygote:
+        with cls._shared_lock:
+            zygote = cls._shared
+            if zygote is None or zygote.process.poll() is not None:
+                zygote = cls._shared = cls()
+            return zygote
+
+    def __init__(self) -> None:
+        ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.process = subprocess.Popen(  # noqa: S603 - this interpreter, our own module
+            [sys.executable, "-m", "warded._zygote", str(theirs.fileno())],
+            pass_fds=[theirs.fileno()],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,  # MCP stdio owns the server's standard output
+            close_fds=True,
+        )
+        theirs.close()
+        ours.settimeout(_START_TIMEOUT_S)
+        self._sock = ours
+        self._lock = threading.Lock()
+        try:  # wait until it has imported warded, so no call pays for that
+            _recv_exact(ours, 1)
+        except OSError:
+            self.process.kill()
+            ours.close()
+            raise
+
+    def fork(self, payload: bytes) -> tuple[int, socket.socket]:
+        """A new worker: its pid and the server's end of its socket."""
+        ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            with self._lock:
+                socket.send_fds(self._sock, [_HEADER.pack(len(payload))], [theirs.fileno()])
+                self._sock.sendall(payload)
+                (pid,) = _PID.unpack(_recv_exact(self._sock, _PID.size))
+        except OSError:
+            ours.close()
+            with contextlib.suppress(OSError):
+                self.process.kill()
+            raise
+        finally:
+            theirs.close()
+        return pid, ours
+
+
+class _Worker:
+    """One worker process and the server's end of its socket. The worker is a child of
+    the zygote, so it is identified by its pid and its start time (or a pidfd), never by
+    the pid alone: the server never signals a process that merely reused the pid."""
+
+    def __init__(self, spec: SandboxSpec) -> None:
+        payload = pickle.dumps(spec)
+        try:
+            self.pid, sock = _Zygote.shared().fork(payload)
+        except OSError as exc:
+            raise WardedError(
+                ErrorCode.INTERNAL_ERROR, f"sandbox worker did not start ({exc})"
+            ) from None
+        self.conn = Connection(sock.detach())
+        stat = _proc_stat(self.pid)
+        self._started = stat[0] if stat is not None else None
+        self._pidfd: int | None = None
+        if hasattr(os, "pidfd_open"):
+            with contextlib.suppress(OSError):
+                self._pidfd = os.pidfd_open(self.pid)
+        self._gone = False
+        try:
+            ready = self._receive(time.monotonic() + _START_TIMEOUT_S, rss_limit=None)
+        except _WorkerLostError as lost:
+            self.kill()
+            raise WardedError(
+                ErrorCode.INTERNAL_ERROR, f"sandbox worker did not start ({lost.reason})"
+            ) from None
+        message = json.loads(ready)
+        if not message.get("ready"):
+            self.kill()
+            raise WardedError(
+                ErrorCode.INTERNAL_ERROR, f"sandbox worker failed: {message.get('error')}"
+            )
+
+    def _receive(self, deadline: float, rss_limit: int | None) -> bytes:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise _WorkerLostError("timeout")
+            try:
+                if self.conn.poll(min(remaining, _POLL_S)):
+                    return self.conn.recv_bytes(_MAX_REPLY_BYTES)
+            except (EOFError, OSError):
+                self._gone = True
+                raise _WorkerLostError("died") from None
+            if rss_limit is not None:
+                rss = self.rss()
+                if rss is not None and rss > rss_limit:
+                    raise _WorkerLostError("memory")
+
+    def call(self, payload: bytes, *, deadline: float, rss_limit: int | None) -> bytes:
+        try:
+            self.conn.send_bytes(payload)
+        except (OSError, ValueError):
+            self._gone = True
+            raise _WorkerLostError("died") from None
+        return self._receive(deadline, rss_limit)
+
+    def rss(self) -> int | None:
+        """The worker's resident memory, or None when it cannot be read or the pid now
+        belongs to another process."""
+        stat = _proc_stat(self.pid)
+        if stat is None or (self._started is not None and stat[0] != self._started):
+            return None
+        return stat[1]
+
+    def kill(self) -> None:
+        if not self._gone:
+            self._gone = True
+            with contextlib.suppress(OSError):
+                if self._pidfd is not None:
+                    signal.pidfd_send_signal(self._pidfd, signal.SIGKILL)
+                else:
+                    stat = _proc_stat(self.pid)
+                    if self._started is None or (stat is not None and stat[0] == self._started):
+                        os.kill(self.pid, signal.SIGKILL)
+        if self._pidfd is not None:
+            with contextlib.suppress(OSError):
+                os.close(self._pidfd)
+            self._pidfd = None
+        with contextlib.suppress(OSError):
+            self.conn.close()
+
+
+class Sandbox:
+    """A pool of worker processes for the query tools of one ``Warded`` service.
+
+    ``run`` takes an idle worker (starting one when none is idle; the service's
+    admission bounds how many run at once), sends the call and watches the worker's
+    memory and the call's deadline until it answers. Thread-safe."""
+
+    def __init__(self, spec: SandboxSpec) -> None:
+        if not supported():
+            raise WardedError(
+                ErrorCode.CONFIG_INVALID,
+                "limits.sandbox needs fork and Unix sockets, which this platform lacks.",
+                hint="Run warded on Linux or macOS, or set limits.sandbox: false and"
+                " contain the server another way.",
+            )
+        self._spec = spec
+        self._idle: list[_Worker] = []
+        self._busy: set[_Worker] = set()
+        self._lock = threading.Lock()
+        self._closed = False
+        limit_mb = spec.max_memory_mb
+        self._rss_limit = limit_mb * 1024 * 1024 if memory_enforced() else None
+        if self._rss_limit is None:
+            logger.warning(
+                "worker memory cannot be measured on this platform: limits.max_memory_mb is"
+                " not enforced; request_timeout_s still is"
+            )
+        try:
+            _Zygote.shared()  # once per server process: later sandboxes share it
+        except OSError as exc:
+            raise WardedError(
+                ErrorCode.INTERNAL_ERROR, f"the sandbox could not start ({exc})"
+            ) from None
+
+    @property
+    def max_memory_mb(self) -> int:
+        return self._spec.max_memory_mb
+
+    def _take(self, worker: _Worker | None) -> _Worker | None:
+        """Under the lock: mark ``worker`` busy, or pop an idle one when it is None."""
+        with self._lock:
+            if self._closed:
+                if worker is not None:
+                    worker.kill()
+                raise WardedError(ErrorCode.SOURCE_UNAVAILABLE, "The service is shutting down.")
+            if worker is None and self._idle:
+                worker = self._idle.pop()
+            if worker is not None:
+                self._busy.add(worker)
+            return worker
+
+    def _acquire(self) -> _Worker:
+        worker = self._take(None) or self._take(_Worker(self._spec))
+        if worker is None:  # pragma: no cover - _take returns the worker it is given
+            raise WardedError(ErrorCode.INTERNAL_ERROR, "no sandbox worker")
+        return worker
+
+    def _release(self, worker: _Worker, *, keep: bool) -> None:
+        if keep and self._rss_limit is not None:
+            rss = worker.rss()
+            keep = rss is not None and rss <= self._rss_limit * _RECYCLE_FRACTION
+        with self._lock:
+            self._busy.discard(worker)
+            if keep and not self._closed:
+                self._idle.append(worker)
+                return
+        worker.kill()
+
+    def run(self, tool: str, request: Mapping[str, JsonValue], ctx: CallContext) -> Outcome:
+        """Run one query tool call in a worker. The worker's own errors come back in the
+        ``Outcome``; a worker that runs out of memory or time, or dies, is killed and the
+        call ends with RESULT_TOO_LARGE, TIMEOUT or INTERNAL_ERROR."""
+        worker = self._acquire()
+        try:
+            payload = _call_payload(tool, request, ctx)  # after the worker start, if any
+            reply = worker.call(
+                payload, deadline=ctx.deadline + _GRACE_S, rss_limit=self._rss_limit
+            )
+        except _WorkerLostError as lost:
+            worker.kill()
+            with self._lock:
+                self._busy.discard(worker)
+            raise self._lost_error(lost.reason, ctx) from None
+        except BaseException:
+            self._release(worker, keep=False)
+            raise
+        try:
+            message = json.loads(reply)
+            outcome = Outcome(
+                result=message.get("result"),
+                error=_error_from_json(message["error"]) if message.get("error") else None,
+                draft=message.get("draft") or {},
+            )
+            _replay_logs(message.get("logs") or [])
+        except (ValueError, KeyError, TypeError):
+            self._release(worker, keep=False)
+            raise WardedError(ErrorCode.INTERNAL_ERROR, "unreadable sandbox reply") from None
+        self._release(worker, keep=not message.get("recycle"))
+        return outcome
+
+    def _lost_error(self, reason: str, ctx: CallContext) -> WardedError:
+        limit = self._spec.max_memory_mb
+        if reason == "timeout":
+            logger.warning("sandbox worker stopped at the deadline (query_id=%s)", ctx.query_id)
+            return WardedError(
+                ErrorCode.TIMEOUT,
+                "The query ran past its time limit and was stopped.",
+                details={"stage": "sandbox"},
+            )
+        if reason == "memory":
+            logger.warning(
+                "sandbox worker stopped above max_memory_mb=%d (query_id=%s)", limit, ctx.query_id
+            )
+            return memory_error(limit)
+        logger.error("sandbox worker died (query_id=%s)", ctx.query_id)
+        return WardedError(ErrorCode.INTERNAL_ERROR, "sandbox worker died")
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            workers = [*self._idle, *self._busy]
+            self._idle.clear()
+            self._busy.clear()
+        for worker in workers:
+            worker.kill()
+
+
+def _call_payload(tool: str, request: Mapping[str, JsonValue], ctx: CallContext) -> bytes:
+    """One call for a worker, as JSON: the tool, its request and the call context."""
+    principal = ctx.principal
+    return json.dumps(
+        {
+            "tool": tool,
+            "request": request,
+            "query_id": ctx.query_id,
+            "principal": {
+                "subject": principal.subject,
+                "roles": list(principal.roles),
+                "display_name": principal.display_name,
+                "groups": list(principal.groups),
+                "attributes": {
+                    k: (v if isinstance(v, str) else list(v))
+                    for k, v in principal.attributes.items()
+                },
+                "auth_method": principal.auth_method.value,
+            },
+            "role": ctx.role,
+            "surface": ctx.surface.value,
+            "remaining_s": ctx.remaining_s(),
+        }
+    ).encode("utf-8")
+
+
+# =========================================================================== errors as JSON
+
+
+def memory_error(limit_mb: int) -> WardedError:
+    """RESULT_TOO_LARGE for a call stopped at ``max_memory_mb``."""
+    return WardedError(
+        ErrorCode.RESULT_TOO_LARGE,
+        f"The query needed more than max_memory_mb ({limit_mb} MB) and was stopped.",
+        hint="Filter or aggregate earlier, and avoid building large values.",
+        details={"limit": "max_memory_mb", "max_memory_mb": limit_mb},
+    )
+
+
+def error_to_json(error: WardedError) -> dict[str, JsonValue]:
+    return {
+        "code": error.code.value,
+        "message": error.message,
+        "hint": error.hint,
+        "candidates": list(error.candidates),
+        "position": error.position.model_dump() if error.position is not None else None,
+        "retry_after_s": error.retry_after_s,
+        "details": dict(error.details),
+    }
+
+
+def _error_from_json(data: Mapping[str, Any]) -> WardedError:
+    position = data.get("position")
+    return WardedError(
+        ErrorCode(data["code"]),
+        str(data.get("message") or ""),
+        hint=data.get("hint"),
+        candidates=[str(c) for c in data.get("candidates") or []],
+        position=Position.model_validate(position) if position else None,
+        retry_after_s=data.get("retry_after_s"),
+        details=data.get("details") or {},
+    )
+
+
+# =========================================================================== logs
+
+
+_MAX_LOG_RECORDS: Final = 200
+_MAX_LOG_CHARS: Final = 4_000
+
+
+class _LogBuffer(logging.Handler):
+    """Collects a worker's ``warded`` log records at every level; each reply carries them
+    to the server, which logs them through its own configuration (levels, handlers,
+    ``warded --debug``). Backend text stays at DEBUG level, exactly as in the server."""
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.DEBUG)
+        self.setFormatter(logging.Formatter("%(message)s"))
+        self.records: list[list[JsonValue]] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if len(self.records) < _MAX_LOG_RECORDS:
+            text = self.format(record)[:_MAX_LOG_CHARS]
+            self.records.append([record.name, record.levelno, text])
+
+    def drain(self) -> list[list[JsonValue]]:
+        records, self.records = self.records, []
+        return records
+
+
+def _replay_logs(records: list[Any]) -> None:
+    for name, level, text in records[:_MAX_LOG_RECORDS]:
+        if isinstance(name, str) and name.startswith("warded") and isinstance(level, int):
+            logging.getLogger(name).log(level, "%s", str(text)[:_MAX_LOG_CHARS])
+
+
+# =========================================================================== worker side
+
+
+def _harden_worker() -> None:
+    """Best effort: be the kernel's first choice when memory runs out."""
+    with contextlib.suppress(OSError), open("/proc/self/oom_score_adj", "w") as fh:
+        fh.write("1000")
+
+
+def worker_main(fd: int, payload: bytes) -> None:
+    """A worker's life (called in the process the zygote forked): build the components
+    from ``payload`` (the server's pickled ``SandboxSpec``: the server is the only writer
+    of the zygote's socket), report ready, then answer one call at a time until the
+    server closes the socket ``fd``."""
+    conn = Connection(fd)
+    spec = pickle.loads(payload)  # noqa: S301 - written by the server that started us
+    _harden_worker()
+    logs = _LogBuffer()
+    log = logging.getLogger("warded")
+    log.handlers = [logs]
+    log.setLevel(logging.DEBUG)
+    log.propagate = False
+    try:
+        from warded.service import sandbox_worker_app, serve_contained
+
+        app = sandbox_worker_app(spec)
+    except BaseException as exc:  # report and stop: the server fails the call
+        conn.send_bytes(json.dumps({"ready": False, "error": type(exc).__name__}).encode())
+        return
+    conn.send_bytes(b'{"ready": true}')
+    while True:
+        try:
+            data = conn.recv_bytes()
+        except (EOFError, OSError):
+            break
+        reply: dict[str, JsonValue]
+        try:
+            reply = serve_contained(app, data)
+        except MemoryError:
+            reply = {"error": error_to_json(memory_error(spec.max_memory_mb)), "recycle": True}
+        reply["logs"] = logs.drain()  # type: ignore[assignment]
+        try:
+            conn.send_bytes(_encoded(reply))
+        except (OSError, ValueError, MemoryError):
+            break
+    app.close()
+
+
+def _encoded(reply: dict[str, JsonValue]) -> bytes:
+    """A reply as JSON; one larger than the server accepts becomes RESULT_TOO_LARGE, so
+    the server never holds more than ``_MAX_REPLY_BYTES`` of one call's page."""
+    data = json.dumps(reply).encode("utf-8")
+    if len(data) <= _MAX_REPLY_BYTES:
+        return data
+    too_large = WardedError(
+        ErrorCode.RESULT_TOO_LARGE,
+        "The page is too large to return; ask for fewer rows or narrower columns.",
+        hint="Lower page_size, select fewer columns, or aggregate.",
+        details={"limit": "reply_bytes", "max_reply_bytes": _MAX_REPLY_BYTES},
+    )
+    smaller = {"error": error_to_json(too_large), "draft": reply.get("draft"), "logs": []}
+    return json.dumps(smaller).encode("utf-8")

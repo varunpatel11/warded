@@ -47,7 +47,9 @@ docs/BUILD-PLAN.md section 4) or injected as a ``WardedComponents`` (tests, embe
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
+import json
 import logging
 import os
 import re
@@ -66,10 +68,16 @@ from pydantic import BaseModel, JsonValue, ValidationError
 from sqlglot import exp
 
 from warded.audit.events import AuditEvent, AuditFragment, AuditPrincipal
-from warded.audit.sinks import build_sink, raw_sql_record, redact_literals, sql_fingerprint
+from warded.audit.sinks import (
+    NullSink,
+    build_sink,
+    raw_sql_record,
+    redact_literals,
+    sql_fingerprint,
+)
 from warded.catalog import build_catalog, build_physical
 from warded.config.loader import LoadedConfig, load_project
-from warded.config.models import LimitsConfig
+from warded.config.models import DuckDBSource, LimitsConfig
 from warded.connectors import create_connector
 from warded.context import CallContext, Credentials, Principal, new_query_id
 from warded.contracts import (
@@ -122,10 +130,18 @@ from warded.interfaces import (
     SemanticRegistry,
     Visibility,
 )
-from warded.ir import BoundQuery, CursorPayload, GovernedQuery, PageSpec, Plan
+from warded.ir import (
+    BoundQuery,
+    CursorPayload,
+    GovernedQuery,
+    PageSpec,
+    Plan,
+    SourceSnapshot,
+)
 from warded.plan import PlannerImpl
 from warded.policy import build_policy_engine
 from warded.results import NextStep, QueryResult, ResultColumn
+from warded.sandbox import Sandbox, SandboxSpec, error_to_json
 from warded.search import build_index
 from warded.semantic import SemanticCompilerImpl, build_registry
 from warded.sql import bind_sql, guard_sql
@@ -134,6 +150,7 @@ from warded.types import (
     CANONICAL_DIALECT,
     SEMANTIC_SOURCE,
     Address,
+    AuthMethod,
     ColumnInfo,
     MaskKind,
     NamespacePath,
@@ -143,12 +160,20 @@ from warded.types import (
     Relation,
     RelationKind,
     SourceInfo,
+    Surface,
     TimeGrain,
     format_part,
     split_path,
 )
 
-__all__ = ["RETIRED_TOOLS", "Warded", "WardedComponents", "build_components"]
+__all__ = [
+    "RETIRED_TOOLS",
+    "Warded",
+    "WardedComponents",
+    "build_components",
+    "sandbox_worker_app",
+    "serve_contained",
+]
 
 logger = logging.getLogger("warded")
 
@@ -182,7 +207,11 @@ def _invalid(message: str, **details: JsonValue) -> WardedError:
 
 @dataclass
 class WardedComponents:
-    """Everything ``Warded`` runs on. Built by ``build_components``; tests inject fakes."""
+    """Everything ``Warded`` runs on. Built by ``build_components``; tests inject fakes.
+
+    With a ``sandbox``, the query tools run in its worker processes on components built
+    there from the same configuration, so injected pipeline doubles are not used: set
+    ``sandbox`` to None to run the query tools in this process on these components."""
 
     catalog: Catalog
     registry: SemanticRegistry
@@ -198,6 +227,7 @@ class WardedComponents:
     guard: Callable[..., exp.Expr] = guard_sql
     bind: Callable[..., BoundQuery] = bind_sql
     shape: Callable[..., QueryResult] = shape_result
+    sandbox: Sandbox | None = None
 
 
 def _cursor_key(config: LoadedConfig, environ: Mapping[str, str]) -> bytes:
@@ -209,19 +239,64 @@ def _cursor_key(config: LoadedConfig, environ: Mapping[str, str]) -> bytes:
     return cursor_key(config.project.cursor, environ=environ)
 
 
-def build_components(config: LoadedConfig, *, environ: Mapping[str, str]) -> WardedComponents:
+class _NoIdentity:
+    """The resolver of a sandbox worker: workers never authenticate (the server does)."""
+
+    def resolve(self, credentials: Credentials) -> Principal:
+        raise WardedError(ErrorCode.UNAUTHENTICATED)
+
+
+def _contained_config(config: LoadedConfig) -> LoadedConfig:
+    """The configuration a sandbox worker runs: every DuckDB database it opens (a DuckDB
+    source, the federation engine) may use at most half of ``limits.max_memory_mb``, so
+    DuckDB's own operators stop cleanly before the sandbox stops the worker."""
+    budget = max(64, config.project.limits.max_memory_mb // 2)
+    sources = [
+        s.model_copy(update={"memory_limit_mb": min(s.memory_limit_mb, budget)})
+        if isinstance(s, DuckDBSource)
+        else s
+        for s in config.sources.sources
+    ]
+    federation = config.project.federation
+    project = config.project.model_copy(
+        update={
+            "federation": federation.model_copy(
+                update={"memory_limit_mb": min(federation.memory_limit_mb, budget)}
+            )
+        }
+    )
+    return dataclasses.replace(
+        config,
+        project=project,
+        sources=config.sources.model_copy(update={"sources": sources}),
+    )
+
+
+def build_components(
+    config: LoadedConfig,
+    *,
+    environ: Mapping[str, str],
+    snapshots: Mapping[str, SourceSnapshot | None] | None = None,
+    cursor_secret: bytes | None = None,
+    worker: bool = False,
+) -> WardedComponents:
     """Connectors -> physical catalog -> semantic registry -> catalog -> policy engine
     (fails on lint errors) -> compiler -> planner -> executor (+ cache) -> cursor codec ->
-    identity resolver -> audit sink -> search index."""
+    identity resolver -> audit sink -> search index -> sandbox (``limits.sandbox``).
+
+    ``worker=True`` builds a sandbox worker's components: the server's ``snapshots``
+    instead of introspection, its ``cursor_secret``, no identity, audit, search or
+    sandbox of its own."""
     project = config.project
     limits = project.limits
     connectors: dict[str, Connector] = {}
+    sandbox: Sandbox | None = None
     try:
         for source in config.sources.sources:
             connectors[source.name] = create_connector(
                 source, project_dir=config.project_dir, limits=limits
             )
-        physical = build_physical(config, connectors)
+        physical = build_physical(config, connectors, snapshots=snapshots)
         registry = build_registry(config.models, physical=physical.lookup)
         catalog = build_catalog(physical, registry)
         policy = build_policy_engine(config, catalog, registry)
@@ -246,10 +321,25 @@ def build_components(config: LoadedConfig, *, environ: Mapping[str, str]) -> War
             cache=cache,
             config_version=config.version,
         )
-        codec = HmacCursorCodec(_cursor_key(config, environ), ttl_s=project.cursor.ttl_s)
-        resolver = build_resolver(config, environ=environ)
-        audit = build_sink(project.audit, project_dir=config.project_dir)
-        search = build_index(catalog, registry) if project.search.enabled else None
+        key = cursor_secret if cursor_secret is not None else _cursor_key(config, environ)
+        codec = HmacCursorCodec(key, ttl_s=project.cursor.ttl_s)
+        resolver: IdentityResolver
+        audit: AuditSink
+        if worker:
+            resolver, audit, search = _NoIdentity(), NullSink(), None
+        else:
+            resolver = build_resolver(config, environ=environ)
+            audit = build_sink(project.audit, project_dir=config.project_dir)
+            search = build_index(catalog, registry) if project.search.enabled else None
+            if limits.sandbox:
+                spec = SandboxSpec(
+                    config=_contained_config(config),
+                    snapshots={
+                        s.name: physical.snapshots.get(s.name) for s in config.sources.sources
+                    },
+                    cursor_key=key,
+                )
+                sandbox = Sandbox(spec)
     except BaseException:
         for connector in connectors.values():
             try:
@@ -269,6 +359,7 @@ def build_components(config: LoadedConfig, *, environ: Mapping[str, str]) -> War
         audit=audit,
         search=search,
         connectors=connectors,
+        sandbox=sandbox,
     )
 
 
@@ -473,81 +564,20 @@ class Warded:
     def query_semantic(
         self, credentials: Credentials, request: QuerySemanticRequest
     ) -> QueryResult:
-        def body(ctx: CallContext, draft: _AuditDraft) -> QueryResult:
-            limits = self.limits_for(ctx.role)
-            spec = _spec_of(request)
-            offset = 0
-            page_size = self._page_size(request.page_size, limits)
-            if request.cursor is not None:
-                payload = self._decode_cursor(ctx, request.cursor, "query_semantic")
-                try:
-                    original = SemanticQuerySpec.model_validate(payload.request)
-                except ValidationError:
-                    raise WardedError(ErrorCode.INVALID_CURSOR) from None
-                given = request.model_fields_set & set(SemanticQuerySpec.model_fields)
-                if any(getattr(spec, f) != getattr(original, f) for f in given):
-                    raise WardedError(
-                        ErrorCode.INVALID_CURSOR,
-                        "The query arguments do not match the call that issued this cursor.",
-                    )
-                spec, offset = original, payload.offset
-                page_size = self._page_size(request.page_size or payload.page_size, limits)
-            bound = self._compile(ctx, draft, spec)
-            return self._execute(
-                ctx,
-                draft,
-                bound,
-                offset=offset,
-                page_size=page_size,
-                limits=limits,
-                tool="query_semantic",
-                request=spec.model_dump(mode="json"),
-            )
-
-        return self._run("query_semantic", credentials, request.role, body, admit=True)
+        return self._run(
+            "query_semantic",
+            credentials,
+            request.role,
+            self._contained("query_semantic", request, QueryResult),
+            admit=True,
+        )
 
     def query_sql(self, credentials: Credentials, request: QuerySqlRequest) -> QueryResult:
-        def body(ctx: CallContext, draft: _AuditDraft) -> QueryResult:
-            limits = self.limits_for(ctx.role)
-            sql, source = request.sql, request.source
-            offset = 0
-            page_size = self._page_size(request.page_size, limits)
-            if request.cursor is not None:
-                payload = self._decode_cursor(ctx, request.cursor, "query_sql")
-                original_sql = payload.request.get("sql")
-                original_source = payload.request.get("source")
-                if not isinstance(original_sql, str) or not (
-                    original_source is None or isinstance(original_source, str)
-                ):
-                    raise WardedError(ErrorCode.INVALID_CURSOR)
-                if (sql is not None and sql != original_sql) or (
-                    "source" in request.model_fields_set and source != original_source
-                ):
-                    raise WardedError(
-                        ErrorCode.INVALID_CURSOR,
-                        "The query arguments do not match the call that issued this cursor.",
-                    )
-                sql, source, offset = original_sql, original_source, payload.offset
-                page_size = self._page_size(request.page_size or payload.page_size, limits)
-            if sql is None:
-                raise _invalid("give 'sql', or a cursor")
-            bound = self._prepare_sql(ctx, draft, sql, source, limits)
-            return self._execute(
-                ctx,
-                draft,
-                bound,
-                offset=offset,
-                page_size=page_size,
-                limits=limits,
-                tool="query_sql",
-                request={"sql": sql, "source": source},
-            )
-
         return self._run(
             "query_sql",
             credentials,
             request.role,
-            body,
+            self._contained("query_sql", request, QueryResult),
             admit=True,
             sql=request.sql,
             source=request.source,
@@ -556,40 +586,146 @@ class Warded:
     def explain_query(
         self, credentials: Credentials, request: ExplainQueryRequest
     ) -> ExplainQueryResponse:
-        def body(ctx: CallContext, draft: _AuditDraft) -> ExplainQueryResponse:
-            limits = self.limits_for(ctx.role)
-            if request.semantic is not None:
-                bound = self._compile(ctx, draft, request.semantic)
-            else:
-                if request.sql is None:  # the contract validator guarantees one of them
-                    raise _invalid("give exactly one of 'semantic' or 'sql'")
-                bound = self._prepare_sql(ctx, draft, request.sql, request.source, limits)
-            governed = self._policy.govern(ctx, bound)
-            _record_governed(draft, governed)
-            page = PageSpec(
-                offset=0,
-                page_size=self._page_size(None, limits),
-                max_rows=limits.max_rows,
-                user_limit=bound.user_limit,
-                statement_timeout_s=limits.statement_timeout_s,
-            )
-            sources = self._source_redactor(ctx, governed)
-            try:
-                plan = self._planner.plan(governed, page, ctx)
-            except WardedError as exc:
-                raise sources.error(exc) from None
-            draft.federated = plan.federated
-            return self._explanation(ctx, request, bound, governed, plan, sources)
-
         return self._run(
             "explain_query",
             credentials,
             request.role,
-            body,
+            self._contained("explain_query", request, ExplainQueryResponse),
             admit=True,
             sql=request.sql,
             source=request.source,
         )
+
+    # ---------------------------------------------------------------- contained bodies
+
+    def _contained(
+        self, tool: str, request: BaseModel, response: type[R]
+    ) -> Callable[[CallContext, _AuditDraft], R]:
+        """The body of a query tool: run in a sandbox worker when the service has a
+        sandbox (``warded.sandbox``), else in this process. Either way the same body
+        method answers; the worker sends back its response, error and audit facts."""
+
+        def body(ctx: CallContext, draft: _AuditDraft) -> R:
+            sandbox = self._components.sandbox
+            if sandbox is None:
+                return response.model_validate(self._bodies[tool](ctx, draft, request))
+            # exclude_unset: the worker's request must carry the same "given" fields as
+            # this one (cursor calls compare them with the call that issued the cursor)
+            outcome = sandbox.run(tool, request.model_dump(mode="json", exclude_unset=True), ctx)
+            _merge_draft(draft, outcome.draft)
+            if outcome.error is not None:
+                raise outcome.error
+            if outcome.result is None:
+                raise WardedError(ErrorCode.INTERNAL_ERROR, "sandbox reply without a result")
+            return response.model_validate(outcome.result)
+
+        return body
+
+    @property
+    def _bodies(self) -> dict[str, Callable[[CallContext, _AuditDraft, Any], BaseModel]]:
+        return {
+            "query_sql": self._query_sql_body,
+            "query_semantic": self._query_semantic_body,
+            "explain_query": self._explain_query_body,
+        }
+
+    def _query_semantic_body(
+        self, ctx: CallContext, draft: _AuditDraft, request: QuerySemanticRequest
+    ) -> QueryResult:
+        limits = self.limits_for(ctx.role)
+        spec = _spec_of(request)
+        offset = 0
+        page_size = self._page_size(request.page_size, limits)
+        if request.cursor is not None:
+            payload = self._decode_cursor(ctx, request.cursor, "query_semantic")
+            try:
+                original = SemanticQuerySpec.model_validate(payload.request)
+            except ValidationError:
+                raise WardedError(ErrorCode.INVALID_CURSOR) from None
+            given = request.model_fields_set & set(SemanticQuerySpec.model_fields)
+            if any(getattr(spec, f) != getattr(original, f) for f in given):
+                raise WardedError(
+                    ErrorCode.INVALID_CURSOR,
+                    "The query arguments do not match the call that issued this cursor.",
+                )
+            spec, offset = original, payload.offset
+            page_size = self._page_size(request.page_size or payload.page_size, limits)
+        bound = self._compile(ctx, draft, spec)
+        return self._execute(
+            ctx,
+            draft,
+            bound,
+            offset=offset,
+            page_size=page_size,
+            limits=limits,
+            tool="query_semantic",
+            request=spec.model_dump(mode="json"),
+        )
+
+    def _query_sql_body(
+        self, ctx: CallContext, draft: _AuditDraft, request: QuerySqlRequest
+    ) -> QueryResult:
+        limits = self.limits_for(ctx.role)
+        sql, source = request.sql, request.source
+        offset = 0
+        page_size = self._page_size(request.page_size, limits)
+        if request.cursor is not None:
+            payload = self._decode_cursor(ctx, request.cursor, "query_sql")
+            original_sql = payload.request.get("sql")
+            original_source = payload.request.get("source")
+            if not isinstance(original_sql, str) or not (
+                original_source is None or isinstance(original_source, str)
+            ):
+                raise WardedError(ErrorCode.INVALID_CURSOR)
+            if (sql is not None and sql != original_sql) or (
+                "source" in request.model_fields_set and source != original_source
+            ):
+                raise WardedError(
+                    ErrorCode.INVALID_CURSOR,
+                    "The query arguments do not match the call that issued this cursor.",
+                )
+            sql, source, offset = original_sql, original_source, payload.offset
+            page_size = self._page_size(request.page_size or payload.page_size, limits)
+        if sql is None:
+            raise _invalid("give 'sql', or a cursor")
+        bound = self._prepare_sql(ctx, draft, sql, source, limits)
+        return self._execute(
+            ctx,
+            draft,
+            bound,
+            offset=offset,
+            page_size=page_size,
+            limits=limits,
+            tool="query_sql",
+            request={"sql": sql, "source": source},
+        )
+
+    def _explain_query_body(
+        self, ctx: CallContext, draft: _AuditDraft, request: ExplainQueryRequest
+    ) -> ExplainQueryResponse:
+        limits = self.limits_for(ctx.role)
+        if request.semantic is not None:
+            bound = self._compile(ctx, draft, request.semantic)
+        else:
+            if request.sql is None:  # the contract validator guarantees one of them
+                raise _invalid("give exactly one of 'semantic' or 'sql'")
+            bound = self._prepare_sql(ctx, draft, request.sql, request.source, limits)
+        governed = self._policy.govern(ctx, bound)
+        _record_governed(draft, governed)
+        page = PageSpec(
+            offset=0,
+            page_size=self._page_size(None, limits),
+            max_rows=limits.max_rows,
+            user_limit=bound.user_limit,
+            statement_timeout_s=limits.statement_timeout_s,
+        )
+        sources = self._source_redactor(ctx, governed)
+        try:
+            plan = self._planner.plan(governed, page, ctx)
+        except WardedError as exc:
+            raise sources.error(exc) from None
+        draft.federated = plan.federated
+        return self._explanation(ctx, request, bound, governed, plan, sources)
 
     def explain_grants(
         self, credentials: Credentials, request: ExplainGrantsRequest
@@ -660,6 +796,11 @@ class Warded:
         if self._closed:
             return
         self._closed = True
+        if self._components.sandbox is not None:
+            try:
+                self._components.sandbox.close()
+            except Exception:
+                logger.exception("closing the sandbox failed")
         for connector in self._components.connectors.values():
             try:
                 connector.close()
@@ -1784,6 +1925,97 @@ class _SourceRedactor:
             retry_after_s=exc.retry_after_s,
             details=details if isinstance(details, dict) else {},
         )
+
+
+def _draft_to_json(draft: _AuditDraft) -> dict[str, JsonValue]:
+    data: dict[str, JsonValue] = {}
+    for name in _AuditDraft.__dataclass_fields__:
+        value = getattr(draft, name)
+        if name == "fragments":
+            data[name] = [f.model_dump(mode="json") for f in value]
+        elif isinstance(value, QueryMode):
+            data[name] = value.value
+        else:
+            data[name] = value
+    return data
+
+
+def _merge_draft(draft: _AuditDraft, data: Mapping[str, Any]) -> None:
+    """Take the audit facts a sandbox worker gathered (they supersede the server's)."""
+    for name, value in data.items():
+        if name not in _AuditDraft.__dataclass_fields__:
+            continue
+        if name == "fragments":
+            value = [AuditFragment.model_validate(f) for f in value or []]
+        elif name == "mode" and value is not None:
+            value = QueryMode(value)
+        setattr(draft, name, value)
+
+
+# =========================================================================== sandbox worker
+
+
+def sandbox_worker_app(spec: SandboxSpec) -> Warded:
+    """The service a sandbox worker runs: components built from the server's
+    configuration and source snapshots, no sandbox of its own (``warded.sandbox``)."""
+    parts = build_components(
+        spec.config,
+        environ=os.environ,
+        snapshots=spec.snapshots,
+        cursor_secret=spec.cursor_key,
+        worker=True,
+    )
+    return Warded(spec.config, environ=os.environ, components=parts)
+
+
+def serve_contained(app: Warded, data: bytes) -> dict[str, JsonValue]:
+    """Answer one query tool call in a sandbox worker: JSON in (the tool, its request and
+    the server's call context), a JSON-able reply out (the response or the error, and the
+    audit facts). Any failure becomes a stable error, exactly as the server's frame maps
+    it."""
+    message = json.loads(data)
+    tool = str(message["tool"])
+    found = TOOL_MODELS.get(tool)
+    if found is None or tool not in app._bodies:
+        raise WardedError(ErrorCode.INTERNAL_ERROR, f"tool {tool!r} is not contained")
+    raw = message["principal"]
+    principal = Principal(
+        subject=raw["subject"],
+        roles=tuple(raw["roles"]),
+        display_name=raw["display_name"],
+        groups=tuple(raw["groups"]),
+        attributes={
+            k: (v if isinstance(v, str) else tuple(v)) for k, v in raw["attributes"].items()
+        },
+        auth_method=AuthMethod(raw["auth_method"]),
+    )
+    ctx = CallContext(
+        query_id=str(message["query_id"]),
+        principal=principal,
+        role=str(message["role"]),
+        surface=Surface(message["surface"]),
+        tool=tool,
+        deadline=time.monotonic() + float(message["remaining_s"]),
+    )
+    draft = _AuditDraft()
+    reply: dict[str, JsonValue]
+    try:
+        request = found[0].model_validate(message["request"])
+        result = app._bodies[tool](ctx, draft, request)
+        reply = {"result": result.model_dump(mode="json")}
+    except WardedError as exc:
+        error = exc
+        if exc.code is ErrorCode.INTERNAL_ERROR:
+            _log_internal(tool, ctx.query_id, exc)
+            error = WardedError(ErrorCode.INTERNAL_ERROR)
+        reply = {"error": error_to_json(error)}
+    except Exception as exc:
+        reply = {
+            "error": error_to_json(_unexpected_error(tool, ctx.query_id, exc)),
+            "recycle": isinstance(exc, MemoryError),
+        }
+    reply["draft"] = _draft_to_json(draft)
+    return reply
 
 
 def _spec_of(request: QuerySemanticRequest) -> SemanticQuerySpec:

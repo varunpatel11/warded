@@ -145,6 +145,19 @@ class LimitsConfig(_Cfg):
     cache_ttl_s: float = Field(default=0.0, ge=0, description="0 disables the fragment cache.")
     cache_max_entry_bytes: int = Field(default=5_000_000, ge=0)
     max_sql_chars: int = Field(default=100_000, ge=100)
+    sandbox: bool = Field(
+        default=True,
+        description="Run query_sql, query_semantic and explain_query in sandbox worker"
+        " processes, where max_memory_mb and request_timeout_s are enforced by stopping"
+        " the worker. Turn off only where the host contains the server another way.",
+    )
+    max_memory_mb: int = Field(
+        default=1024,
+        ge=256,
+        description="Most resident memory a sandbox worker may use while it runs one call;"
+        " above it the worker is stopped and the call fails with RESULT_TOO_LARGE. Each"
+        " DuckDB database a worker opens is limited to half of it.",
+    )
 
     @model_validator(mode="after")
     def _ordered(self) -> Self:

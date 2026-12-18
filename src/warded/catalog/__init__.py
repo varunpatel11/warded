@@ -223,7 +223,12 @@ def _check_names(sources: Iterable[str], relations: Iterable[Relation]) -> None:
         )
 
 
-def build_physical(config: LoadedConfig, connectors: Mapping[str, Connector]) -> PhysicalCatalog:
+def build_physical(
+    config: LoadedConfig,
+    connectors: Mapping[str, Connector],
+    *,
+    snapshots: Mapping[str, SourceSnapshot | None] | None = None,
+) -> PhysicalCatalog:
     """Introspect every source and map snapshots to namespace relations.
 
     Rules: single-catalog backends use catalog ``default``; ``backend_name`` holds the
@@ -231,11 +236,14 @@ def build_physical(config: LoadedConfig, connectors: Mapping[str, Connector]) ->
     patterns, then the source default; ``column_tags`` patterns from policies.yaml are
     applied to ``ColumnInfo.tags``. Raises CONFIG_INVALID when a source name equals any
     schema name (names must not be ambiguous in cross-source SQL).
+
+    ``snapshots`` replaces introspection (a sandbox worker rebuilds the server's catalog
+    from the server's snapshots): a source without one is unavailable.
     """
     meta = _PolicyMetadata(config.policies)
     sources: dict[str, SourceInfo] = {}
     relations: dict[Address, Relation] = {}
-    snapshots: dict[str, SourceSnapshot] = {}
+    taken: dict[str, SourceSnapshot] = {}
     for source in config.sources.sources:
         connector = connectors.get(source.name)
         status = SourceStatus.OK
@@ -243,6 +251,10 @@ def build_physical(config: LoadedConfig, connectors: Mapping[str, Connector]) ->
         if connector is None:
             status = SourceStatus.UNAVAILABLE
             _log.warning("source %s: no connector; marked unavailable", source.name)
+        elif snapshots is not None:
+            snapshot = snapshots.get(source.name)
+            if snapshot is None:
+                status = SourceStatus.UNAVAILABLE
         else:
             try:
                 snapshot = connector.introspect(_scope(source))
@@ -255,13 +267,13 @@ def build_physical(config: LoadedConfig, connectors: Mapping[str, Connector]) ->
                     exc.message,
                 )
         if snapshot is not None:
-            if snapshot.truncated:
+            if snapshot.truncated and snapshots is None:
                 _log.warning(
                     "source %s: more than expose.max_relations=%d relations; list truncated",
                     source.name,
                     source.expose.max_relations,
                 )
-            snapshots[source.name] = snapshot
+            taken[source.name] = snapshot
             for rel in _relations(source, snapshot, meta):
                 relations[rel.address] = rel
         sources[source.name] = SourceInfo(
@@ -278,7 +290,7 @@ def build_physical(config: LoadedConfig, connectors: Mapping[str, Connector]) ->
             truncated=bool(snapshot and snapshot.truncated),
         )
     _check_names(sources, relations.values())
-    return PhysicalCatalog(sources=sources, relations=relations, snapshots=snapshots)
+    return PhysicalCatalog(sources=sources, relations=relations, snapshots=taken)
 
 
 def _fingerprint(physical: PhysicalCatalog) -> list[object]:

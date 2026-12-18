@@ -160,6 +160,13 @@
           "title": "Max Concurrent Queries",
           "type": "integer"
         },
+        "max_memory_mb": {
+          "default": 1024,
+          "description": "Most resident memory a sandbox worker may use while it runs one call; above it the worker is stopped and the call fails with RESULT_TOO_LARGE. Each DuckDB database a worker opens is limited to half of it.",
+          "minimum": 256,
+          "title": "Max Memory Mb",
+          "type": "integer"
+        },
         "max_page_bytes": {
           "default": 1000000,
           "minimum": 10000,
@@ -198,6 +205,12 @@
           "exclusiveMinimum": 0,
           "title": "Request Timeout S",
           "type": "number"
+        },
+        "sandbox": {
+          "default": true,
+          "description": "Run query_sql, query_semantic and explain_query in sandbox worker processes, where max_memory_mb and request_timeout_s are enforced by stopping the worker. Turn off only where the host contains the server another way.",
+          "title": "Sandbox",
+          "type": "boolean"
         },
         "statement_timeout_s": {
           "default": 30.0,

@@ -17,6 +17,9 @@ from warded.service import Warded, build_components
 
 MakeDemoApp = Callable[..., tuple[Warded, MemorySink]]
 
+_SERVER_SIDE = frozenset({"audit", "search", "resolver", "sandbox"})
+"""Components the server process itself uses; any other double needs in-process tools."""
+
 
 @pytest.fixture
 def make_demo_app(demo_config: LoadedConfig, demo_data: Path) -> Iterator[MakeDemoApp]:
@@ -37,6 +40,9 @@ def make_demo_app(demo_config: LoadedConfig, demo_data: Path) -> Iterator[MakeDe
         parts.audit = sink
         for key, value in (components or {}).items():
             setattr(parts, key, value)
+        if set(components or {}) - _SERVER_SIDE and parts.sandbox is not None:
+            parts.sandbox.close()
+            parts.sandbox = None  # an injected pipeline double runs in this process
         app = Warded(config, environ=env, components=parts)
         built.append(app)
         return app, sink

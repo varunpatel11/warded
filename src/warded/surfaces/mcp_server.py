@@ -139,8 +139,9 @@ def _make_tool(app: Warded, name: str, local_subject: str | None) -> Tool:
             if exc.code is ErrorCode.INTERNAL_ERROR:
                 raise _internal(exc.query_id) from None
             return _error_result(exc)
-        except Exception:
-            logger.exception("tool %s failed outside the service frame", name)
+        except Exception as exc:
+            logger.error("tool %s failed outside the service frame: %s", name, type(exc).__name__)
+            logger.debug("tool %s failed outside the service frame", name, exc_info=exc)
             raise _internal(None) from None
         return _tool_result(result)
 

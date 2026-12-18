@@ -64,7 +64,8 @@ def _quote(name: str) -> str:
 
 def _engine_error(exc: BaseException, what: str, *, fragment: str | None = None) -> WardedError:
     """SOURCE_ERROR for an engine failure, without the engine's text (it can quote data
-    values): a coarse error class and an error id; the text goes to the server log."""
+    values): a coarse error class and an error id. The log line carries the same; the
+    engine's text is logged only at DEBUG level (``warded --debug``)."""
     error_id = uuid.uuid4().hex[:12]
     details: dict[str, JsonValue] = {
         "source": "federation",
@@ -73,7 +74,10 @@ def _engine_error(exc: BaseException, what: str, *, fragment: str | None = None)
     }
     if fragment is not None:
         details["fragment"] = fragment
-    _log.warning("federation engine %s (error_id=%s): %s", what, error_id, _first_line(exc))
+    _log.warning(
+        "federation engine %s (error_id=%s, class=%s)", what, error_id, details["error_class"]
+    )
+    _log.debug("federation engine message (error_id=%s): %s", error_id, _first_line(exc))
     return WardedError(
         ErrorCode.SOURCE_ERROR,
         f"The federation engine {what} ({details['error_class']} error).",

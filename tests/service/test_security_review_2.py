@@ -3,6 +3,7 @@ project. The decisions behind each fix are in docs/DECISIONS.md section 5."""
 
 from __future__ import annotations
 
+import logging
 import shutil
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -237,3 +238,62 @@ def test_l2_other_sqlglot_errors_fail_safe_to_a_stable_code(make_app: Make) -> N
     assert "customers" not in error.message and error.details == {"construct": "analysis"}
     (event,) = sink.events
     assert event.error_code is ErrorCode.UNSUPPORTED_SQL
+
+
+# =========================================================================== N7
+
+CONVERSION = "SELECT id FROM campaigns WHERE CAST(name AS INTEGER) = 1"
+
+
+def test_n7_backend_text_reaches_the_log_only_at_debug_level(
+    app: Warded, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger="warded")
+    error = _error(app, "mo", CONVERSION, "marketing")
+    error_id = error.details["error_id"]
+    assert isinstance(error_id, str) and error_id in caplog.text
+    assert "class=conversion" in caplog.text
+    assert "convert" not in caplog.text.lower() and "EMEA" not in caplog.text
+    caplog.clear()
+    caplog.set_level(logging.DEBUG, logger="warded")
+    again = _error(app, "mo", CONVERSION, "marketing")
+    debug = [r for r in caplog.records if r.levelno == logging.DEBUG]
+    assert any(str(again.details["error_id"]) in r.getMessage() for r in debug)
+    assert any("convert" in r.getMessage().lower() for r in debug)
+
+
+def test_n7_internal_faults_log_their_class_not_their_text(
+    make_app: Make, caplog: pytest.LogCaptureFixture
+) -> None:
+    class Broken:
+        def plan(self, *args: object, **kwargs: object) -> object:
+            raise RuntimeError("value jane.doe@example.com in main.customers")
+
+    app, _ = make_app(planner=Broken())
+    caplog.set_level(logging.INFO, logger="warded")
+    assert _error(app, "ana", "SELECT 1 AS x", "shop").code is ErrorCode.INTERNAL_ERROR
+    assert "RuntimeError" in caplog.text and "jane" not in caplog.text
+    caplog.clear()
+    caplog.set_level(logging.DEBUG, logger="warded")
+    _error(app, "ana", "SELECT 1 AS x", "shop")
+    assert "jane" in caplog.text  # the traceback, at DEBUG level only
+
+
+def test_n7_the_cli_debug_flag_turns_on_debug_logs(demo_data: Path) -> None:
+    from typer.testing import CliRunner
+
+    from warded.surfaces import cli
+
+    config = str(DEMO_DIR / "warded.yaml")
+    args = ["-c", config, "--as", "mo", "sql", CONVERSION, "--source", "marketing"]
+    try:
+        quiet = CliRunner().invoke(cli.app, args)
+        assert quiet.exit_code == 1 and "convert" not in quiet.stderr.lower()
+        loud = CliRunner().invoke(cli.app, ["--debug", *args])
+        assert loud.exit_code == 1 and "convert" in loud.stderr.lower()
+    finally:
+        log = logging.getLogger("warded")
+        for handler in list(log.handlers):
+            log.removeHandler(handler)
+        log.setLevel(logging.NOTSET)
+        log.propagate = True

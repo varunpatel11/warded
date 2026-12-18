@@ -7,12 +7,17 @@ CLI sends the bearer token in ``WARDED_TOKEN``, if set.
 
 Exit codes: 0 ok; 1 caller error (denied, invalid, not found) or a failed eval gate;
 2 usage error; 3 configuration invalid; 4 source unavailable or timeout; 70 internal.
+
+Logs go to stderr, which is the operator's console here and in MCP stdio mode. By
+default they carry error ids and classes, never backend error text or tracebacks (both
+can quote data values the caller may not read); ``--debug`` adds them.
 """
 
 # Typer reads annotations at runtime: no ``from __future__ import annotations`` here.
 
 import csv
 import json
+import logging
 import os
 import re
 import sys
@@ -336,8 +341,28 @@ def root(
     ] = None,
     role: Annotated[str | None, typer.Option(help="One of your roles to act as.")] = None,
     output: Annotated[OutputFormat, typer.Option("--output", "-o")] = OutputFormat.TABLE,
+    debug: Annotated[
+        bool,
+        typer.Option(
+            "--debug",
+            help="Also log backend error text and internal tracebacks to stderr. They can"
+            " quote data values the caller may not read: use only on your own console.",
+        ),
+    ] = False,
 ) -> None:
+    if debug:
+        _debug_logging()
     ctx.obj = CliState(config=config, as_subject=as_subject, role=role, output=output)
+
+
+def _debug_logging() -> None:
+    """Send every ``warded`` log record, DEBUG included, to stderr."""
+    handler = logging.StreamHandler()  # stderr
+    handler.setFormatter(logging.Formatter("%(levelname)s %(name)s: %(message)s"))
+    log = logging.getLogger("warded")
+    log.addHandler(handler)
+    log.setLevel(logging.DEBUG)
+    log.propagate = False
 
 
 @app.command()

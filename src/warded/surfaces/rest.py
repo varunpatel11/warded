@@ -145,8 +145,9 @@ def create_app(app: Warded, *, prefix: str | None = None) -> FastAPI:
             result = app.call(tool, credentials, arguments)
         except WardedError:
             raise
-        except Exception:
-            logger.exception("tool %s failed outside the service frame", tool)
+        except Exception as exc:
+            logger.error("tool %s failed outside the service frame: %s", tool, type(exc).__name__)
+            logger.debug("tool %s failed outside the service frame", tool, exc_info=exc)
             raise WardedError(ErrorCode.INTERNAL_ERROR) from None
         # The service already returns a validated contract model: serialize it once
         # (``response_model`` stays on the route for the OpenAPI document only).
@@ -211,8 +212,9 @@ def create_app(app: Warded, *, prefix: str | None = None) -> FastAPI:
         try:
             if callable(health):
                 health()
-        except Exception:
-            logger.exception("readiness check failed")
+        except Exception as exc:
+            logger.error("readiness check failed: %s", type(exc).__name__)
+            logger.debug("readiness check failed", exc_info=exc)
             return JSONResponse({"status": "unavailable"}, status_code=503)
         return JSONResponse({"status": "ok"})
 

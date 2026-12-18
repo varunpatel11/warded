@@ -254,8 +254,10 @@ def classify_backend_error(exc: BaseException, *, source: str, dialect: str) -> 
     The caller never sees the backend's text: it can quote data values (conversion
     errors), name objects the catalog hides ("did you mean ..."), or reveal facts about
     the host (which files exist). The message names the source and a coarse error class
-    (``details.error_class``); the first line of the backend text, with URLs and secrets
-    removed, is logged with an ``error_id`` that the caller also gets."""
+    (``details.error_class``) and carries an ``error_id``. The server log gets the same
+    facts at WARNING level; the backend's first line (URLs and secrets removed) is logged
+    only at DEBUG level (``warded --debug``), because in CLI and MCP stdio mode the log
+    is the operator's console, which may be the very person the text is hidden from."""
     if isinstance(exc, WardedError):
         return exc
     inner = _unwrap(exc)
@@ -284,7 +286,14 @@ def classify_backend_error(exc: BaseException, *, source: str, dialect: str) -> 
         details["error_class"] = error_class
         code = ErrorCode.SOURCE_ERROR
         msg = f"Source '{source}' rejected the generated statement ({error_class} error)."
-    _log.warning("source %s: %s (error_id=%s): %s", source, code, error_id, text)
+    _log.warning(
+        "source %s: %s (error_id=%s, class=%s)",
+        source,
+        code,
+        error_id,
+        details.get("error_class", "-"),
+    )
+    _log.debug("source %s: backend message (error_id=%s): %s", source, error_id, text)
     return WardedError(code, msg, details=details)
 
 

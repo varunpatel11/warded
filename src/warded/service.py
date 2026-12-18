@@ -18,8 +18,11 @@ Per call, every method follows the same frame:
 8. ``WardedError`` propagates to the surface with ``query_id`` set (so
    ``to_detail()`` carries it). A SQLGlot error that escaped the toolkit's own
    translation is a property of the caller's SQL: UNSUPPORTED_SQL. Any other exception
-   is logged with the query id and re-raised as ``WardedError(INTERNAL_ERROR)`` without
-   its message.
+   is re-raised as ``WardedError(INTERNAL_ERROR)`` without its message.
+
+Logging: an internal fault is logged with its class and the query id only; its message
+and traceback (which can quote SQL or data values) are logged at DEBUG level, which
+``warded --debug`` turns on (stderr is the operator's console in CLI and MCP stdio mode).
 
 Tool bodies:
 
@@ -674,8 +677,8 @@ class Warded:
                 result = body(ctx, draft)
         except WardedError as exc:
             error = exc
-            if exc.code is ErrorCode.INTERNAL_ERROR:  # its text is for the log only
-                logger.error("internal error in %s (query_id=%s): %s", tool, query_id, exc)
+            if exc.code is ErrorCode.INTERNAL_ERROR:  # its text is for the debug log only
+                _log_internal(tool, query_id, exc)
                 error = WardedError(ErrorCode.INTERNAL_ERROR)
             elif "error_id" in exc.details:  # a backend error: tie its log line to the call
                 logger.info(
@@ -698,8 +701,8 @@ class Warded:
                 hint="Simplify the query: alias every table and qualify columns.",
                 details={"construct": "analysis"},
             )
-        except Exception:
-            logger.exception("internal error in %s (query_id=%s)", tool, query_id)
+        except Exception as exc:
+            _log_internal(tool, query_id, exc)
             error = WardedError(ErrorCode.INTERNAL_ERROR)
         error = self._emit(
             tool=tool,
@@ -1529,6 +1532,13 @@ class Warded:
 
 
 # =========================================================================== module helpers
+
+
+def _log_internal(tool: str, query_id: str, exc: BaseException) -> None:
+    """An internal fault: its class and query id at ERROR level; its message and
+    traceback, which can quote SQL or data values, only at DEBUG level."""
+    logger.error("internal error in %s (query_id=%s): %s", tool, query_id, type(exc).__name__)
+    logger.debug("internal error in %s (query_id=%s)", tool, query_id, exc_info=exc)
 
 
 def _spec_of(request: QuerySemanticRequest) -> SemanticQuerySpec:

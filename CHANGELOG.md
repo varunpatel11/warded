@@ -144,7 +144,8 @@ Fixed before release, after five rounds of security review (details in
   known caller's body is counted before it is parsed: above `limits.max_request_values`
   (new, default 10,000) JSON values it is INVALID_REQUEST. JSON is read as UTF-8 only.
   The service hashes, and never tokenizes, the SQL of a caller whose credentials are
-  refused. Measured with 10 concurrent such bodies: +4 to +22 MiB, from +140 to +240 MiB.
+  refused. Measured with 10 concurrent such bodies: at most +22 MiB, from +140 to +240
+  MiB.
 - A server killed together with its zygote (a container stop, a cgroup out-of-memory
   kill) left its runtime directory and any spill files behind. Each runtime directory
   now holds an owner lock, and the next sandbox to start removes the directories whose

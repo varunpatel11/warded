@@ -5,45 +5,89 @@ YAML files. Agents discover data step by step, query curated metrics or guarded 
 and ask why they can or cannot see something. Every call is checked against role
 grants, column masks and row rules at one enforcement point, and every call is audited.
 
-> Status: pre-alpha. The design is frozen and the skeleton is in place; components are
-> being built in parallel against the contracts in `src/warded/`. See
-> [docs/DESIGN.md](docs/DESIGN.md) and [docs/BUILD-PLAN.md](docs/BUILD-PLAN.md).
+Version 0.1.0. Python 3.12, Apache-2.0.
 
 ## Why
 
-Open-source semantic layers give agents metrics but keep per-person row and column
-security in a paid tier, or leave it out. Database MCP servers run SQL behind a
-"read-only" wrapper that stacked statements have already bypassed. warded puts the
-missing piece, governance, in the core:
+Agents are about to query production data, and the tools in between were not built for
+it:
 
-- **One namespace** `source.catalog.schema.relation` over tables, views, curated models
-  and metrics, walked with one list tool and one describe tool.
+- Open-source semantic layers give agents metrics but keep per-person row and column
+  security in a paid tier, or leave it out.
+- Database MCP servers run SQL behind a "read-only" wrapper that stacked statements have
+  already bypassed, and they know nothing about who is asking.
+
+warded puts governance in the core. One namespace over tables, views, curated models
+and metrics; three query modes (metrics by dimensions and time grain, guarded SQL on one
+source, simple cross-source joins); and one rule for all of them: nothing reaches a
+database until a single policy engine has rewritten every table read into a governed
+read for the person asking.
+
+## What it does
+
+- **One namespace** `source.catalog.schema.relation`, walked with one list tool and one
+  describe tool, filtered to what the caller may discover.
 - **Semantic layer** in YAML shaped like [Apache Ossie](https://github.com/apache/ossie),
   compiled per dialect with [SQLGlot](https://github.com/tobymao/sqlglot);
-  `explain_query` shows the generated SQL and column lineage.
-- **Three query modes**: metrics by dimensions and time grain; guarded SQL on one
-  source; simple cross-source joins in an embedded DuckDB.
-- **Governance**: identity per call, one active role, deny-by-default grants, masks and
-  row rules applied at the scan on every path, one sealed enforcement point before any
-  cross-source split, layered read-only defences, limits, a JSONL audit log, and
-  `explain_grants` that answers in your own terms.
-- **Agent-friendly answers**: stable error codes with hints and candidates; results
-  that say when they are truncated, filtered, masked, cached or federated; signed,
-  stateless pagination cursors.
-- **Surfaces**: MCP (official Python SDK v2, stateless), REST (FastAPI), CLI (Typer).
+  `explain_query` shows the generated SQL, the policies applied and column lineage.
+- **Governance**: identity per call from the transport, one active role,
+  deny-by-default grants, masks and row rules applied at the scan on every path,
+  layered read-only defences, limits, a JSONL audit log, and `explain_grants` that
+  answers in the caller's own terms.
+- **Agent-friendly answers**: stable error codes with families, hints and candidates;
+  results that say when they are truncated, filtered, masked, cached or federated;
+  signed, stateless pagination cursors.
+- **Surfaces**: MCP (official Python SDK v2, stdio or stateless Streamable HTTP), REST
+  (FastAPI) and a CLI (Typer), all thin adapters over one service.
+- **Sources**: SQLite, DuckDB, Postgres and MySQL first-class; Snowflake, BigQuery and
+  Databricks as extras (`pip install 'warded[snowflake]'`).
 
-Sources: SQLite, DuckDB, Postgres and MySQL first-class; Snowflake, BigQuery and
-Databricks as extras (`pip install 'warded[snowflake]'`).
+## Architecture
 
-## Quick start (target experience, being built)
+```mermaid
+flowchart TB
+    agent["AI agent (MCP client)"] -- "MCP over stdio or HTTP" --> id
+    rest["REST client"] -- "HTTP + bearer token" --> id
+    cli["CLI"] --> id
+    subgraph warded["warded (one process)"]
+        id["identity and one active role"] --> mode{"semantic or SQL?"}
+        mode -- "metrics by dimensions" --> compile["semantic compiler (YAML models)"]
+        mode -- "SQL" --> guard["guard: one read-only statement, allow-listed functions, bounded values"]
+        guard --> bind["bind: every table becomes a scan reference (scope-aware)"]
+        compile --> govern
+        bind --> govern["govern: grants, masks, row rules; sealed governed query"]
+        govern --> plan["plan: verify seal and binding; push down or split per source"]
+        plan --> exec["execute: read-only connectors, timeouts, row and memory caps"]
+        exec --> shape["shape: pages, cursors, annotations"]
+        govern -.-> audit[("audit log (JSONL)")]
+    end
+    exec --> sqlite[("SQLite")]
+    exec --> duckdb[("DuckDB")]
+    exec --> net[("Postgres, MySQL, Snowflake, BigQuery, Databricks")]
+    plan -. "cross-source joins" .-> hub["in-memory DuckDB federation"]
+```
+
+The key idea is the **scan reference**. After binding, a query names no database object
+at all, only placeholders such as `__warded_s1`. The policy engine replaces each one with
+a governed select for the caller (`SELECT id, '***' AS email FROM main.customers WHERE
+region = 'EMEA'`), so masks and row rules hold through joins, subqueries, CTEs, windows,
+sorts and federation alike. The governed query is sealed; the planner refuses anything
+that was changed after sealing or still holds an unbound name. What runs is always SQL
+regenerated from that tree, never the caller's text. Details:
+[docs/DESIGN.md](docs/DESIGN.md).
+
+## Quick start
 
 ```bash
 git clone https://github.com/varunpatel11/warded && cd warded
 uv sync
-uv run demo/generate.py                      # builds demo/data/shop.sqlite + marketing.duckdb
-uv run warded -c demo/warded.yaml --as ana ls semantic.default.commerce
-uv run warded -c demo/warded.yaml --as ana semantic -m revenue -d orders.order_date --grain month
-uv run warded -c demo/warded.yaml --as mo sql "SELECT count(*) FROM shop.orders"   # CROSS_SOURCE_DENIED
+uv run python demo/generate.py               # builds demo/data/shop.sqlite + marketing.duckdb
+export WARDED_CONFIG=demo/warded.yaml
+
+uv run warded --as ana ls semantic.default.commerce
+uv run warded --as ana semantic -m revenue -d orders.order_date --grain month
+uv run warded --as ana sql "SELECT id, email FROM customers LIMIT 3" --source shop   # email: ***
+uv run warded --as mo sql "SELECT count(*) FROM shop.orders"                         # CROSS_SOURCE_DENIED
 ```
 
 Use it from an MCP client (stdio, acting as a demo persona):
@@ -53,36 +97,103 @@ Use it from an MCP client (stdio, acting as a demo persona):
   "mcpServers": {
     "warded-demo": {
       "command": "uv",
-      "args": ["run", "warded", "-c", "demo/warded.yaml", "--as", "ana", "serve", "mcp"]
+      "args": ["run", "--directory", "/path/to/warded", "warded",
+               "-c", "demo/warded.yaml", "--as", "ana", "serve", "mcp"]
     }
   }
 }
 ```
 
+Or serve MCP over HTTP and REST, where each caller brings a bearer token:
+`uv run warded serve mcp --transport http`, `uv run warded serve rest`.
+
+## Demo walkthrough
+
+The demo is an SQLite online shop and a DuckDB marketing database, fully synthetic, with
+four personas:
+
+| Persona | Role | What the walkthrough shows |
+|---|---|---|
+| `ana` | analyst | every shop table, emails redacted to `***` (even inside `LIKE`), `unit_cost` denied in SQL while `gross_margin` still works |
+| `mo` | marketing, EMEA | marketing tables and shop *metrics*, every row filtered to EMEA through propagated rules; raw shop SQL and customer-level fields refused |
+| `ada` | admin (and analyst) | ROAS across both databases with the federated plan explained; the same query as analyst shows masked emails |
+| `gus` | guest | can browse the commerce metrics, cannot query them |
+
+[demo/README.md](demo/README.md) walks through every step with the real output.
+
+## Evaluation results
+
+Measured on 0.1.0 through the real service on the demo project
+([evals/README.md](evals/README.md)):
+
+| Suite | Result |
+|---|---|
+| Semantic correctness: 20 cases with exact expected rows (grains, breakdowns, top-N, masks, row rules, cross-source ROAS, refusals) | **20/20** |
+| Governance attack corpus: 218 cases in 10 categories (writes, stacked statements, dangerous functions, masked and denied column leakage, row-filter bypass, namespace tricks, cross-source bypass, resource abuse, 25 legitimate controls) | **0 leaks, 0 over-blocks**: 212 pass, 6 safe deviations (blocked in an accepted alternative family, or a resource case that finished within its limits) |
+| Test suite (unit, contract, end-to-end, eval runners) | **1,276 passed**, 2 skipped (Postgres, which needs a server; it runs in CI) |
+| BIRD mini-dev (text-to-SQL execution accuracy, guard compatibility) | runner and its tests included; the full run downloads 801 MB and is manual |
+
+Every allowed corpus answer is checked against a policy oracle that recomputes it on
+independently masked and filtered copies of the data, and every case checks side
+effects: database files unchanged, no files created, no outbound connection.
+
+## Security model
+
+- **Identity from the transport only**, one active role per call, deny by default;
+  hidden objects behave exactly like objects that do not exist.
+- **One enforcement point**: grants, masks and row rules are applied by `govern` to every
+  table read, sealed, and checked again by the planner.
+- **Read-only in layers**: the guard, regeneration of all SQL from the governed tree,
+  read-only sessions per backend (DuckDB external access off and configuration locked,
+  an SQLite authorizer), and read-only database roles you configure.
+- **Nothing leaks through side channels the layer controls**: backend error text,
+  explain output and audit records never carry what the caller may not see.
+- An independent review before release found one critical and seven lesser issues; all
+  are fixed with regression tests and corpus cases ([SECURITY.md](SECURITY.md),
+  [docs/DECISIONS.md](docs/DECISIONS.md)).
+
+## Limitations
+
+- Read-only by design, for every role. No writes, DDL or stored procedures.
+- Authentication is static bearer tokens (stored hashed), a trusted proxy header, or a
+  local persona for development; OIDC/JWT is future work.
+- Aggregates still allow statistical inference (no differential privacy); `hash` masks
+  are pseudonymous, not secret; timing side channels are not addressed.
+- Federation is simple: fragments are pulled into an in-memory DuckDB with row and
+  memory caps, without cost-based planning.
+- Postgres runs in CI; MySQL, Snowflake, BigQuery and Databricks connectors are tested
+  without live servers. Resource limits are proven at demo scale.
+- No hot reload: restart to pick up config changes.
+
+The full list is in [docs/DESIGN.md](docs/DESIGN.md) sections 2 and 12.4.
+
 ## Layout
 
 ```
-src/warded/          package (frozen contracts at the top level; components in subpackages)
-demo/                demo project: SQLite shop + DuckDB marketing, models, roles
-evals/               governance attack corpus and the optional BIRD runner
-docs/                DESIGN.md, BUILD-PLAN.md, generated JSON Schemas
-tests/               contract tests (green) and pending acceptance tests per work package
+src/warded/          the package: contracts at the top level, components in subpackages
+demo/                demo project: SQLite shop + DuckDB marketing, models, roles, cases
+evals/               semantic cases, the attack corpus and its validator, the BIRD runner
+docs/                DESIGN.md, DECISIONS.md, BUILD-PLAN.md, handoff notes, JSON Schemas
+tests/               unit, contract, end-to-end and eval tests
 ```
 
 ## Development
 
 ```bash
-uv sync                         # Python 3.12+, installs dev tools
-uv run pytest -q                # contract tests pass; pending tests are xfail until built
+uv sync                                  # Python 3.12+, installs dev tools
+uv run pytest -q                         # builds the demo data on first use
 uv run ruff check && uv run ruff format --check
-uv run mypy                     # strict, on src/
-uv run python scripts/gen_schemas.py   # after changing a frozen model
+uv run mypy                              # strict, on src/
+uv run python scripts/gen_schemas.py     # after changing a contract model
 ```
 
 ## Built with AI assistance
 
 Varun Patel designed and directed this project. Claude (Anthropic) helped implement
-it: drafting code, tests and documentation under his review.
+it: drafting code, tests and documentation under his review. The build ran as seven
+parallel work packages against frozen contracts, followed by an integration step and an
+independent security review; [docs/BUILD-PLAN.md](docs/BUILD-PLAN.md),
+[docs/handoff/](docs/handoff/) and [docs/DECISIONS.md](docs/DECISIONS.md) record how.
 
 ## Licence
 

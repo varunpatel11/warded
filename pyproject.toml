@@ -1,6 +1,6 @@
 [project]
 name = "warded"
-version = "0.1.0.dev0"
+version = "0.1.0"
 description = "A governed semantic layer for AI agents: metrics, guarded SQL and explanations over your own databases, with role grants, column masks, row filters and an audit log."
 readme = "README.md"
 license = "Apache-2.0"

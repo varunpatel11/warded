@@ -7,6 +7,8 @@ F1. DuckDB spills only into a sandbox worker's private directory, at most
     limits.max_spill_mb, and nothing is left behind however the worker stops.
 F3. A PIVOT or UNPIVOT statement nested in a query, and any assertion SQLGlot's own
     analysis fails on caller SQL, end in UNSUPPORTED_SQL, never INTERNAL_ERROR.
+F4. An idle worker holds at most a quarter of max_memory_mb (at least 128 MiB) and serves
+    at most 1,000 calls.
 F5. The deadline starts when the call enters, and starting a worker is bounded by it and
     by the memory limit.
 F6. The zygote stops when the last sandbox closes.
@@ -895,3 +897,39 @@ def test_f5_starting_a_worker_is_bounded_by_the_deadline_and_the_memory_limit(
         assert error.code is ErrorCode.INTERNAL_ERROR
         assert time.monotonic() - entered < 10  # stopped by the watchdog, not the deadline
         assert started[0].poll() is not None
+
+
+# =========================================================================== F4
+
+
+def test_f4_idle_workers_are_retired_above_a_quarter_of_the_limit_or_after_many_calls(
+    make_app: Make, demo_config: LoadedConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from warded import sandbox as sandbox_module
+
+    mib = 1024 * 1024
+    app, _ = make_app()  # max_memory_mb 1,024
+    sandbox = app._components.sandbox
+    assert sandbox is not None and sandbox.idle_limit == 256 * mib
+    small, _ = make_app(config=with_project(demo_config, limits={"max_memory_mb": 256}))
+    small_sandbox = small._components.sandbox
+    assert small_sandbox is not None and small_sandbox.idle_limit == 128 * mib  # the floor
+    # an ordinary worker is kept: about 50 MiB after SQLite, 100 MiB after DuckDB
+    assert _rows(app, "mo", "SELECT count(*) AS n FROM campaigns", "marketing") == [[8]]
+    (kept,) = sandbox._idle
+    rss = kept.rss()
+    assert rss is not None and rss < sandbox.idle_limit
+    # a worker a call left above the idle limit is retired, not kept
+    monkeypatch.setattr(sandbox, "_idle_limit", rss - 1)
+    assert _rows(app, "mo", "SELECT count(*) AS n FROM campaigns", "marketing") == [[8]]
+    assert sandbox._idle == [] and not kept.alive()
+    monkeypatch.setattr(sandbox, "_idle_limit", 256 * mib)
+    # and so is one that has served _MAX_CALLS calls
+    monkeypatch.setattr(sandbox_module, "_MAX_CALLS", 3)
+    idle: list[list[int]] = []
+    for _ in range(4):
+        assert _rows(app, "ana", "SELECT 1 AS x") == [[1]]
+        idle.append([w.pid for w in sandbox._idle])
+    first = idle[0]
+    assert idle[1] == first and idle[2] == []  # retired after its third call
+    assert len(idle[3]) == 1 and idle[3] != first  # the next call started a new one

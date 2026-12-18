@@ -40,7 +40,9 @@ pays for that) and stopped when the last one closes, that forks a worker on requ
 A new worker therefore costs a fork and building the components from the server's
 configuration (the server's source snapshots are reused: workers never introspect). A
 worker serves one call at a time and is reused until it is killed, its call ran out of
-memory, or it holds more than half of ``max_memory_mb`` after a call. Messages from a
+memory, it holds more than a quarter of ``max_memory_mb`` (at least 128 MiB) after a
+call, or it has served 1,000 calls. Idle workers therefore hold at most
+``max_concurrent_queries`` x that (about 100 MiB each on the demo). Messages from a
 worker are JSON, never pickles: the server does not deserialise code from a process
 that ran untrusted SQL. Each reply also carries the worker's ``warded`` log records,
 which the server logs through its own handlers and levels (so ``warded --debug`` works
@@ -109,7 +111,12 @@ _STOP_WAIT_S: Final = 5.0
 _EXIT_WAIT_S: Final = 10.0
 """How long the server waits for a stopped worker to exit before removing its files."""
 _MAX_REPLY_BYTES: Final = 256 * 1024 * 1024
-_RECYCLE_FRACTION: Final = 0.5
+_RETIRE_FRACTION: Final = 0.25
+_RETIRE_FLOOR: Final = 128 * 1024 * 1024
+"""An idle worker holds at most a quarter of ``max_memory_mb``, and at least this may
+always stay (a worker that has run DuckDB queries holds about 100 MiB)."""
+_MAX_CALLS: Final = 1_000
+"""Calls a worker serves before it is replaced (slow growth: caches, fragmentation)."""
 _PAGE_SIZE: Final = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
 _HEADER: Final = struct.Struct("!Q")
 _PID: Final = struct.Struct("!q")
@@ -359,6 +366,7 @@ class _Worker:
         4, F5). Past the deadline the call ends with TIMEOUT; a worker that cannot start,
         or outgrows ``rss_limit`` while it builds its components, with INTERNAL_ERROR."""
         start_by = min(time.monotonic() + _START_TIMEOUT_S, deadline + _GRACE_S)
+        self.calls = 0
         self.spill: Path | None = None  # removed once the worker has exited (``kill``)
         try:
             zygote = _Zygote.shared()
@@ -406,6 +414,7 @@ class _Worker:
                     raise _WorkerLostError("memory")
 
     def call(self, payload: bytes, *, deadline: float, rss_limit: int | None) -> bytes:
+        self.calls += 1
         try:
             self.conn.send_bytes(payload)
         except (OSError, ValueError):
@@ -537,8 +546,9 @@ class Sandbox:
         self._cleanups: list[threading.Thread] = []  # spill directories being removed
         self._lock = threading.Lock()
         self._closed = False
-        limit_mb = spec.max_memory_mb
-        self._rss_limit = limit_mb * 1024 * 1024 if memory_enforced() else None
+        limit = spec.max_memory_mb * 1024 * 1024
+        self._rss_limit = limit if memory_enforced() else None
+        self._idle_limit = max(_RETIRE_FLOOR, int(limit * _RETIRE_FRACTION))
         if self._rss_limit is None:
             logger.warning(
                 "worker memory cannot be measured on this platform: limits.max_memory_mb is"
@@ -554,6 +564,12 @@ class Sandbox:
     @property
     def max_memory_mb(self) -> int:
         return self._spec.max_memory_mb
+
+    @property
+    def idle_limit(self) -> int:
+        """Most resident bytes a worker may hold to be kept for the next call: a quarter
+        of ``max_memory_mb``, at least 128 MiB (security review 4, F4)."""
+        return self._idle_limit
 
     def _take(self, worker: _Worker | None) -> _Worker | None:
         """Mark ``worker`` busy, or pop an idle one when it is None."""
@@ -590,9 +606,13 @@ class Sandbox:
         return worker
 
     def _release(self, worker: _Worker, *, keep: bool) -> None:
+        """Keep a worker for the next call, or retire it: after ``_MAX_CALLS`` calls, or
+        when a call left it holding more than ``idle_limit``."""
+        if keep and worker.calls >= _MAX_CALLS:
+            keep = False
         if keep and self._rss_limit is not None:
             rss = worker.rss()
-            keep = rss is not None and rss <= self._rss_limit * _RECYCLE_FRACTION
+            keep = rss is not None and rss <= self._idle_limit
         with self._lock:
             if keep and not self._closed:
                 self._busy.discard(worker)

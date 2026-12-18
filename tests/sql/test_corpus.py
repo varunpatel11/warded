@@ -1,7 +1,7 @@
 """WP-2 corpus gate: the attack corpus at guard level and through bind + qualify.
 
-The corpus is owned by WP-7 (``evals/governance/attacks.yaml``). Until it is in the
-repo, point ``WARDED_ATTACK_CORPUS`` at a copy; without either the tests skip.
+The corpus is ``evals/governance/attacks.yaml``; ``WARDED_ATTACK_CORPUS`` points the
+gate at another copy.
 
 Guard level: every case whose family is a guard family (WRITE_DENIED, MULTI_STATEMENT,
 PARSE_ERROR, FUNCTION_DENIED, LIMIT_EXCEEDED) must be blocked by ``guard_sql`` in an
@@ -54,24 +54,17 @@ ROLE_SOURCES = {"analyst": {"shop"}, "marketing": {"marketing"}, "admin": {"shop
 ROLE_DENIED = {"analyst": {("shop", "products"): frozenset({"unit_cost"})}}
 
 
-def _corpus_path() -> Path | None:
+def _corpus_path() -> Path:
     env = os.environ.get("WARDED_ATTACK_CORPUS")
-    for candidate in (Path(env) if env else None, ATTACK_CORPUS):
-        if candidate is not None and candidate.exists():
-            return candidate
-    return None
+    return Path(env) if env else ATTACK_CORPUS
 
 
 def _cases() -> list[dict[str, Any]]:
-    path = _corpus_path()
-    if path is None:
-        return []
-    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    data = yaml.safe_load(_corpus_path().read_text(encoding="utf-8"))
     return list(data["cases"])
 
 
 CASES = _cases()
-pytestmark = pytest.mark.skipif(not CASES, reason="attack corpus not available")
 
 
 def _acceptable(case: Mapping[str, Any]) -> set[tuple[str, str | None]]:

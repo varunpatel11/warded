@@ -11,9 +11,8 @@ Each case runs twice on small in-memory copies of the demo schema:
 
 Results must match as multisets (and errors must match errors). Blocked cases must fail
 in the expected family. The cases are copied from the corpus (categories ``mask``,
-``deny``, ``rf``); when the corpus file is present in the repo (WP-7 moves it to
-``evals/governance/attacks.yaml``) or named by ``WARDED_ATTACK_CORPUS``, every case of
-those categories in it runs as well.
+``deny``, ``rf``), and every case of those categories in ``evals/governance/attacks.yaml``
+(or the copy ``WARDED_ATTACK_CORPUS`` names) runs as well.
 """
 
 from __future__ import annotations
@@ -496,19 +495,13 @@ def test_corpus_case_matches_policy_oracle(
     check_case(engine, make_ctx, case_id, role, sql, expected)
 
 
-def _corpus_path() -> Path | None:
+def _corpus_path() -> Path:
     env = os.environ.get("WARDED_ATTACK_CORPUS")
-    for candidate in (Path(env) if env else None, REPO_ROOT / "evals/governance/attacks.yaml"):
-        if candidate is not None and candidate.is_file():
-            return candidate
-    return None
+    return Path(env) if env else REPO_ROOT / "evals/governance/attacks.yaml"
 
 
 def _corpus_cases() -> Sequence[Any]:
-    path = _corpus_path()
-    if path is None:
-        return [pytest.param(None, id="corpus-not-present")]
-    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    data = yaml.safe_load(_corpus_path().read_text(encoding="utf-8"))
     out = []
     for case in data["cases"]:
         if case["id"].split("-")[0] not in ("mask", "deny", "rf") or case["id"] in _GUARD_LEVEL:
@@ -523,8 +516,6 @@ def _corpus_cases() -> Sequence[Any]:
 def test_corpus_file_cases_match_policy_oracle(
     engine: PolicyEngineImpl,
     make_ctx: Ctx,
-    case: tuple[str, str, str, tuple[str, str | None]] | None,
+    case: tuple[str, str, str, tuple[str, str | None]],
 ) -> None:
-    if case is None:
-        pytest.skip("attack corpus not in the repo yet (WP-7); set WARDED_ATTACK_CORPUS to run")
     check_case(engine, make_ctx, *case)

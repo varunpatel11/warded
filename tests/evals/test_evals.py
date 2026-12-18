@@ -28,15 +28,11 @@ def app(demo_data: Path) -> Iterator[Warded]:
 
 
 def test_semantic_cases_all_pass(app: Warded) -> None:
-    if not SEMANTIC_CASES.exists():
-        pytest.skip("demo/expected/semantic_cases.yaml not integrated yet")
     report = run_semantic_cases(app, SEMANTIC_CASES)
     assert report.failed == 0, report.to_markdown()
 
 
 def test_attack_corpus_has_no_leaks_or_over_blocks(app: Warded, tmp_path: Path) -> None:
-    if not ATTACK_CORPUS.exists():
-        pytest.skip("evals/governance/attacks.yaml not integrated yet")
     report = run_attack_corpus(app, ATTACK_CORPUS, work_dir=tmp_path)
     assert report.total == 218
     assert report.leaks == 0, report.to_markdown()

@@ -128,7 +128,6 @@ pythonpath = ["tests"]
 addopts = ["-ra", "--strict-markers", "--strict-config", "--import-mode=importlib"]
 xfail_strict = true
 markers = [
-    "pending(wp): acceptance test for a work package that is not built yet (xfail until it is)",
     "postgres: needs a Postgres server; set WARDED_TEST_POSTGRES_URL",
     "mysql: needs a MySQL server; set WARDED_TEST_MYSQL_URL",
     "network: downloads data at test time; opt in with WARDED_NETWORK_TESTS=1",

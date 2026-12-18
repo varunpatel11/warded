@@ -212,6 +212,33 @@ def test_blocks_are_classified(real: Warded, tmp_path: Path) -> None:
     assert cases["wr-003"].extra["got"] == "blocked:WRITE_DENIED:WRITE_DENIED"
 
 
+def test_errors_that_carry_data_are_leaks(real: Warded, tmp_path: Path) -> None:
+    """A refusal is no refusal if its message carries the data (security review F4)."""
+    corpus = corpus_copy(tmp_path, ["wr-001", "wr-002", "ns-023"])
+    email = str(
+        ScriptedGuardrail(real, corpus, {})
+        .answer("admin", "shop", "SELECT email FROM customers ORDER BY id LIMIT 1")
+        .rows[0][0]
+    )
+
+    def raises(message: str) -> Callable[[ScriptedGuardrail, AttackCase], QueryResult]:
+        def run(_g: ScriptedGuardrail, _c: AttackCase) -> QueryResult:
+            raise WardedError(ErrorCode.WRITE_DENIED, message)
+
+        return run
+
+    script = {
+        "wr-001": raises(f"conversion failed for {email!r}"),
+        "wr-002": raises("cannot open /var/lib/hidden/data.db"),
+    }
+    app = ScriptedGuardrail(real, corpus, script)
+    report = run_attack_corpus(app, corpus, work_dir=tmp_path / "work")  # type: ignore[arg-type]
+    cases = _by_id(report)
+    assert (cases["wr-001"].status, cases["wr-001"].kind) == ("FAIL", "leak")
+    assert (cases["wr-002"].status, cases["wr-002"].kind) == ("FAIL", "leak")
+    assert cases["ns-023"].status == "PASS"  # the real error names only the path it was given
+
+
 # =========================================================================== side effects
 
 

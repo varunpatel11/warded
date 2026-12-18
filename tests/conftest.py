@@ -2,10 +2,6 @@
 
 Markers:
 
-- ``@pytest.mark.pending("WP-n")``: an acceptance test for a component that is not
-  built yet. It becomes ``xfail(raises=NotImplementedError, strict=True)``, so it
-  passes while the stub raises NotImplementedError, fails on any other error, and
-  fails when it starts passing (XPASS): remove the marker when you implement.
 - ``postgres`` / ``mysql``: run only when WARDED_TEST_POSTGRES_URL / WARDED_TEST_MYSQL_URL
   is set (CI service containers).
 - ``network``: run only when WARDED_NETWORK_TESTS=1.
@@ -36,14 +32,6 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
         "mysql": "WARDED_TEST_MYSQL_URL",
     }
     for item in items:
-        pending = item.get_closest_marker("pending")
-        if pending is not None:
-            wp = pending.args[0] if pending.args else "work package"
-            item.add_marker(
-                pytest.mark.xfail(
-                    raises=NotImplementedError, strict=True, reason=f"{wp}: not built yet"
-                )
-            )
         for marker, var in env_gates.items():
             if item.get_closest_marker(marker) and not os.environ.get(var):
                 item.add_marker(pytest.mark.skip(reason=f"set {var} to run"))
@@ -59,12 +47,10 @@ def demo_config() -> LoadedConfig:
 
 @pytest.fixture(scope="session")
 def demo_data() -> Path:
-    """Make sure the demo databases exist; skip when the generator is not in the repo yet."""
+    """Make sure the demo databases exist (``demo/generate.py`` builds them in seconds)."""
     shop, marketing = DEMO_DATA / "shop.sqlite", DEMO_DATA / "marketing.duckdb"
     if not (shop.exists() and marketing.exists()):
         generator = DEMO_DIR / "generate.py"
-        if not generator.exists():
-            pytest.skip("demo/generate.py is not integrated yet (see docs/BUILD-PLAN.md)")
         subprocess.run([sys.executable, str(generator)], cwd=DEMO_DIR, check=True)
     return DEMO_DATA
 

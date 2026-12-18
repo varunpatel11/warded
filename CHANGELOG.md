@@ -4,9 +4,9 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [0.1.0] - 2026-12-18
+## 0.1.0 - unreleased
 
-First release.
+First release, not yet tagged.
 
 ### Added
 
@@ -61,5 +61,3 @@ Fixed before release, after an independent review (details in
 - Backend error text, `explain_query` output and value-building functions could leak or
   exhaust more than allowed; refused SQL left thin audit records; unpinned SQL was
   checked against one dialect's allow-list and run in another.
-
-[0.1.0]: https://github.com/varunpatel11/warded/releases/tag/v0.1.0

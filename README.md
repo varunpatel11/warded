@@ -9,13 +9,16 @@ Version 0.1.0. Python 3.12, Apache-2.0.
 
 ## Why
 
-Agents are about to query production data, and the tools in between were not built for
-it:
+Agents are starting to query production data. Doing that safely takes two things at
+once:
 
-- Open-source semantic layers give agents metrics but keep per-person row and column
-  security in a paid tier, or leave it out.
-- Database MCP servers run SQL behind a "read-only" wrapper that stacked statements have
-  already bypassed, and they know nothing about who is asking.
+- **Meaning**: metrics, dimensions and joins defined once, so an agent does not guess
+  at SQL.
+- **Per-person governance**: grants, column masks and row filters that hold for every
+  query the agent writes, including stacked statements, side-effecting functions and
+  joins across sources, with an audit record of who asked. A read-only flag on one
+  shared database login is not that: it cannot tell one person from another, and it is
+  only as strong as the SQL parsing in front of it.
 
 warded puts governance in the core. One namespace over tables, views, curated models
 and metrics; three query modes (metrics by dimensions and time grain, guarded SQL on one
@@ -39,8 +42,10 @@ read for the person asking.
   signed, stateless pagination cursors.
 - **Surfaces**: MCP (official Python SDK v2, stdio or stateless Streamable HTTP), REST
   (FastAPI) and a CLI (Typer), all thin adapters over one service.
-- **Sources**: SQLite, DuckDB, Postgres and MySQL first-class; Snowflake, BigQuery and
-  Databricks as extras (`pip install 'warded[snowflake]'`).
+- **Sources**: SQLite and DuckDB built in (the demo and the evals run on them);
+  Postgres (`warded[postgres]`, tested against a live server in CI); MySQL
+  (`warded[mysql]`, so far tested only without a live server); Snowflake, BigQuery and
+  Databricks (`warded[snowflake]` and so on), also tested without live servers.
 
 ## Architecture
 

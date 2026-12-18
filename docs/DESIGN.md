@@ -24,10 +24,12 @@ Contents: 1 Summary · 2 Goals · 3 Architecture · 4 Pipeline · 5 Namespace ·
 
 ## 1. Summary
 
-Open-source semantic layers either stop at metrics (no per-person row and column
-security) or keep that security in a commercial tier. Database MCP servers run SQL but
-govern it by hand-written queries or a "read-only" wrapper that has been bypassed with
-stacked statements. warded combines the missing pieces in one small Python package:
+Agents that query production data need curated meaning (metrics, dimensions, joins)
+and per-person governance (grants, column masks, row filters, audit) that holds for any
+query they write. A read-only flag on one shared database login provides neither: it
+cannot tell one person from another, and it is only as strong as the SQL parsing in
+front of it (section 17 links a published stacked-statement bypass of such a server).
+warded combines both in one small Python package:
 
 - **One namespace** (`source.catalog.schema.relation`) over physical tables and curated
   models and metrics, walked with one list call and one describe call.

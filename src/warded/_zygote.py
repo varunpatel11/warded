@@ -14,7 +14,9 @@ guard. The kernel reaps the workers (SIGCHLD is ignored). Each worker exits when
 server closes its socket. The zygote exits when the server closes the zygote's socket,
 or dies: it then stops the workers still running (by pidfd where Python has them, else
 by pid while ``/proc`` shows the pid still names the worker) and removes the runtime
-directory, so a server killed mid-query leaves no spill files behind.
+directory, so a server killed mid-query leaves no spill files behind. When the zygote
+is killed too, the next sandbox to start removes the directory instead
+(``warded.sandbox.sweep_runtimes``).
 """
 
 from __future__ import annotations

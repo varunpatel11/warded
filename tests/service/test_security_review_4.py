@@ -473,7 +473,7 @@ def test_f1_spill_files_stay_in_the_workers_directory_and_under_the_cap(
             total = 0
             for path in runtime.rglob("*"):
                 with contextlib.suppress(OSError):
-                    if path.is_file():
+                    if path.is_file() and path.parent != runtime:  # not the owner lock
                         seen.add(str(path.relative_to(runtime)))
                         total += path.stat().st_size
             peak[0] = max(peak[0], total)

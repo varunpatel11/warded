@@ -29,10 +29,14 @@ server down:
 - **Disk.** DuckDB spills data out of memory only in workers, each into a private
   directory of its own under the process's runtime directory (``warded-*`` in the
   system temporary directory, mode 0700), at most ``limits.max_spill_mb`` per DuckDB
-  database; never beside a source database or in the working directory. The server
-  removes a worker's directory once the worker has exited, however it stopped. The
-  runtime directory is removed when the last sandbox closes, or by the zygote when the
-  server dies (after it has stopped the workers still running).
+  database; never beside a source database or in the working directory. While the
+  server runs, it removes a worker's directory once the worker has exited, however the
+  worker stopped. The runtime directory is removed when the last sandbox closes, or by
+  the zygote when the server dies (after it has stopped the workers still running). When
+  the zygote is killed with the server (a container stop, a cgroup out-of-memory kill),
+  nothing is left running to clean up: the next process to open a sandbox as the same
+  user removes the directory, which it knows is abandoned because nobody holds its owner
+  lock (``OWNER_LOCK``, ``sweep_runtimes``; security review 5, F-a).
 
 Workers are forked by a zygote (``warded._zygote``): one helper process per server,
 started with the first sandbox (which waits until it has imported warded, so no call
@@ -65,6 +69,7 @@ import select
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -85,6 +90,7 @@ from warded.errors import ErrorCode, Position, WardedError
 from warded.ir import SourceSnapshot
 
 __all__ = [
+    "OWNER_LOCK",
     "Outcome",
     "Sandbox",
     "SandboxSpec",
@@ -95,6 +101,7 @@ __all__ = [
     "memory_error",
     "start_time",
     "supported",
+    "sweep_runtimes",
     "worker_main",
 ]
 
@@ -166,6 +173,93 @@ def exited(pid: int, started: int | None) -> bool:
         return True
 
 
+# =========================================================================== runtime directory
+
+OWNER_LOCK: Final = "owner.lock"
+"""The runtime directory's owner lock: a file the server process that made the
+directory holds an exclusive ``flock`` on for as long as the directory is in use. The
+kernel releases the lock however the process ends, so a lock that can be taken means
+the owner is gone, without reading pids that may have been reused, in this or another
+pid namespace. The file also names the owner's pid and start time, for people."""
+
+_RUNTIME_PREFIX: Final = "warded-"
+
+
+def _claim(runtime: Path) -> int:
+    """Take the owner lock of a new runtime directory and return its descriptor. The
+    file is made and locked under another name, then renamed, so a sweep never sees it
+    unlocked."""
+    import fcntl
+
+    staged = runtime / (OWNER_LOCK + ".new")
+    flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open(staged, flags, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.write(fd, f"pid {os.getpid()} start_time {start_time(os.getpid())}\n".encode())
+        os.rename(staged, runtime / OWNER_LOCK)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _remove_runtime(runtime: Path | None, owner: int | None) -> None:
+    """Remove a runtime directory, then let go of its owner lock."""
+    if runtime is not None:
+        shutil.rmtree(runtime, ignore_errors=True)
+    if owner is not None:
+        with contextlib.suppress(OSError):
+            os.close(owner)
+
+
+def sweep_runtimes(root: Path | None = None) -> list[Path]:
+    """Remove the runtime directories in ``root`` (default: the system temporary
+    directory) that their owners abandoned, and return them. A server killed together
+    with its zygote (a container stop, a cgroup out-of-memory kill) leaves its runtime
+    directory behind, with any spill files its workers wrote. Only a directory that is
+    named ``warded-*``, is not a symbolic link, belongs to this user and holds an owner
+    lock that nobody holds is removed; one still being made has no lock file yet, and
+    other ``warded-*`` directories have none at all."""
+    import fcntl
+
+    base = Path(tempfile.gettempdir()) if root is None else root
+    removed: list[Path] = []
+    try:
+        entries = list(os.scandir(base))
+    except OSError:
+        return removed
+    uid = os.getuid()
+    for entry in entries:
+        if not entry.name.startswith(_RUNTIME_PREFIX):
+            continue
+        try:
+            info = entry.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid:
+            continue
+        path = Path(entry.path)
+        try:
+            fd = os.open(path / OWNER_LOCK, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError:  # no owner lock: not a runtime directory, or one being made
+            continue
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:  # held: its owner is running
+                continue
+            shutil.rmtree(path, ignore_errors=True)
+            removed.append(path)
+        finally:
+            os.close(fd)
+    if removed:
+        logger.warning(
+            "removed %d runtime directories left by sandboxes that were killed", len(removed)
+        )
+    return removed
+
+
 # =========================================================================== spec
 
 
@@ -226,12 +320,15 @@ class _Zygote:
     restarted if it dies, and stopped when the last sandbox closes.
 
     It comes with the process's runtime directory (``warded-*`` under the system
-    temporary directory, mode 0700), which holds one private spill directory per worker.
-    The directory is removed when the last sandbox closes, and by the zygote itself when
-    the server dies (it then stops the workers still running first)."""
+    temporary directory, mode 0700), which holds one private spill directory per worker
+    and the owner lock (``OWNER_LOCK``) this process holds while the directory is in
+    use. The directory is removed when the last sandbox closes, by the zygote itself when
+    the server dies (it then stops the workers still running first), and otherwise by the
+    sweep (``sweep_runtimes``) the next process to make one runs first."""
 
     _shared: ClassVar[_Zygote | None] = None
     _runtime: ClassVar[Path | None] = None
+    _owner: ClassVar[int | None] = None  # the descriptor holding the owner lock
     _users: ClassVar[int] = 0
     _shared_lock: ClassVar[threading.Lock] = threading.Lock()
 
@@ -242,13 +339,21 @@ class _Zygote:
             cls._users += 1
             try:
                 if cls._runtime is None:
-                    cls._runtime = Path(tempfile.mkdtemp(prefix="warded-"))
+                    sweep_runtimes()  # what sandboxes that were killed left behind
+                    made = Path(tempfile.mkdtemp(prefix=_RUNTIME_PREFIX))
+                    try:
+                        cls._owner = _claim(made)
+                    except BaseException:
+                        shutil.rmtree(made, ignore_errors=True)
+                        raise
+                    cls._runtime = made
                 cls._running()
             except BaseException:
                 cls._users -= 1
-                if cls._users == 0 and cls._runtime is not None:
-                    shutil.rmtree(cls._runtime, ignore_errors=True)
-                    cls._runtime = None
+                if cls._users == 0:
+                    runtime, cls._runtime = cls._runtime, None
+                    owner, cls._owner = cls._owner, None
+                    _remove_runtime(runtime, owner)
                 raise
 
     @classmethod
@@ -263,10 +368,10 @@ class _Zygote:
                 return
             zygote, cls._shared = cls._shared, None
             runtime, cls._runtime = cls._runtime, None
+            owner, cls._owner = cls._owner, None
         if zygote is not None:
             zygote.stop()
-        if runtime is not None:
-            shutil.rmtree(runtime, ignore_errors=True)
+        _remove_runtime(runtime, owner)
 
     @classmethod
     def shared(cls) -> _Zygote:

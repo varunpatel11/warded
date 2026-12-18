@@ -8,6 +8,7 @@ N1.  A request without valid credentials is never JSON-parsed or SQL-tokenized, 
      front of the SDK: 401 before the SDK reads anything, 413 with Connection: close.
 F-a. A runtime directory left by a sandbox killed together with its zygote is removed
      by the next sandbox to start; one whose owner is alive never is.
+F-b. A request line with headers over 16 KiB is refused, also when it arrives whole.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ import json
 import os
 import random
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -540,6 +542,26 @@ def test_n1_a_client_that_leaves_mid_body_is_handled_quietly(
             assert events == []
 
 
+# =========================================================================== F-b
+
+
+def test_fb_a_head_over_16_kib_is_refused_on_both_surfaces(make_app: Make) -> None:
+    app, sink = make_app()
+    pad = {"X-Pad": "a" * 17_000}
+    rest_client = TestClient(rest.create_app(app))
+    response = rest_client.get("/v1/whoami", headers={**bearer("ana"), **pad})
+    assert response.status_code == 431 and response.headers["connection"] == "close"
+    assert response.json()["details"] == {"limit": "max_header_bytes", "max_header_bytes": 16384}
+    event = sink.events[-1]
+    assert event.tool == "whoami" and event.principal is not None
+    fits = rest_client.get("/v1/whoami", headers={**bearer("ana"), "X-Pad": "a" * 15_000})
+    assert fits.status_code == 200
+    with TestClient(build_http_app(app), base_url="http://127.0.0.1:8790") as client:
+        mcp = client.post("/mcp", json=_mcp_call({}), headers={**MCP, **bearer("ana"), **pad})
+    assert mcp.status_code == 431 and mcp.json()["error"]["data"]["code"] == "INVALID_REQUEST"
+    assert sink.events[-1].tool == "/mcp"
+
+
 # =========================================================================== live servers
 
 
@@ -551,6 +573,15 @@ def _concurrently(send: Callable[[], int], times: int = 10) -> list[int]:
 def _grown(before: dict[str, int], after: dict[str, int]) -> int:
     """Growth of resident memory, in MiB."""
     return (after["VmRSS"] - before["VmRSS"]) // 1024
+
+
+def _head_in_one_write(port: int, pad: int) -> int:
+    """A GET whose headers arrive whole in one write: ``pad`` bytes of one header."""
+    with socket.create_connection(("127.0.0.1", port), timeout=30) as sock:
+        head = f"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: {'a' * pad}\r\n\r\n"
+        sock.sendall(head.encode())
+        reply = sock.recv(4096)
+    return int(reply.split(b" ", 2)[1])
 
 
 @pytest.mark.skipif(not Path("/proc/self/status").exists(), reason="needs /proc")
@@ -575,6 +606,8 @@ def test_n1_live_rest_memory_stays_flat_under_amplifying_bodies(
         after_known = memory(pid)
         status, answer = http_post(port, small, known)
         assert status == 200 and json.loads(answer)["rows"] == [["***"], ["***"]]
+        assert _head_in_one_write(port, 17_000) in (400, 431)  # was 200
+        assert _head_in_one_write(port, 15_000) == 200
     assert unknown == [401] * 10 and counted == [400] * 10
     # Before the fix 10 such bodies raised the server by about 230 MB.
     assert _grown(start, after_unknown) < 16, (start, after_unknown)

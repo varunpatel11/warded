@@ -33,8 +33,8 @@ repeated, every other parameter takes its last value, and an unknown parameter i
 INVALID_REQUEST like any unknown argument.
 
 Requests (security reviews 4 and 5; ``warded.surfaces.serving``): ``BodyLimit`` refuses
-a body larger than ``limits.max_request_bytes`` with 413 before it is read, and closes
-the connection.
+a request line with headers over 16 KiB (431) and a body larger than
+``limits.max_request_bytes`` (413) before the body is read, and closes the connection.
 Credentials are checked from the headers before the body is read: a request without
 credentials, or with credentials that do not resolve, is UNAUTHENTICATED whatever its
 body holds, and its body is never parsed or tokenized. It is read in chunks, never past
@@ -46,9 +46,9 @@ event loop parses one body at a time, and the count bounds each parse.
 
 Every request that reaches a tool route is audited, including those refused before the
 service runs: a body over the limit (INVALID_REQUEST with HTTP 413 and
-``details.limit = "max_request_bytes"``; no fingerprint, as the body was not read), no
-or unknown credentials (UNAUTHENTICATED), a body that is not a JSON object or holds too
-many values (INVALID_REQUEST). A body that was read but
+``details.limit = "max_request_bytes"``; no fingerprint, as the body was not read) or
+headers over the limit (431), no or unknown credentials (UNAUTHENTICATED), a body that is
+not a JSON object or holds too many values (INVALID_REQUEST). A body that was read but
 not parsed is fingerprinted from its bytes (``sha256-body:``); a GET request's query
 parameters are not read at all when its credentials are refused.
 
@@ -257,7 +257,7 @@ def create_app(app: Warded, *, prefix: str | None = None) -> FastAPI:
     def refuse_at_transport(
         tool: str | None, found: Credentials, error: WardedError, status: int
     ) -> JSONResponse:
-        """413 from ``BodyLimit``, audited when the request was for a tool."""
+        """413 or 431 from ``BodyLimit``, audited when the request was for a tool."""
         if tool is not None:
             try:
                 app.refuse(tool, found, error)

@@ -14,8 +14,8 @@ targeting protocol revision 2026-07-28 (stateless; no sessions). Owner: WP-6.
   SDK's ``TokenVerifier`` / ``get_access_token``, or the request headers). Arguments
   never carry identity.
 - Streamable HTTP has warded's own gate in front of the SDK (security review 5, N1;
-  ``build_http_app``): ``BodyLimit`` (413 above ``limits.max_request_bytes``,
-  closing the connection), then, for the MCP endpoint, the
+  ``build_http_app``): ``BodyLimit`` (413 above ``limits.max_request_bytes``, 431 above
+  16 KiB of headers, closing the connection), then, for the MCP endpoint, the
   credentials in the headers (401 when they do not resolve; the body is only hashed for
   the audit record, never parsed) and a count of the body's JSON values (400 above
   ``limits.max_request_values``). Only then does the SDK read and parse the request.
@@ -303,7 +303,7 @@ class _Gate:
         return _jsonrpc_error(error, status)
 
     async def transport_refusal(self, scope: Scope, error: WardedError, status: int) -> Response:
-        """``BodyLimit``'s 413, audited for the MCP endpoint."""
+        """``BodyLimit``'s 413 or 431, audited for the MCP endpoint."""
         if not self.gated(scope):
             return _jsonrpc_error(error, status)
         found, _ = credentials(Headers(scope=scope), Surface.MCP)
@@ -314,8 +314,8 @@ def build_http_app(app: Warded, *, host: str = "127.0.0.1", path: str = "/mcp") 
     """The Streamable HTTP application (``stateless_http=True``, ``json_response=True``)
     behind warded's gate (``_Gate`` inside ``BodyLimit``): nothing reaches the SDK
     without credentials that resolve, a body within ``limits.max_request_bytes`` and
-    ``limits.max_request_values``. The SDK's own body limit is set to the same size,
-    behind ours."""
+    ``limits.max_request_values``, and headers within 16 KiB. The SDK's own body limit
+    is set to the same size, behind ours."""
     limits = app.config.project.limits
     sdk = build_mcp_server(app).streamable_http_app(
         streamable_http_path=path,

@@ -5,6 +5,9 @@ What one HTTP request can make the server hold, before and after its caller is k
 
 - **Request line and headers.** uvicorn runs the h11 parser, which answers 400 when the
   request line and headers are still incomplete after ``MAX_HEADER_BYTES`` (16 KiB).
+  h11 checks only a head that is still incomplete, so one that arrives whole in a single
+  read of the socket (up to 256 KiB, the event loop's read size) gets past it;
+  ``BodyLimit`` then refuses any head over 16 KiB with 431 before routing.
 - **Body size.** ``BodyLimit`` refuses a request body larger than
   ``limits.max_request_bytes`` with 413 before it is read: at once when
   ``Content-Length`` declares it, without reading a byte of it; otherwise (chunked
@@ -57,6 +60,8 @@ __all__ = [
     "body_fingerprint",
     "credentials",
     "declared_length",
+    "head_bytes",
+    "head_too_large",
     "json_values",
     "serve",
     "too_large",
@@ -66,7 +71,7 @@ __all__ = [
 logger = logging.getLogger("warded.http")
 
 MAX_HEADER_BYTES: Final = 16 * 1024
-"""Most bytes of request line and headers the h11 parser buffers (uvicorn's default)."""
+"""Most bytes of request line and headers a request may have (uvicorn's h11 default)."""
 
 BODY_FINGERPRINT: Final = "sha256-body:"
 """Prefix of the audit fingerprint of a request body that was never parsed."""
@@ -75,7 +80,7 @@ _PROXY_SECRET_HEADER: Final = "x-warded-proxy-secret"  # noqa: S105 - a header n
 
 Refusal = Callable[[Scope, WardedError, int], Awaitable[Response]]
 """Builds the answer to a request ``BodyLimit`` refuses, and audits it where the surface
-audits: the request's scope, the error and the HTTP status (413)."""
+audits: the request's scope, the error and the HTTP status (413 or 431)."""
 
 
 class BodyTooLargeError(Exception):
@@ -95,12 +100,31 @@ def declared_length(scope: Scope) -> int | None:
     return int(value)
 
 
+def head_bytes(scope: Scope) -> int:
+    """About how many bytes the request line and headers took: the method and target,
+    and each header's name and value with its four bytes of separator and line end."""
+    target = len(scope.get("raw_path") or b"") + len(scope.get("query_string") or b"")
+    size = len(scope.get("method", "")) + target + 12  # " HTTP/1.1" and two line ends
+    for name, value in scope.get("headers", ()):
+        size += len(name) + len(value) + 4
+    return size
+
+
 def too_large(limit: int) -> WardedError:
     return WardedError(
         ErrorCode.INVALID_REQUEST,
         f"The request body is larger than {limit} bytes (limits.max_request_bytes).",
         hint="Send shorter SQL or fewer filters; page with next_cursor instead of raising limits.",
         details={"limit": "max_request_bytes", "max_request_bytes": limit},
+    )
+
+
+def head_too_large() -> WardedError:
+    return WardedError(
+        ErrorCode.INVALID_REQUEST,
+        f"The request line and headers are longer than {MAX_HEADER_BYTES} bytes.",
+        hint="Send shorter headers.",
+        details={"limit": "max_header_bytes", "max_header_bytes": MAX_HEADER_BYTES},
     )
 
 
@@ -115,9 +139,10 @@ def too_many_values(limit: int) -> WardedError:
 
 
 class BodyLimit:
-    """Pure ASGI middleware: refuse a request body larger than ``max_bytes`` with 413 and
-    the response ``refusal`` builds, before the application reads it, closing the
-    connection (see the module docstring)."""
+    """Pure ASGI middleware: refuse a request whose line and headers are longer than
+    ``MAX_HEADER_BYTES`` (431), or whose body is larger than ``max_bytes`` (413), with the
+    response ``refusal`` builds, before the application reads the body; every such answer
+    closes the connection (see the module docstring)."""
 
     def __init__(self, app: ASGIApp, *, max_bytes: int, refusal: Refusal) -> None:
         self.app = app
@@ -127,6 +152,9 @@ class BodyLimit:
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
+            return
+        if head_bytes(scope) > MAX_HEADER_BYTES:
+            await self._refuse(scope, receive, send, head_too_large(), 431)
             return
         declared = declared_length(scope)
         if declared is not None and declared > self.max_bytes:

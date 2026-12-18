@@ -15,8 +15,9 @@ Per call, every method follows the same frame:
 6. Tool body (below).
 7. Always emit the audit event (outcome ok / denied / error). When the sink fails and
    ``audit.required`` is true, the call fails with INTERNAL_ERROR and returns no data.
-8. ``WardedError`` propagates to the surface. Any other exception is logged with the
-   query id and re-raised as ``WardedError(INTERNAL_ERROR)`` without its message.
+8. ``WardedError`` propagates to the surface with ``query_id`` set (so
+   ``to_detail()`` carries it). Any other exception is logged with the query id and
+   re-raised as ``WardedError(INTERNAL_ERROR)`` without its message.
 
 Tool bodies:
 
@@ -93,7 +94,7 @@ from warded.contracts import (
     WhoAmIResponse,
 )
 from warded.cursor import HmacCursorCodec
-from warded.errors import ErrorCode, ErrorDetail, ErrorFamily, WardedError
+from warded.errors import ErrorCode, ErrorFamily, WardedError
 from warded.exec import ExecutorImpl, shape_result
 from warded.exec.cache import TtlCache
 from warded.identity import build_resolver
@@ -136,7 +137,7 @@ from warded.types import (
     split_path,
 )
 
-__all__ = ["RETIRED_TOOLS", "Warded", "WardedComponents", "build_components", "error_detail"]
+__all__ = ["RETIRED_TOOLS", "Warded", "WardedComponents", "build_components"]
 
 logger = logging.getLogger("warded")
 
@@ -156,15 +157,8 @@ _DENIED_FAMILIES = frozenset(
         ErrorFamily.CROSS_SOURCE_DENIED,
     }
 )
-_QUERY_ID_ATTR = "query_id"
 _MAX_LIST_PAGE = 500
 _BUSY_RETRY_AFTER_S = 1.0
-
-
-def error_detail(error: WardedError) -> ErrorDetail:
-    """The wire form of an error raised by ``Warded``, with its call's query id."""
-    query_id = error.__dict__.get(_QUERY_ID_ATTR)
-    return error.to_detail(query_id if isinstance(query_id, str) else None)
 
 
 def _invalid(message: str, **details: JsonValue) -> WardedError:
@@ -548,6 +542,7 @@ class Warded:
                 page_size=self._page_size(None, limits),
                 max_rows=limits.max_rows,
                 user_limit=bound.user_limit,
+                statement_timeout_s=limits.statement_timeout_s,
             )
             plan = self._planner.plan(governed, page, ctx)
             draft.federated = plan.federated
@@ -688,7 +683,7 @@ class Warded:
             duration_ms=(time.monotonic() - started) * 1000.0,
         )
         if error is not None:
-            error.__dict__[_QUERY_ID_ATTR] = query_id
+            error.query_id = query_id
             raise error
         if result is None:  # pragma: no cover - body always returns or raises
             raise WardedError(ErrorCode.INTERNAL_ERROR)
@@ -716,7 +711,7 @@ class Warded:
             duration_ms=0.0,
         )
         final = final if final is not None else error
-        final.__dict__[_QUERY_ID_ATTR] = query_id
+        final.query_id = query_id
         raise final
 
     def _emit(
@@ -956,6 +951,7 @@ class Warded:
             page_size=page_size,
             max_rows=limits.max_rows,
             user_limit=bound.user_limit,
+            statement_timeout_s=limits.statement_timeout_s,
         )
         plan = self._planner.plan(governed, page, ctx)
         draft.federated = plan.federated
@@ -1111,6 +1107,10 @@ class Warded:
                     queryable=self._node_queryable(ctx, child.path, child.node_type),
                     source_type=child.source_type,
                     status=child.status,
+                    truncated=(
+                        child.node_type is NodeType.SOURCE
+                        and self._catalog.source(child.name).truncated
+                    ),
                 )
             )
         total = len(entries)

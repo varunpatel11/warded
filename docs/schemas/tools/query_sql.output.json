@@ -76,10 +76,7 @@
         "truncated_reason": {
           "anyOf": [
             {
-              "enum": [
-                "max_rows",
-                "max_page_bytes"
-              ],
+              "const": "max_rows",
               "type": "string"
             },
             {
@@ -87,6 +84,7 @@
             }
           ],
           "default": null,
+          "description": "Why rows were dropped. A page shortened to fit max_page_bytes is not truncated: it keeps has_more and a cursor, and a warning says so.",
           "title": "Truncated Reason"
         },
         "unordered_pagination": {

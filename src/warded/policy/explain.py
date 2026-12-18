@@ -17,7 +17,7 @@ Choices made here (documented in docs/handoff/WP-4.md):
   whether or not it exists, so explain never confirms hidden objects. ``not_configured``
   is only shown to callers with ``audit`` or ``explain_any``.
 - Refusals (explaining someone else without ``explain_any``, audit without ``audit``)
-  use RELATION_DENIED: the error catalog has no privilege-specific code.
+  raise PRIVILEGE_DENIED (family AUTH) with ``details.privilege``.
 - Row rules of relations the caller cannot discover (for example the shop tables behind
   a metric that marketing may query) are listed by name and result only.
 """
@@ -154,9 +154,10 @@ def _target(
             allowed = engine.can(ctx, path, Privilege.EXPLAIN_ANY)
     if not allowed:
         raise WardedError(
-            ErrorCode.RELATION_DENIED,
+            ErrorCode.PRIVILEGE_DENIED,
             "Explaining another principal needs the explain_any privilege.",
             hint="Omit 'principal' to explain your own access.",
+            details={"privilege": Privilege.EXPLAIN_ANY.value},
         )
     target = engine.principal_for(request.principal)
     if target is None:
@@ -481,9 +482,10 @@ def audit_grants(
         raise WardedError(ErrorCode.INVALID_REQUEST, f"Invalid path {request.path!r}.") from None
     if not engine.can(ctx, path, Privilege.AUDIT):
         raise WardedError(
-            ErrorCode.RELATION_DENIED,
+            ErrorCode.PRIVILEGE_DENIED,
             "audit_grants needs the audit privilege on this path.",
             hint="Use explain_grants to see your own access.",
+            details={"privilege": Privilege.AUDIT.value, "path": request.path},
         )
     policies = engine.config.policies
     restricted = set(policies.defaults.restricted_tags)

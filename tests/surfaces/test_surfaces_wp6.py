@@ -1,10 +1,17 @@
-"""WP-6: MCP, REST and CLI adapters over a scripted ``Warded`` stand-in."""
+"""WP-6: MCP, REST and CLI adapters over the real ``Warded`` service on the demo project.
+
+Each test drives a surface end to end and reads the audit record to see what the surface
+sent (surface, subject, auth method). Failures the real service cannot produce on demand
+(a crash outside the call frame, a full concurrency budget) are injected at the service
+boundary with ``monkeypatch``; everything else is real.
+"""
 
 from __future__ import annotations
 
 import inspect
 import json
-from collections.abc import Iterator
+from collections.abc import Callable
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -14,73 +21,38 @@ from fastapi.testclient import TestClient
 from mcp import Client
 from mcp.shared.exceptions import MCPError
 from mcp_types import CallToolResult
-from pydantic import BaseModel
 from typer.testing import CliRunner
 
+from support.project import DEMO_TOKENS
 from tests_paths import DEMO_DIR
-from warded.context import Credentials
-from warded.contracts import TOOL_MODELS, WhoAmIResponse
+from warded.audit.sinks import MemorySink
+from warded.config.models import TrustedHeaderConfig
+from warded.context import CallContext
+from warded.contracts import TOOL_MODELS
 from warded.errors import ErrorCode, WardedError
-from warded.results import Annotations, PageInfo, QueryResult, ResultColumn
+from warded.ir import Plan, RawResult
+from warded.service import Warded
 from warded.surfaces import cli
 from warded.surfaces.mcp_server import TOOL_ANNOTATIONS, build_mcp_server
 from warded.surfaces.rest import create_app
-from warded.types import AuthMethod, DataType, Surface
+from warded.types import AuthMethod, Surface
 
-ME = WhoAmIResponse(
-    subject="ana", roles=["analyst"], active_role="analyst", auth_method=AuthMethod.LOCAL
-)
-ROWS = QueryResult(
-    query_id="q1",
-    columns=[ResultColumn(name="email", type=DataType.STRING, masked=True)],
-    rows=[["***"], ["***"]],
-    page=PageInfo(offset=0, page_size=2, returned=2, has_more=True, next_cursor="c2"),
-    annotations=Annotations(masked_columns=["email"], truncated=False),
-)
+DemoApp = tuple[Warded, MemorySink]
+MakeDemoApp = Callable[..., DemoApp]
+DEMO_CONFIG = str(DEMO_DIR / "warded.yaml")
 
 
-class ScriptedWarded:
-    """Records calls; returns ``outcome`` or raises it."""
-
-    def __init__(self, outcome: BaseModel | Exception = ME) -> None:
-        self.outcome = outcome
-        self.calls: list[tuple[str, Credentials, dict[str, Any]]] = []
-        self.closed = False
-        self.config = SimpleNamespace(
-            project=SimpleNamespace(
-                server=SimpleNamespace(
-                    rest_prefix="/v1", host="127.0.0.1", port=1, mcp_path="/mcp"
-                ),
-                audit=SimpleNamespace(sink="jsonl"),
-            )
-        )
-
-    def call(self, tool: str, credentials: Credentials, arguments: dict[str, Any]) -> BaseModel:
-        self.calls.append((tool, credentials, dict(arguments)))
-        if isinstance(self.outcome, Exception):
-            raise self.outcome
-        return self.outcome
-
-    def health(self) -> dict[str, Any]:
-        return {"status": "ok", "sources": {"shop": "ok"}}
-
-    def lint(self) -> list[Any]:
-        return []
-
-    def close(self) -> None:
-        self.closed = True
-
-
-def with_query_id(error: WardedError, query_id: str = "qid") -> WardedError:
-    error.__dict__["query_id"] = query_id
-    return error
+def bearer(subject: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {DEMO_TOKENS[subject]}"}
 
 
 # ---------------------------------------------------------------- MCP
 
 
-def call_mcp(app: ScriptedWarded, tool: str, arguments: dict[str, Any]) -> CallToolResult:
-    server = build_mcp_server(app, local_subject="ana")  # type: ignore[arg-type]
+def call_mcp(
+    app: Warded, tool: str, arguments: dict[str, Any], *, local_subject: str = "ana"
+) -> CallToolResult:
+    server = build_mcp_server(app, local_subject=local_subject)
 
     async def go() -> CallToolResult | MCPError:
         async with Client(server) as client:
@@ -95,8 +67,8 @@ def call_mcp(app: ScriptedWarded, tool: str, arguments: dict[str, Any]) -> CallT
     return result
 
 
-def test_mcp_tools_publish_contract_schemas_and_hints() -> None:
-    server = build_mcp_server(ScriptedWarded(), local_subject="ana")  # type: ignore[arg-type]
+def test_mcp_tools_publish_contract_schemas_and_hints(demo_app: DemoApp) -> None:
+    server = build_mcp_server(demo_app[0], local_subject="ana")
     tools = anyio.run(server.list_tools)
     for tool in tools:
         request, response = TOOL_MODELS[tool.name]
@@ -113,50 +85,65 @@ def test_mcp_tools_publish_contract_schemas_and_hints() -> None:
     }
 
 
-def test_mcp_call_returns_structured_content_with_local_identity() -> None:
-    app = ScriptedWarded(ROWS)
-    result = call_mcp(app, "query_sql", {"sql": "SELECT email FROM customers", "source": "shop"})
-    assert not result.is_error
-    assert result.structured_content == ROWS.model_dump(mode="json")
-    assert json.loads(result.content[0].text) == ROWS.model_dump(mode="json")  # type: ignore[union-attr]
-    ((tool, credentials, arguments),) = app.calls
-    assert tool == "query_sql" and arguments == {
-        "sql": "SELECT email FROM customers",
-        "source": "shop",
-    }
-    assert credentials.surface is Surface.MCP and credentials.local_subject == "ana"
-    assert credentials.bearer_token is None
-
-
-def test_mcp_caller_errors_are_tool_results() -> None:
-    error = with_query_id(
-        WardedError(ErrorCode.COLUMN_DENIED, "no", details={"column": "unit_cost"})
+def test_mcp_call_returns_structured_content_with_local_identity(demo_app: DemoApp) -> None:
+    app, sink = demo_app
+    result = call_mcp(
+        app,
+        "query_sql",
+        {"sql": "SELECT email FROM customers ORDER BY id LIMIT 2", "source": "shop"},
     )
-    result = call_mcp(ScriptedWarded(error), "query_sql", {"sql": "SELECT unit_cost FROM products"})
-    assert result.is_error
-    assert result.structured_content is not None
+    assert not result.is_error and result.structured_content is not None
+    assert result.structured_content["rows"] == [["***"], ["***"]]
+    assert result.structured_content["annotations"]["masked_columns"] == ["email"]
+    assert json.loads(result.content[0].text) == result.structured_content  # type: ignore[union-attr]
+    (event,) = sink.events
+    assert event.surface is Surface.MCP and event.tool == "query_sql"
+    assert event.principal is not None and event.principal.subject == "ana"
+    assert event.principal.auth_method is AuthMethod.LOCAL
+
+
+def test_mcp_caller_errors_are_tool_results(demo_app: DemoApp) -> None:
+    app, sink = demo_app
+    result = call_mcp(app, "query_sql", {"sql": "SELECT unit_cost FROM products", "source": "shop"})
+    assert result.is_error and result.structured_content is not None
     assert result.structured_content["code"] == "COLUMN_DENIED"
-    assert result.structured_content["query_id"] == "qid"
-    assert result.content[0].text.startswith("COLUMN_DENIED: no")  # type: ignore[union-attr]
+    assert result.structured_content["query_id"] == sink.events[-1].query_id
+    assert result.content[0].text.startswith("COLUMN_DENIED: ")  # type: ignore[union-attr]
 
 
-def test_mcp_internal_errors_use_the_protocol_error_channel() -> None:
-    for outcome in (with_query_id(WardedError(ErrorCode.INTERNAL_ERROR)), RuntimeError("secret")):
-        with pytest.raises(MCPError) as exc:
-            call_mcp(ScriptedWarded(outcome), "whoami", {})
-        assert exc.value.code == -32603 and "secret" not in exc.value.message
-        if isinstance(outcome, WardedError):
-            assert exc.value.data == {"query_id": "qid"}
+class ExplodingExecutor:
+    """Fault injection: a driver failure with a secret in its message."""
+
+    def execute(self, plan: Plan, ctx: CallContext) -> RawResult:
+        raise RuntimeError("password=secret in a driver message")
 
 
-def test_mcp_streamable_http_reads_the_bearer_token_per_request() -> None:
-    app = ScriptedWarded()
-    server = build_mcp_server(app)  # type: ignore[arg-type]
+def test_mcp_internal_errors_use_the_protocol_error_channel(
+    make_demo_app: MakeDemoApp, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, sink = make_demo_app(components={"executor": ExplodingExecutor()})
+    with pytest.raises(MCPError) as exc:
+        call_mcp(app, "query_sql", {"sql": "SELECT id FROM orders", "source": "shop"})
+    assert exc.value.code == -32603 and "secret" not in exc.value.message
+    assert exc.value.data == {"query_id": sink.events[-1].query_id}
+
+    def crash(*args: object) -> None:  # a fault outside the service's call frame
+        raise RuntimeError("secret")
+
+    monkeypatch.setattr(app, "call", crash)
+    with pytest.raises(MCPError) as outside:
+        call_mcp(app, "whoami", {})
+    assert outside.value.code == -32603 and "secret" not in outside.value.message
+
+
+def test_mcp_streamable_http_reads_the_bearer_token_per_request(demo_app: DemoApp) -> None:
+    app, sink = demo_app
+    server = build_mcp_server(app)
     http = server.streamable_http_app(
         streamable_http_path="/mcp", json_response=True, stateless_http=True
     )
     headers = {
-        "Authorization": "Bearer tok-1",
+        **bearer("mo"),
         "Accept": "application/json, text/event-stream",
         "MCP-Protocol-Version": "2025-11-25",
     }
@@ -169,11 +156,13 @@ def test_mcp_streamable_http_reads_the_bearer_token_per_request() -> None:
     with TestClient(http, base_url="http://127.0.0.1:8790") as client:
         assert client.get("/healthz").status_code == 200
         response = client.post("/mcp", json=call, headers=headers)
+        anonymous = client.post("/mcp", json=call, headers={**headers, "Authorization": ""})
     assert response.status_code == 200
-    assert response.json()["result"]["structuredContent"]["subject"] == "ana"
-    ((_, credentials, _),) = app.calls
-    assert credentials.bearer_token == "tok-1" and credentials.local_subject is None
-    assert "authorization" not in credentials.headers
+    assert response.json()["result"]["structuredContent"]["subject"] == "mo"
+    assert anonymous.json()["result"]["structuredContent"]["code"] == "UNAUTHENTICATED"
+    ok = sink.events[0]
+    assert ok.surface is Surface.MCP and ok.principal is not None
+    assert ok.principal.auth_method is AuthMethod.STATIC_TOKEN
 
 
 def test_mcp_http_identity_comes_from_headers() -> None:
@@ -190,75 +179,94 @@ def test_mcp_http_identity_comes_from_headers() -> None:
 # ---------------------------------------------------------------- REST
 
 
-@pytest.fixture
-def rest() -> Iterator[tuple[ScriptedWarded, TestClient]]:
-    app = ScriptedWarded()
-    with TestClient(create_app(app)) as client:  # type: ignore[arg-type]
-        yield app, client
+def test_rest_routes_pass_arguments_and_bearer(demo_app: DemoApp) -> None:
+    app, sink = demo_app
+    client = TestClient(create_app(app))
+    response = client.get("/v1/whoami", params={"role": "analyst"}, headers=bearer("ada"))
+    assert response.status_code == 200
+    assert (response.json()["subject"], response.json()["active_role"]) == ("ada", "analyst")
+    event = sink.events[-1]
+    assert event.surface is Surface.REST and event.principal is not None
+    assert event.principal.auth_method is AuthMethod.STATIC_TOKEN
 
+    rows = client.post(
+        "/v1/query/sql",
+        json={"sql": "SELECT email FROM customers ORDER BY id", "source": "shop", "page_size": 2},
+        headers=bearer("ana"),
+    )
+    assert rows.status_code == 200 and rows.json()["rows"] == [["***"], ["***"]]
+    assert rows.json()["page"]["next_cursor"]
 
-AUTH = {"Authorization": "Bearer tok-ana"}
-
-
-def test_rest_routes_pass_arguments_and_bearer(rest: tuple[ScriptedWarded, TestClient]) -> None:
-    app, client = rest
-    response = client.get("/v1/whoami", params={"role": "analyst"}, headers=AUTH)
-    assert response.status_code == 200 and response.json()["subject"] == "ana"
-    tool, credentials, arguments = app.calls[-1]
-    assert (tool, arguments) == ("whoami", {"role": "analyst"})
-    assert credentials.bearer_token == "tok-ana" and credentials.surface is Surface.REST
-    assert "authorization" not in credentials.headers
-
-    app.outcome = ROWS
-    response = client.post("/v1/query/sql", json={"sql": "SELECT 1", "page_size": 2}, headers=AUTH)
-    assert response.status_code == 200 and response.json()["rows"] == [["***"], ["***"]]
-    assert app.calls[-1][0] == "query_sql" and app.calls[-1][2] == {
-        "sql": "SELECT 1",
-        "page_size": 2,
-    }
-
-    client.get(
+    found = client.get(
         "/v1/search",
-        params=[("query", "rev"), ("kinds", "metric"), ("kinds", "field")],
-        headers=AUTH,
+        params=[("query", "revenue"), ("kinds", "metric"), ("kinds", "field")],
+        headers=bearer("mo"),
     )
-    assert app.calls[-1][2] == {"query": "rev", "kinds": ["metric", "field"]}
-    client.get(
-        "/v1/relations/shop.default.main.orders", params={"detail": "detailed"}, headers=AUTH
+    assert found.status_code == 200
+    assert {h["kind"] for h in found.json()["hits"]} <= {"metric", "field"}
+    described = client.get(
+        "/v1/relations/shop.default.main.orders",
+        params={"detail": "detailed"},
+        headers=bearer("ana"),
     )
-    assert app.calls[-1][:3:2] == (
-        "describe_relation",
-        {"detail": "detailed", "name": "shop.default.main.orders"},
-    )
+    assert described.json()["address"] == "shop.default.main.orders"
 
 
-def test_rest_maps_errors_to_status_codes(rest: tuple[ScriptedWarded, TestClient]) -> None:
-    app, client = rest
-    app.outcome = with_query_id(WardedError(ErrorCode.COLUMN_DENIED))
+def test_rest_maps_errors_to_status_codes(
+    demo_app: DemoApp, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, sink = demo_app
+    client = TestClient(create_app(app))
     denied = client.post(
-        "/v1/query/sql", json={"sql": "SELECT unit_cost FROM products"}, headers=AUTH
+        "/v1/query/sql",
+        json={"sql": "SELECT unit_cost FROM products", "source": "shop"},
+        headers=bearer("ana"),
     )
     assert denied.status_code == 403 and denied.json()["code"] == "COLUMN_DENIED"
-    assert denied.json()["query_id"] == "qid"
-    app.outcome = WardedError(ErrorCode.BUSY, retry_after_s=2.5)
-    busy = client.get("/v1/whoami", headers=AUTH)
-    assert busy.status_code == 429 and busy.headers["Retry-After"] == "3"
-    app.outcome = RuntimeError("password=hunter2")
-    boom = client.get("/v1/whoami", headers=AUTH)
-    assert boom.status_code == 500 and boom.json()["code"] == "INTERNAL_ERROR"
-    assert "hunter2" not in boom.text
-    bad = client.post("/v1/query/sql", json=["not", "an", "object"], headers=AUTH)
+    assert denied.json()["query_id"] == sink.events[-1].query_id
+    privilege = client.get("/v1/audit/grants", headers=bearer("ana"))
+    assert privilege.status_code == 403 and privilege.json()["code"] == "PRIVILEGE_DENIED"
+    bad = client.post("/v1/query/sql", json=["not", "an", "object"], headers=bearer("ana"))
     assert bad.status_code == 400 and bad.json()["code"] == "INVALID_REQUEST"
     nobody = client.post("/v1/query/sql", json={"sql": "SELECT 1"})
     assert nobody.status_code == 401 and nobody.headers["WWW-Authenticate"] == "Bearer"
+    wrong = client.get("/v1/whoami", headers={"Authorization": "Bearer not-a-demo-token"})
+    assert wrong.status_code == 401
+
+    def busy(*args: object) -> None:  # fault injection: a full concurrency budget
+        raise WardedError(ErrorCode.BUSY, retry_after_s=2.5)
+
+    monkeypatch.setattr(app, "call", busy)
+    full = client.get("/v1/whoami", headers=bearer("ana"))
+    assert full.status_code == 429 and full.headers["Retry-After"] == "3"
+
+    def crash(*args: object) -> None:
+        raise RuntimeError("password=hunter2")
+
+    monkeypatch.setattr(app, "call", crash)
+    boom = client.get("/v1/whoami", headers=bearer("ana"))
+    assert boom.status_code == 500 and boom.json()["code"] == "INTERNAL_ERROR"
+    assert "hunter2" not in boom.text
 
 
-def test_rest_health_proxy_identity_and_openapi(rest: tuple[ScriptedWarded, TestClient]) -> None:
-    app, client = rest
-    assert client.get("/readyz").json()["sources"] == {"shop": "ok"}
-    client.get("/v1/whoami", headers={"X-Warded-Proxy-Secret": "s", "X-Forwarded-User": "ana"})
-    credentials = app.calls[-1][1]
-    assert credentials.bearer_token is None and credentials.headers["x-forwarded-user"] == "ana"
+def test_rest_health_proxy_identity_and_openapi(make_demo_app: MakeDemoApp) -> None:
+    proxy = TrustedHeaderConfig(
+        enabled=True, subject_header="X-Forwarded-User", shared_secret_env="WARDED_PROXY_SECRET"
+    )
+    app, sink = make_demo_app(
+        environ={"WARDED_PROXY_SECRET": "s3cret"}, identity={"trusted_header": proxy}
+    )
+    client = TestClient(create_app(app))
+    assert client.get("/readyz").json()["sources"] == {"marketing": "ok", "shop": "ok"}
+    me = client.get(
+        "/v1/whoami", headers={"X-Warded-Proxy-Secret": "s3cret", "X-Forwarded-User": "mo"}
+    )
+    assert me.status_code == 200 and me.json()["subject"] == "mo"
+    assert me.json()["auth_method"] == AuthMethod.TRUSTED_HEADER
+    forged = client.get(
+        "/v1/whoami", headers={"X-Warded-Proxy-Secret": "guess", "X-Forwarded-User": "ada"}
+    )
+    assert forged.status_code == 401 and sink.events[-1].principal is None
     spec = client.get("/openapi.json").json()
     operations = {op["operationId"] for path in spec["paths"].values() for op in path.values()}
     assert operations == set(TOOL_MODELS)
@@ -266,114 +274,109 @@ def test_rest_health_proxy_identity_and_openapi(rest: tuple[ScriptedWarded, Test
     assert "sql" in body["schema"]["properties"]
 
 
-def test_rest_prefix_is_configurable() -> None:
-    client = TestClient(create_app(ScriptedWarded(), prefix="api/"))  # type: ignore[arg-type]
-    assert client.get("/api/whoami", headers=AUTH).status_code == 200
+def test_rest_prefix_is_configurable(demo_app: DemoApp) -> None:
+    client = TestClient(create_app(demo_app[0], prefix="api/"))
+    assert client.get("/api/whoami", headers=bearer("ana")).status_code == 200
+    assert client.get("/v1/whoami", headers=bearer("ana")).status_code == 404
 
 
 # ---------------------------------------------------------------- CLI
 
 
 @pytest.fixture
-def scripted_cli(monkeypatch: pytest.MonkeyPatch) -> ScriptedWarded:
-    app = ScriptedWarded()
-    monkeypatch.setattr(cli.Warded, "from_project", classmethod(lambda cls, path: app))
+def run_cli(monkeypatch: pytest.MonkeyPatch, demo_data: Path) -> Any:
     monkeypatch.delenv("WARDED_TOKEN", raising=False)
     monkeypatch.delenv("WARDED_AS", raising=False)
-    return app
+
+    def run(*args: str, config: str = DEMO_CONFIG) -> Any:
+        return CliRunner().invoke(cli.app, ["-c", config, *args])
+
+    return run
 
 
-def run_cli(*args: str) -> Any:
-    return CliRunner().invoke(cli.app, ["-c", "demo/warded.yaml", *args])
-
-
-def test_cli_calls_the_service_with_local_identity_and_role(scripted_cli: ScriptedWarded) -> None:
-    result = run_cli("--as", "ana", "--role", "analyst", "-o", "json", "whoami")
+def test_cli_calls_the_service_with_local_identity_and_role(run_cli: Any) -> None:
+    result = run_cli("--as", "ada", "--role", "analyst", "-o", "json", "whoami")
     assert result.exit_code == 0, result.output
-    assert json.loads(result.stdout)["subject"] == "ana"
-    ((tool, credentials, arguments),) = scripted_cli.calls
-    assert (tool, arguments) == ("whoami", {"role": "analyst"})
-    assert credentials.surface is Surface.CLI and credentials.local_subject == "ana"
-    assert scripted_cli.closed
+    me = json.loads(result.stdout)
+    assert (me["subject"], me["active_role"], me["auth_method"]) == ("ada", "analyst", "local")
 
 
 def test_cli_uses_a_bearer_token_from_the_environment(
-    scripted_cli: ScriptedWarded, monkeypatch: pytest.MonkeyPatch
+    run_cli: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("WARDED_TOKEN", "tok-env")
-    assert run_cli("whoami").exit_code == 0
-    assert scripted_cli.calls[-1][1].bearer_token == "tok-env"
+    monkeypatch.setenv("WARDED_TOKEN", DEMO_TOKENS["mo"])
+    result = run_cli("-o", "json", "whoami")
+    assert result.exit_code == 0, result.output
+    me = json.loads(result.stdout)
+    assert (me["subject"], me["auth_method"]) == ("mo", "static_token")
 
 
-def test_cli_semantic_builds_the_request(scripted_cli: ScriptedWarded) -> None:
-    scripted_cli.outcome = ROWS
+def test_cli_semantic_builds_the_request(run_cli: Any) -> None:
     result = run_cli(
-        "--as", "mo", "semantic", "-m", "revenue", "-d", "orders.order_date", "--grain", "month",
-        "-f", "customers.region = EMEA", "-f", "orders.id in 1, 2", "-f", "orders.note is_null",
+        "--as", "mo", "-o", "json", "semantic", "-m", "revenue", "-d", "orders.order_date",
+        "--grain", "month", "-f", "orders.status in completed, shipped",
         "--order", "revenue:desc", "--limit", "5",
     )  # fmt: skip
     assert result.exit_code == 0, result.output
-    arguments = scripted_cli.calls[-1][2]
-    assert arguments == {
-        "metrics": ["revenue"],
-        "dimensions": ["orders.order_date"],
-        "filters": [
-            {"field": "customers.region", "op": "=", "value": "EMEA"},
-            {"field": "orders.id", "op": "in", "value": [1, 2]},
-            {"field": "orders.note", "op": "is_null"},
-        ],
-        "time_grain": "month",
-        "order_by": [{"field": "revenue", "direction": "desc"}],
-        "limit": 5,
-    }
-    assert "masked: email" in result.stdout and "--cursor c2" in result.stdout
+    out = json.loads(result.stdout)
+    assert [c["name"] for c in out["columns"]] == ["orders.order_date__month", "revenue"]
+    revenue = [row[1] for row in out["rows"]]
+    assert len(revenue) == 5 and revenue == sorted(revenue, reverse=True)
+    assert out["annotations"]["filtered"]  # marketing sees EMEA revenue only
 
 
-def test_cli_sql_csv_and_explain(scripted_cli: ScriptedWarded) -> None:
-    scripted_cli.outcome = ROWS
-    result = run_cli(
-        "--as", "ana", "-o", "csv", "sql", "SELECT email FROM customers", "--source", "shop"
+def test_cli_sql_table_csv_and_explain(run_cli: Any) -> None:
+    table = run_cli(
+        "--as", "ana", "sql", "SELECT email FROM customers ORDER BY id", "--source", "shop",
+        "--page-size", "2",
+    )  # fmt: skip
+    assert table.exit_code == 0, table.output
+    assert "masked: email" in table.stdout and "--cursor " in table.stdout
+    csv = run_cli(
+        "--as", "ana", "-o", "csv", "sql", "SELECT email FROM customers ORDER BY id LIMIT 2",
+        "--source", "shop",
+    )  # fmt: skip
+    assert csv.exit_code == 0 and csv.stdout.splitlines() == ["email", "***", "***"]
+    explained = run_cli("--as", "ana", "-o", "json", "explain", "semantic", "-m", "revenue")
+    assert explained.exit_code == 0, explained.output
+    assert json.loads(explained.stdout)["mode"] == "semantic"
+    grants = run_cli(
+        "--as", "ada", "-o", "json", "grants", "shop.default.main.orders", "--principal", "ana"
     )
-    assert result.exit_code == 0 and result.stdout.splitlines() == ["email", "***", "***"]
-    assert scripted_cli.calls[-1][2] == {"sql": "SELECT email FROM customers", "source": "shop"}
-    run_cli("--as", "ana", "explain", "semantic", "-m", "revenue")
-    assert scripted_cli.calls[-1][:3:2] == (
-        "explain_query",
-        {"semantic": {"metrics": ["revenue"], "dimensions": []}},
-    )
-    run_cli("--as", "ada", "grants", "orders", "--principal", "ana")
-    assert scripted_cli.calls[-1][2] == {"object": "orders", "principal": "ana"}
+    assert grants.exit_code == 0, grants.output
+    assert json.loads(grants.stdout)["subject"] == "ana"
 
 
 @pytest.mark.parametrize(
     ("code", "exit_code"),
     [
         (ErrorCode.COLUMN_DENIED, 1),
+        (ErrorCode.PRIVILEGE_DENIED, 1),
         (ErrorCode.CONFIG_INVALID, 3),
         (ErrorCode.TIMEOUT, 4),
         (ErrorCode.SOURCE_UNAVAILABLE, 4),
         (ErrorCode.INTERNAL_ERROR, 70),
     ],
 )
-def test_cli_exit_codes(scripted_cli: ScriptedWarded, code: ErrorCode, exit_code: int) -> None:
-    scripted_cli.outcome = with_query_id(WardedError(code, hint="try this"))
-    result = run_cli("--as", "ana", "whoami")
-    assert result.exit_code == exit_code
-    assert f"error {code}" in result.output and "hint: try this" in result.output
+def test_cli_exit_codes(code: ErrorCode, exit_code: int) -> None:
+    assert cli.exit_code_for(WardedError(code)) == exit_code
 
 
-def test_cli_config_errors_exit_3(monkeypatch: pytest.MonkeyPatch) -> None:
-    def broken(cls: object, path: object) -> object:
-        raise WardedError(ErrorCode.CONFIG_INVALID, "policies.yaml: bad")
+def test_cli_reports_caller_errors_with_hint_and_query_id(run_cli: Any) -> None:
+    result = run_cli("--as", "ana", "sql", "SELECT unit_cost FROM products", "--source", "shop")
+    assert result.exit_code == 1
+    assert "error COLUMN_DENIED (COLUMN_DENIED)" in result.output
+    assert "hint: " in result.output and "query_id: " in result.output
 
-    monkeypatch.setattr(cli.Warded, "from_project", classmethod(broken))
-    assert run_cli("--as", "ana", "whoami").exit_code == 3
+
+def test_cli_config_errors_exit_3(run_cli: Any, tmp_path: Path) -> None:
+    broken = tmp_path / "warded.yaml"
+    broken.write_text("version: 1\nname: broken\nsources: missing.yaml\n", encoding="utf-8")
+    assert run_cli("--as", "ana", "whoami", config=str(broken)).exit_code == 3
 
 
-def test_cli_check_and_serve_guards(scripted_cli: ScriptedWarded) -> None:
-    offline = CliRunner().invoke(
-        cli.app, ["-c", str(DEMO_DIR / "warded.yaml"), "check", "--offline"]
-    )
+def test_cli_check_and_serve_guards(run_cli: Any) -> None:
+    offline = run_cli("check", "--offline")
     assert offline.exit_code == 0 and "config ok: demo" in offline.output
     online = run_cli("check")
     assert online.exit_code == 0 and "source shop: ok" in online.output

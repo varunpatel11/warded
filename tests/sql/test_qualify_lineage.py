@@ -39,6 +39,20 @@ def test_star_expands_to_visible_columns_only() -> None:
     assert q.named_selects == ["id", "sku", "name", "category"]
 
 
+def test_ambiguous_unqualified_column_names_its_candidates() -> None:
+    with pytest.raises(WardedError) as exc:
+        _q('SELECT name FROM __warded_s1 AS "p" JOIN __warded_s3 AS "c" ON p.id = c.id')
+    assert exc.value.code is ErrorCode.AMBIGUOUS_COLUMN
+    assert exc.value.family.value == "COLUMN_DENIED"
+    assert exc.value.candidates == ["c.name", "p.name"]
+    # one exposing source is not an ambiguity
+    assert _q('SELECT email FROM __warded_s1 AS "p" JOIN __warded_s3 AS "c" ON p.id = c.id')
+    # a denied name is refused as denied, never offered as a candidate
+    assert _code("SELECT unit_cost FROM __warded_s1 AS p, __warded_s3 AS c") is (
+        ErrorCode.COLUMN_DENIED
+    )
+
+
 def test_star_exclude_and_table_star() -> None:
     q = _q('SELECT p.* EXCLUDE (sku) FROM __warded_s1 AS "p"', "duckdb")
     assert q.named_selects == ["id", "name", "category"]

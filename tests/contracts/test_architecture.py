@@ -52,6 +52,7 @@ def test_surfaces_stay_thin() -> None:
         "warded.config",
         "warded.evals",
         "warded.semantic.ossie",
+        "warded.surfaces",  # the CLI starts the MCP and REST surfaces (docs/DECISIONS.md)
     )
     for path in _modules("surfaces"):
         internal = {i for i in _imports(path) if i.startswith("warded.")}

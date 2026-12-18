@@ -57,7 +57,11 @@ class Annotations(BaseModel):
     truncated: bool = Field(
         default=False, description="The result hit max_rows; rows beyond it were not returned."
     )
-    truncated_reason: Literal["max_rows", "max_page_bytes"] | None = None
+    truncated_reason: Literal["max_rows"] | None = Field(
+        default=None,
+        description="Why rows were dropped. A page shortened to fit max_page_bytes is not"
+        " truncated: it keeps has_more and a cursor, and a warning says so.",
+    )
     max_rows: int | None = None
     filtered: bool = Field(default=False, description="A row rule restricted the rows you can see.")
     row_rules_applied: list[str] = Field(

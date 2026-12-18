@@ -54,7 +54,7 @@ from starlette.responses import JSONResponse, Response
 from warded.context import Credentials
 from warded.contracts import TOOL_MODELS
 from warded.errors import ErrorCode, WardedError
-from warded.service import Warded, error_detail
+from warded.service import Warded
 from warded.types import Surface
 
 __all__ = ["TOOL_ANNOTATIONS", "build_mcp_server", "run_http", "run_stdio"]
@@ -110,7 +110,7 @@ def _tool_result(model: BaseModel) -> CallToolResult:
 
 
 def _error_result(error: WardedError) -> CallToolResult:
-    detail = error_detail(error)
+    detail = error.to_detail()
     text = f"{detail.code}: {detail.message}"
     if detail.hint:
         text += f" Hint: {detail.hint}"
@@ -137,7 +137,7 @@ def _make_tool(app: Warded, name: str, local_subject: str | None) -> Tool:
             result = await anyio.to_thread.run_sync(partial(app.call, name, credentials, arguments))
         except WardedError as exc:
             if exc.code is ErrorCode.INTERNAL_ERROR:
-                raise _internal(error_detail(exc).query_id) from None
+                raise _internal(exc.query_id) from None
             return _error_result(exc)
         except Exception:
             logger.exception("tool %s failed outside the service frame", name)

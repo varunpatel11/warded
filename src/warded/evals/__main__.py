@@ -3,8 +3,9 @@
     uv run python -m warded.evals semantic   --project demo
     uv run python -m warded.evals governance --project demo --report reports/governance.md
 
-Exit code 0 when the suite meets its gate (semantic: no failure; governance: no leak and
-no over-block), 1 otherwise. ``warded eval semantic|governance`` (WP-6 CLI) calls the
+Exit code 0 when the suite meets its gate (no failed case: for the attack corpus that
+means no leak, no over-block and no wrong family; safe deviations are listed), 1
+otherwise. ``warded eval semantic|governance`` (WP-6 CLI) calls the
 same runners.
 """
 
@@ -42,7 +43,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             with tempfile.TemporaryDirectory(prefix="warded-eval-") as work:
                 report = run_attack_corpus(app, args.corpus, work_dir=Path(work))
-            ok = report.leaks == 0 and report.over_blocks == 0
+            ok = report.failed == 0
     finally:
         app.close()
 

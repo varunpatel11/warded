@@ -601,7 +601,8 @@ def test_audit_grants(demo_config: LoadedConfig, make_ctx: Ctx) -> None:
     engine = _engine(demo_config)
     with pytest.raises(WardedError) as exc:
         engine.audit_grants(make_ctx("ana"), AuditGrantsRequest())
-    assert _code(exc) is ErrorCode.RELATION_DENIED
+    assert _code(exc) is ErrorCode.PRIVILEGE_DENIED
+    assert exc.value.details["privilege"] == "audit"
     report = engine.audit_grants(make_ctx("ada"), AuditGrantsRequest())
     by_key = {(e.role, e.path): e for e in report.entries}
     assert by_key[("analyst", str(PRODUCTS))].columns_excluded == ["unit_cost"]

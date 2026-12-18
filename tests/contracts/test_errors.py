@@ -20,6 +20,8 @@ STABLE_CODES = {
     "FANOUT_RISK",
     "FRAGMENT_TOO_LARGE", "RESULT_TOO_LARGE", "TIMEOUT", "SOURCE_UNAVAILABLE", "SOURCE_ERROR",
     "CONFIG_INVALID", "INTERNAL_ERROR",
+    # added at integration (docs/DECISIONS.md)
+    "AMBIGUOUS_COLUMN", "PRIVILEGE_DENIED",
 }  # fmt: skip
 
 CORPUS_FAMILIES = {
@@ -64,3 +66,17 @@ def test_error_detail_round_trip() -> None:
     assert detail.stage is Stage.RESOLVE
     assert detail.hint
     assert type(detail).model_validate_json(detail.model_dump_json()) == detail
+
+
+def test_query_id_travels_with_the_error() -> None:
+    err = WardedError(ErrorCode.COLUMN_DENIED)
+    assert err.query_id is None and err.to_detail().query_id is None
+    err.query_id = "q2"  # set by the service on every error a call ends with
+    assert err.to_detail().query_id == "q2"
+    assert err.to_detail(query_id="q3").query_id == "q3"
+
+
+def test_integration_codes_have_their_families() -> None:
+    assert ERROR_SPECS[ErrorCode.AMBIGUOUS_COLUMN].family is ErrorFamily.COLUMN_DENIED
+    assert ERROR_SPECS[ErrorCode.PRIVILEGE_DENIED].family is ErrorFamily.AUTH
+    assert ERROR_SPECS[ErrorCode.PRIVILEGE_DENIED].stage is Stage.AUTHORIZE

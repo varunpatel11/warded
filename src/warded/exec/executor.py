@@ -6,7 +6,8 @@
 - Cross-source: run fragments in parallel (bounded thread pool), each with
   ``max_rows=row_cap`` (overflow -> FRAGMENT_TOO_LARGE naming the fragment and its
   source), load them into a fresh ``FederationEngine``, run ``remainder_sql``.
-- Timeouts: each fragment gets ``min(statement timeout, ctx.remaining_s())``.
+- Timeouts: each statement gets ``min(statement timeout, plan.page.statement_timeout_s,
+  ctx.remaining_s())``; the page's value is the caller's role limit, when narrower.
 - Cache (optional): key ``sha256(source | fragment sql | config version)``; only
   fragment results are cached; identity and authorization are never cached. Different
   roles produce different governed SQL, hence different keys.
@@ -31,7 +32,7 @@ from warded.context import CallContext
 from warded.errors import ErrorCode, WardedError
 from warded.exec.federation import FederationEngine
 from warded.interfaces import Connector, ResultCache
-from warded.ir import FetchResult, Fragment, FragmentStats, Plan, RawColumn, RawResult
+from warded.ir import FetchResult, Fragment, FragmentStats, PageSpec, Plan, RawColumn, RawResult
 from warded.plan.paging import page_flags, page_take
 from warded.types import DataType
 
@@ -97,7 +98,7 @@ class ExecutorImpl:
     # ------------------------------------------------------------------ single source
 
     def _execute_single(self, plan: Plan, fragment: Fragment, ctx: CallContext) -> RawResult:
-        outcome = self._fetch(fragment, ctx, max_rows=fragment.row_cap)
+        outcome = self._fetch(fragment, ctx, max_rows=fragment.row_cap, page=plan.page)
         result = outcome.result
         has_more, truncated = page_flags(
             plan.page, returned=len(result.rows), overflow=result.overflow
@@ -115,7 +116,7 @@ class ExecutorImpl:
     # ------------------------------------------------------------------ cross source
 
     def _execute_federated(self, plan: Plan, remainder_sql: str, ctx: CallContext) -> RawResult:
-        outcomes = self._fetch_all(plan.fragments, ctx)
+        outcomes = self._fetch_all(plan.fragments, ctx, plan.page)
         for outcome in outcomes:
             if outcome.result.overflow:
                 frag = outcome.fragment
@@ -135,7 +136,9 @@ class ExecutorImpl:
             for outcome in outcomes:
                 frag = outcome.fragment
                 engine.load(frag.fragment_id, _typed_columns(plan, outcome), outcome.result.rows)
-            result = engine.run(remainder_sql, max_rows=take, timeout_s=self._timeout(ctx))
+            result = engine.run(
+                remainder_sql, max_rows=take, timeout_s=self._timeout(ctx, plan.page)
+            )
         has_more, truncated = page_flags(
             plan.page, returned=len(result.rows), overflow=result.overflow
         )
@@ -150,14 +153,16 @@ class ExecutorImpl:
             stats=tuple(o.stats() for o in outcomes),
         )
 
-    def _fetch_all(self, fragments: Sequence[Fragment], ctx: CallContext) -> list[_Outcome]:
+    def _fetch_all(
+        self, fragments: Sequence[Fragment], ctx: CallContext, page: PageSpec
+    ) -> list[_Outcome]:
         if len(fragments) <= 1:
-            return [self._fetch(f, ctx, max_rows=f.row_cap) for f in fragments]
+            return [self._fetch(f, ctx, max_rows=f.row_cap, page=page) for f in fragments]
         workers = min(len(fragments), _MAX_PARALLEL_FRAGMENTS, self._limits.max_concurrent_queries)
         pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="warded-fragment")
         try:
             futures: list[Future[_Outcome]] = [
-                pool.submit(self._fetch, f, ctx, max_rows=f.row_cap) for f in fragments
+                pool.submit(self._fetch, f, ctx, max_rows=f.row_cap, page=page) for f in fragments
             ]
             done, _ = wait(futures, timeout=ctx.remaining_s() + 1.0, return_when=FIRST_EXCEPTION)
             for future in futures:  # first failure in plan order wins
@@ -178,7 +183,9 @@ class ExecutorImpl:
         )
         return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
-    def _fetch(self, fragment: Fragment, ctx: CallContext, *, max_rows: int) -> _Outcome:
+    def _fetch(
+        self, fragment: Fragment, ctx: CallContext, *, max_rows: int, page: PageSpec
+    ) -> _Outcome:
         key = self._cache_key(fragment, max_rows) if self._cache is not None else None
         if self._cache is not None and key is not None:
             hit = self._cache.get(key)
@@ -193,7 +200,7 @@ class ExecutorImpl:
             )
         attempt = 0
         while True:
-            timeout = self._timeout(ctx)
+            timeout = self._timeout(ctx, page)
             try:
                 result = connector.execute(fragment.sql, max_rows=max_rows, timeout_s=timeout)
                 break
@@ -209,11 +216,14 @@ class ExecutorImpl:
             self._cache.put(key, result)
         return _Outcome(fragment, result, cached=False, age=None)
 
-    def _timeout(self, ctx: CallContext) -> float:
+    def _timeout(self, ctx: CallContext, page: PageSpec) -> float:
         remaining = ctx.remaining_s()
         if remaining <= 0:
             raise WardedError(ErrorCode.TIMEOUT, "The request deadline passed.")
-        return min(self._limits.statement_timeout_s, remaining)
+        limit = self._limits.statement_timeout_s
+        if page.statement_timeout_s is not None:
+            limit = min(limit, page.statement_timeout_s)
+        return min(limit, remaining)
 
 
 def _typed_columns(plan: Plan, outcome: _Outcome) -> list[tuple[RawColumn, DataType]]:

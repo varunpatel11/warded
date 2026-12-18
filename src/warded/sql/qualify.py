@@ -16,8 +16,9 @@ qualification runs three passes:
 2. **Qualify** with ``sqlglot.optimizer.qualify`` (stars expanded over the governed
    schema only).
 3. **Validate** every column of the result: unqualified columns must be select-alias
-   references outside the projection; qualified columns must exist on their source
-   (governed scan, CTE or derived table).
+   references outside the projection (an unqualified name that two FROM items expose is
+   AMBIGUOUS_COLUMN, with ``alias.column`` candidates built from visible columns only);
+   qualified columns must exist on their source (governed scan, CTE or derived table).
 
 Identifiers follow the dialect's normalization (``"EMAIL"`` is ``email`` in SQLite and
 DuckDB; quoted case is kept in Postgres).
@@ -374,6 +375,31 @@ def _precheck_joins(select: exp.Select, scope: Scope, ctx: _Context) -> None:
                 raise ctx.error(sorted(clash)[0], None)
 
 
+def _owners(scope: Scope, name: str, ctx: _Context) -> list[str]:
+    """Aliases of the FROM items of ``scope`` that expose ``name`` to the role. Only
+    visible columns count, so an ambiguity never reveals a denied or hidden column."""
+    owners: list[str] = []
+    for alias, (_, source) in scope.selected_sources.items():
+        if _is_scan(source):
+            assert isinstance(source, exp.Table)
+            names: frozenset[str] = frozenset(ctx.visible.get(source.name, ()))
+        else:
+            names = _source_names(source, ctx) or frozenset()
+        if name in names:
+            owners.append(alias)
+    return sorted(owners)
+
+
+def _ambiguous(name: str, owners: Sequence[str], node: exp.Expr) -> WardedError:
+    return WardedError(
+        ErrorCode.AMBIGUOUS_COLUMN,
+        f"Column '{name}' is ambiguous: {', '.join(owners)} all have it.",
+        candidates=[f"{owner}.{name}" for owner in owners],
+        position=_position(node),
+        details={"column": name},
+    )
+
+
 def _validate(qualified: exp.Expr, ctx: _Context) -> None:
     for scope in traverse_scope(qualified):
         select = scope.expression
@@ -385,6 +411,9 @@ def _validate(qualified: exp.Expr, ctx: _Context) -> None:
             if not column.table:
                 if name in aliases and not _in_projection(column, select):
                     continue
+                owners = _owners(scope, name, ctx)
+                if len(owners) > 1:
+                    raise _ambiguous(name, owners, column)
                 raise ctx.error(name, column)
             source = _source_for(scope, column.table)
             if source is None:

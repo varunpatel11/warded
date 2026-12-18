@@ -131,8 +131,9 @@ def test_explaining_someone_else_needs_explain_any(
     demo_config: LoadedConfig, make_ctx: Ctx
 ) -> None:
     engine = _engine(demo_config)
-    with pytest.raises(WardedError):
+    with pytest.raises(WardedError) as exc:
         engine.explain_grants(make_ctx("ana"), ExplainGrantsRequest(principal="mo"))
+    assert exc.value.code.value == "PRIVILEGE_DENIED"
     assert (
         engine.explain_grants(make_ctx("ada"), ExplainGrantsRequest(principal="mo")).subject == "mo"
     )

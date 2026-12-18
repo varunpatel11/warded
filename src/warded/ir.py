@@ -119,15 +119,34 @@ def iter_scan_refs(ast: exp.Expr) -> Iterator[tuple[str, exp.Table]]:
             yield name[len(SCAN_TABLE_PREFIX) :], table
 
 
+_SCAN_REF_ARGS: Final = frozenset({"this", "alias"})
+
+
 def inline_scans(ast: exp.Expr, scans: Mapping[str, GovernedScan]) -> exp.Expr:
     """Return a copy of ``ast`` with every scan reference replaced by its governed scan,
     as ``(<governed select>) AS <alias>``. Raises INTERNAL_ERROR for a scan reference
-    with no governed scan: an ungoverned read is never possible."""
+    with no governed scan: an ungoverned read is never possible. Also raises
+    INTERNAL_ERROR for a scan reference carrying table-level clauses (column alias
+    lists, PIVOT, TABLESAMPLE, joins, hints) instead of dropping them silently; the
+    binder refuses those constructs with UNSUPPORTED_SQL before this point."""
     tree = ast.copy()
     for scan_id, table in list(iter_scan_refs(tree)):
         governed = scans.get(scan_id)
         if governed is None:
             raise WardedError(ErrorCode.INTERNAL_ERROR, f"scan {scan_id} has no governed select")
+        extra = sorted(
+            key
+            for key, value in table.args.items()
+            if key not in _SCAN_REF_ARGS and value not in (None, [], False)
+        )
+        alias_node = table.args.get("alias")
+        if isinstance(alias_node, exp.TableAlias) and alias_node.columns:
+            extra.append("alias columns")
+        if extra:
+            raise WardedError(
+                ErrorCode.INTERNAL_ERROR,
+                f"scan {scan_id} carries table clauses inlining would drop: {', '.join(extra)}",
+            )
         alias = table.alias or scan_table_name(scan_id)
         table.replace(governed.select.copy().subquery(alias=exp.to_identifier(alias, quoted=True)))
     return tree
@@ -323,10 +342,13 @@ def verify_seal(governed: GovernedQuery) -> None:
 
 @dataclass(frozen=True, slots=True)
 class PageSpec:
+    """Per-call paging and execution limits (the service narrows them by role)."""
+
     offset: int
     page_size: int
     max_rows: int  # no row past this position is ever returned
     user_limit: int | None = None
+    statement_timeout_s: float | None = None  # per-call cap; None: the server default
 
 
 @dataclass(frozen=True, slots=True)

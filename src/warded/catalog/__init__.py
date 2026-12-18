@@ -275,6 +275,7 @@ def build_physical(config: LoadedConfig, connectors: Mapping[str, Connector]) ->
                 (snapshot.native_catalog,) if snapshot and snapshot.native_catalog else ()
             ),
             default_schema=snapshot.default_schema if snapshot else None,
+            truncated=bool(snapshot and snapshot.truncated),
         )
     _check_names(sources, relations.values())
     return PhysicalCatalog(sources=sources, relations=relations, snapshots=snapshots)

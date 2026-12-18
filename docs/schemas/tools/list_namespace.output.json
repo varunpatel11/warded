@@ -67,6 +67,12 @@
           ],
           "default": null,
           "description": "Set for sources."
+        },
+        "truncated": {
+          "default": false,
+          "description": "Set for sources: the source has more relations than expose.max_relations, so its listing is incomplete.",
+          "title": "Truncated",
+          "type": "boolean"
         }
       },
       "required": [

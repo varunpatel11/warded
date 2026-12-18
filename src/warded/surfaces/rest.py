@@ -43,7 +43,7 @@ from pydantic import BaseModel
 from warded.context import Credentials
 from warded.contracts import TOOL_MODELS
 from warded.errors import ErrorCode, ErrorDetail, WardedError
-from warded.service import Warded, error_detail
+from warded.service import Warded
 from warded.types import Surface
 
 __all__ = ["create_app"]
@@ -73,7 +73,7 @@ def _error_response(detail: ErrorDetail, status: int) -> JSONResponse:
 
 
 def _warded_error_response(error: WardedError) -> JSONResponse:
-    return _error_response(error_detail(error), error.http_status)
+    return _error_response(error.to_detail(), error.http_status)
 
 
 def _credentials(request: Request) -> Credentials:

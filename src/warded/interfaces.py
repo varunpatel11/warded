@@ -170,8 +170,14 @@ class Catalog(Protocol):
 
     def resolve_native(self, source: str, parts: Sequence[str], *, dialect: str) -> Relation | None:
         """Resolve a backend-native table reference (``[catalog.][schema.]table``) inside one
-        source, applying the dialect's identifier normalization and the source's native
-        catalog and default schema. ``None`` when nothing matches (caller raises)."""
+        source, using the source's native catalog and default schema. ``None`` when nothing
+        matches (caller raises).
+
+        ``parts`` arrive normalized with the dialect's identifier rules, as SQLGlot's
+        ``normalize_identifier`` returns them (unquoted parts folded, quoted parts kept):
+        the caller holds the quoting. The catalog compares them exactly with catalogued
+        names, or case-insensitively for case-insensitive dialects, and never folds them
+        again (a quoted ``"ORDERS"`` on Postgres does not find ``orders``)."""
         ...
 
 
@@ -295,8 +301,10 @@ class Planner(Protocol):
 class Executor(Protocol):
     def execute(self, plan: Plan, ctx: CallContext) -> RawResult:
         """Run fragments (in parallel where possible), load cross-source fragments into an
-        in-memory DuckDB, run the remainder, return one page. Raises FRAGMENT_TOO_LARGE,
-        TIMEOUT, SOURCE_UNAVAILABLE, SOURCE_ERROR, RESULT_TOO_LARGE."""
+        in-memory DuckDB, run the remainder, return one page. Every statement gets
+        ``min(server statement timeout, plan.page.statement_timeout_s, time left before
+        ctx.deadline)``. Raises FRAGMENT_TOO_LARGE, TIMEOUT, SOURCE_UNAVAILABLE,
+        SOURCE_ERROR, RESULT_TOO_LARGE."""
         ...
 
 

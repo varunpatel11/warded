@@ -460,3 +460,4 @@ class SourceInfo:
     federation: bool = True
     native_catalogs: tuple[str, ...] = ()  # backend catalog names that map to this source
     default_schema: str | None = None
+    truncated: bool = False  # introspection hit expose.max_relations: the listing is partial

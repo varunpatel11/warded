@@ -1,4 +1,4 @@
-"""Fixtures for the WP-7 eval-runner tests (fakes stand in for ``Warded`` until WP-6 lands)."""
+"""Fixtures for the eval-runner tests."""
 
 from __future__ import annotations
 

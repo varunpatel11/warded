@@ -334,6 +334,20 @@ def test_executor_retries_unavailable_sources(make_ctx: Ctx) -> None:
     assert exc.value.code is ErrorCode.SOURCE_UNAVAILABLE and always_down.calls == 3
 
 
+def test_executor_applies_the_per_call_statement_timeout(make_ctx: Ctx) -> None:
+    seen: list[float] = []
+
+    class _Recorder(_FlakyConn):
+        def execute(self, sql: str, *, max_rows: int, timeout_s: float) -> FetchResult:
+            seen.append(timeout_s)
+            return super().execute(sql, max_rows=max_rows, timeout_s=timeout_s)
+
+    ex = _executor(_Recorder(failures=0))  # server statement_timeout_s: 30
+    ex.execute(_single_plan(PageSpec(0, 4, 100, statement_timeout_s=2.5)), make_ctx("ada"))
+    ex.execute(_single_plan(PageSpec(0, 4, 100)), make_ctx("ada"))
+    assert seen[0] == 2.5 and 2.5 < seen[1] <= 30.0  # a role can only narrow it
+
+
 def test_executor_refuses_malformed_plans_and_missing_sources(make_ctx: Ctx) -> None:
     plan = _single_plan(PageSpec(0, 4, 100))
     with pytest.raises(WardedError) as exc:

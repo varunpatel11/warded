@@ -100,12 +100,14 @@ class ErrorCode(StrEnum):
     UNKNOWN_METRIC = "UNKNOWN_METRIC"
     UNKNOWN_DIMENSION = "UNKNOWN_DIMENSION"
     AMBIGUOUS_NAME = "AMBIGUOUS_NAME"
+    AMBIGUOUS_COLUMN = "AMBIGUOUS_COLUMN"
     CROSS_SOURCE_DENIED = "CROSS_SOURCE_DENIED"
     # authorize
     RELATION_DENIED = "RELATION_DENIED"
     COLUMN_DENIED = "COLUMN_DENIED"
     ROW_POLICY_MISSING = "ROW_POLICY_MISSING"
     ATTRIBUTE_MISSING = "ATTRIBUTE_MISSING"
+    PRIVILEGE_DENIED = "PRIVILEGE_DENIED"
     # compile (semantic)
     INVALID_SEMANTIC_QUERY = "INVALID_SEMANTIC_QUERY"
     INVALID_GRAIN = "INVALID_GRAIN"
@@ -296,6 +298,14 @@ ERROR_SPECS: Final[Mapping[ErrorCode, ErrorSpec]] = MappingProxyType(
             "The name matches more than one object.",
             "Qualify the name with one of the candidates.",
         ),
+        C.AMBIGUOUS_COLUMN: ErrorSpec(
+            F.COLUMN_DENIED,
+            S.RESOLVE,
+            409,
+            False,
+            "The column name matches a column of more than one relation in scope.",
+            "Qualify the column with one of the candidates (alias.column).",
+        ),
         C.CROSS_SOURCE_DENIED: ErrorSpec(
             F.CROSS_SOURCE_DENIED,
             S.RESOLVE,
@@ -336,6 +346,14 @@ ERROR_SPECS: Final[Mapping[ErrorCode, ErrorSpec]] = MappingProxyType(
             False,
             "A row rule needs an identity attribute you do not have, so access is denied.",
             "Ask an administrator to set the attribute named in details.attribute for you.",
+        ),
+        C.PRIVILEGE_DENIED: ErrorSpec(
+            F.AUTH,
+            S.AUTHORIZE,
+            403,
+            False,
+            "Your role lacks the privilege this call needs (explain_any or audit).",
+            "Call whoami to see your roles; details.privilege names the missing privilege.",
         ),
         C.INVALID_SEMANTIC_QUERY: ErrorSpec(
             F.SEMANTIC,
@@ -476,6 +494,9 @@ class WardedError(Exception):
 
     Anything else escaping a component is an internal fault: the service turns it into
     ``INTERNAL_ERROR`` and logs it, and never shows its text to the caller.
+
+    ``query_id`` is set by the service (``Warded``) on every error a call ends with, so
+    ``to_detail()`` carries it to every surface. Components leave it unset.
     """
 
     def __init__(
@@ -488,6 +509,7 @@ class WardedError(Exception):
         position: Position | None = None,
         retry_after_s: float | None = None,
         details: Mapping[str, JsonValue] | None = None,
+        query_id: str | None = None,
     ) -> None:
         self.code = code
         self.spec = ERROR_SPECS[code]
@@ -497,6 +519,7 @@ class WardedError(Exception):
         self.position = position
         self.retry_after_s = retry_after_s
         self.details: dict[str, JsonValue] = dict(details or {})
+        self.query_id = query_id
         super().__init__(f"{code}: {self.message}")
 
     @property
@@ -512,6 +535,7 @@ class WardedError(Exception):
         return self.spec.http_status
 
     def to_detail(self, query_id: str | None = None) -> ErrorDetail:
+        """The wire form. ``query_id`` defaults to the one the service attached."""
         return ErrorDetail(
             code=self.code,
             family=self.family,
@@ -522,6 +546,6 @@ class WardedError(Exception):
             position=self.position,
             retryable=self.spec.retryable,
             retry_after_s=self.retry_after_s,
-            query_id=query_id,
+            query_id=query_id if query_id is not None else self.query_id,
             details=self.details,
         )

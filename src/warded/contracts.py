@@ -156,6 +156,11 @@ class NamespaceEntry(_Response):
     queryable: bool = Field(description="False when you can see the object but not query it.")
     source_type: SourceType | None = Field(default=None, description="Set for sources.")
     status: SourceStatus | None = Field(default=None, description="Set for sources.")
+    truncated: bool = Field(
+        default=False,
+        description="Set for sources: the source has more relations than expose.max_relations,"
+        " so its listing is incomplete.",
+    )
 
 
 class ListNamespaceResponse(_Response):

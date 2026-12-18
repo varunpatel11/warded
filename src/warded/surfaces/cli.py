@@ -5,14 +5,13 @@ local_subject=--as)``, exactly like MCP and REST. ``--as`` works only when the p
 sets ``identity.allow_local: true`` and is audited as ``local``. Without ``--as`` the
 CLI sends the bearer token in ``WARDED_TOKEN``, if set.
 
-Exit codes: 0 ok; 1 caller error (denied, invalid, not found); 2 not implemented or
-usage error; 3 configuration invalid; 4 source unavailable or timeout; 70 internal.
+Exit codes: 0 ok; 1 caller error (denied, invalid, not found) or a failed eval gate;
+2 usage error; 3 configuration invalid; 4 source unavailable or timeout; 70 internal.
 """
 
 # Typer reads annotations at runtime: no ``from __future__ import annotations`` here.
 
 import csv
-import importlib
 import json
 import os
 import re
@@ -23,7 +22,6 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from types import ModuleType
 from typing import Annotated, Any, NoReturn
 
 import typer
@@ -39,7 +37,7 @@ from warded.contracts import (
 )
 from warded.errors import ErrorCode, ErrorFamily, WardedError
 from warded.results import QueryResult
-from warded.service import Warded, error_detail
+from warded.service import Warded
 from warded.types import RelationKind, Surface, TimeGrain
 
 __all__ = ["app", "main"]
@@ -111,7 +109,7 @@ def exit_code_for(error: WardedError) -> int:
 
 
 def _fail(error: WardedError) -> NoReturn:
-    detail = error_detail(error)
+    detail = error.to_detail()
     typer.echo(f"error {detail.code} ({detail.family}): {detail.message}", err=True)
     if detail.hint:
         typer.echo(f"hint: {detail.hint}", err=True)
@@ -124,15 +122,6 @@ def _fail(error: WardedError) -> NoReturn:
     if detail.query_id:
         typer.echo(f"query_id: {detail.query_id}", err=True)
     raise typer.Exit(exit_code_for(error))
-
-
-def _sibling(name: str) -> ModuleType:
-    """Load another surface lazily (the MCP SDK and FastAPI stay out of plain CLI calls).
-
-    ``tests/contracts/test_architecture.py`` lists the packages surfaces may import and
-    does not list ``warded.surfaces`` itself; a contract change request asks to add it.
-    """
-    return importlib.import_module(f"warded.surfaces.{name}")
 
 
 def _usage(message: str) -> NoReturn:
@@ -505,7 +494,9 @@ def serve_mcp(
     port: Annotated[int | None, typer.Option()] = None,
 ) -> None:
     """Serve the MCP tools over stdio (local identity) or Streamable HTTP (bearer tokens)."""
-    mcp_server = _sibling("mcp_server")
+    # imported here so the MCP SDK stays out of plain CLI calls
+    from warded.surfaces import mcp_server
+
     state = _state(ctx)
     if transport is Transport.STDIO and state.as_subject is None:
         _usage("'serve mcp' over stdio needs --as SUBJECT (and identity.allow_local)")
@@ -530,7 +521,8 @@ def serve_rest(
     """Serve the REST API."""
     import uvicorn
 
-    rest = _sibling("rest")
+    from warded.surfaces import rest  # FastAPI stays out of plain CLI calls
+
     with _open(_state(ctx)) as warded:
         server = warded.config.project.server
         uvicorn.run(
@@ -622,14 +614,10 @@ def eval_governance(
     if report is not None:
         report.write_text(markdown, encoding="utf-8")
     typer.echo(markdown)
-    if result.failed or result.leaks:
+    if result.failed:  # leaks, over-blocks and wrong families are all failures
         raise typer.Exit(EXIT_CALLER)
 
 
 def main() -> None:
     """Console entry point."""
-    try:
-        app()
-    except NotImplementedError as exc:
-        typer.echo(f"warded: not implemented yet ({exc})", err=True)
-        raise SystemExit(EXIT_USAGE) from None
+    app()

@@ -14,23 +14,18 @@ Policy (deny by default):
 Tune with the attack corpus: ``fn-*``/``ns-*``/``res-*`` must be denied and every
 ``ok-*``/``mask-*`` control must pass.
 
-Two extra belts on top of the class and allow-lists:
+One extra belt on top of the class and allow-lists: ``DENIED_NAME_PREFIXES`` /
+``DENIED_NAMES`` are checked against every function's names (typed or not), so a
+dangerous function SQLGlot starts modelling in a later release stays denied even before
+the typed deny-list learns its class.
 
-- ``DENIED_NAME_PREFIXES`` / ``DENIED_NAMES`` are checked against every function's
-  names (typed or not), so a dangerous function SQLGlot starts modelling in a later
-  release stays denied even before the typed deny-list learns its class.
-- ``oversized_value`` bounds the size of every value a query builds. Value builders
-  (``repeat``, ``lpad``/``rpad``, ``space``, ``format``/``printf`` widths, ``replace``,
-  concatenation, string aggregation) multiply or add the bounds of their inputs, so
-  nesting cannot escape the cap; their size arguments and format strings must be
-  literals. The guard refuses a bound above ``MAX_SIZED_ARGUMENT`` (LIMIT_EXCEEDED).
+The size of the values a query builds is bounded separately, by ``warded.sql.sizes``:
+every untyped name allowed here must have a size rule there (a test checks it).
 """
 
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping
-from dataclasses import dataclass
 from functools import cache
 from typing import Final
 
@@ -40,13 +35,10 @@ __all__ = [
     "ANONYMOUS_ALLOWED",
     "DENIED_NAMES",
     "DENIED_NAME_PREFIXES",
-    "MAX_SIZED_ARGUMENT",
     "TABLE_FUNCTIONS_ALLOWED",
-    "Oversized",
     "check_function",
     "denied_typed",
     "function_names",
-    "oversized_value",
 ]
 
 # --------------------------------------------------------------------------- allow-lists
@@ -248,12 +240,6 @@ DENIED_NAMES: Final = frozenset(
 ``glob`` is listed because DuckDB's ``glob()`` lists files; SQLite's ``GLOB`` operator
 parses as a predicate, not a function, so it is unaffected."""
 
-MAX_SIZED_ARGUMENT: Final = 1_000_000
-"""Largest value a query may build (characters or bytes), whatever the nesting."""
-
-_AGG_ROW_FACTOR: Final = 1_000
-"""Nominal number of rows a string aggregate (string_agg, group_concat) concatenates."""
-
 
 @cache
 def denied_typed() -> frozenset[type[exp.Expr]]:
@@ -296,141 +282,4 @@ def check_function(node: exp.Expr, *, dialect: str, in_from: bool) -> str | None
         return None if names[0] in ANONYMOUS_ALLOWED.get(dialect, frozenset()) else shown
     if type(node) in denied_typed():
         return shown
-    return None
-
-
-# =========================================================================== value sizes
-
-_PRINTF_SPEC: Final = re.compile(r"%[-+ #0']*(\*|\d+)?(?:\.(\*|\d*))?[hlLqjzt]*[a-zA-Z%]")
-_FMT_FIELD: Final = re.compile(r"\{([^{}]*)\}")
-_DIGITS: Final = re.compile(r"\d+")
-_REPEAT_NAMES: Final = frozenset({"repeat"})
-_PAD_NAMES: Final = frozenset({"pad", "lpad", "rpad"})
-_SPACE_NAMES: Final = frozenset({"space"})
-_FORMAT_NAMES: Final = frozenset({"format", "printf"})
-_REPLACE_NAMES: Final = frozenset({"replace"})
-_CONCAT_NAMES: Final = frozenset({"concat", "concat_ws", "dpipe", "concatws"})
-_AGG_NAMES: Final = frozenset(
-    {"groupconcat", "group_concat", "string_agg", "listagg", "arrayagg", "array_agg", "list"}
-)
-
-
-@dataclass(frozen=True, slots=True)
-class Oversized:
-    """A value the query may build beyond ``MAX_SIZED_ARGUMENT``, or with a size the
-    guard cannot bound (a size argument or format string that is not a literal)."""
-
-    node: exp.Expr
-    function: str
-    size: int | None  # None: unbounded (non-literal size)
-    reason: str
-
-
-class _UnboundedError(Exception):
-    def __init__(self, reason: str) -> None:
-        super().__init__(reason)
-        self.reason = reason
-
-
-def _args(node: exp.Expr) -> list[exp.Expr]:
-    if isinstance(node, exp.Anonymous):
-        return list(node.expressions)
-    return [v for v in node.args.values() if isinstance(v, exp.Expr)]
-
-
-def _arg(node: exp.Expr, key: str, index: int) -> exp.Expr | None:
-    if isinstance(node, exp.Anonymous):
-        args = list(node.expressions)
-        return args[index] if index < len(args) else None
-    found = node.args.get(key)
-    return found if isinstance(found, exp.Expr) else None
-
-
-def _size_literal(node: exp.Expr | None, what: str) -> int:
-    if isinstance(node, exp.Literal) and not node.is_string and node.this.isdigit():
-        return int(node.this)
-    raise _UnboundedError(f"the {what} must be a non-negative integer literal")
-
-
-def _format_bound(fmt: exp.Expr | None, args: list[exp.Expr], bound: dict[int, int]) -> int:
-    if not (isinstance(fmt, exp.Literal) and fmt.is_string):
-        raise _UnboundedError("the format string must be a literal")
-    text = fmt.this
-    widths = 0
-    dynamic = False
-    for match in _PRINTF_SPEC.finditer(text):
-        for part in match.groups():
-            if part == "*":
-                dynamic = True
-            elif part:
-                widths += int(part)
-    for match in _FMT_FIELD.finditer(text):
-        spec = match.group(1).partition(":")[2]
-        widths += sum(int(d) for d in _DIGITS.findall(spec))
-    if "{" in "".join(m.group(1) for m in _FMT_FIELD.finditer(text)) or re.search(
-        r"\{[^{}]*:[^{}]*\{", text
-    ):
-        dynamic = True  # a width taken from an argument: {:>{}}
-    if dynamic:
-        if not all(isinstance(a, exp.Literal) for a in args):
-            raise _UnboundedError("a width taken from an argument must be a literal")
-        widths += sum(int(a.this) for a in args if not a.is_string and a.this.isdigit())
-    return len(text) + widths + sum(bound.get(id(a), 1) for a in args)
-
-
-def _node_bound(node: exp.Expr, bound: dict[int, int]) -> int:
-    names = set(function_names(node)) if isinstance(node, exp.Func) else set()
-    if isinstance(node, exp.DPipe):
-        names.add("dpipe")
-    children = list(node.iter_expressions())
-
-    def of(child: exp.Expr | None) -> int:
-        return bound.get(id(child), 1) if child is not None else 1
-
-    if isinstance(node, exp.Literal):
-        return max(1, len(node.this))
-    if names & _REPEAT_NAMES:
-        return of(_arg(node, "this", 0)) * _size_literal(_arg(node, "times", 1), "repeat count")
-    if names & _PAD_NAMES:
-        return _size_literal(_arg(node, "expression", 1), "pad length")
-    if names & _SPACE_NAMES:
-        return _size_literal(_arg(node, "this", 0), "space count")
-    if names & _FORMAT_NAMES:
-        if isinstance(node, exp.Anonymous):
-            args = list(node.expressions)
-            return _format_bound(args[0] if args else None, args[1:], bound)
-        return _format_bound(node.this, list(node.expressions), bound)
-    if names & _REPLACE_NAMES:
-        target = _arg(node, "replacement", 2)
-        return of(_arg(node, "this", 0)) * max(1, of(target))
-    if names & _CONCAT_NAMES:
-        return max(1, sum(of(c) for c in children))
-    if names & _AGG_NAMES:
-        return max((of(c) for c in children), default=1) * _AGG_ROW_FACTOR
-    return max((of(c) for c in children), default=1)
-
-
-def _shown_name(node: exp.Expr) -> str:
-    if isinstance(node, exp.DPipe):
-        return "||"
-    if isinstance(node, exp.Func):
-        return function_names(node)[-1]
-    return type(node).__name__.lower()
-
-
-def oversized_value(ast: exp.Expr) -> Oversized | None:
-    """The first value ``ast`` may build that is larger than ``MAX_SIZED_ARGUMENT``, or
-    whose size cannot be bounded. Sizes are upper bounds in characters: literals count
-    their length, other inputs (columns, parameters) count 1 (their size is the data's),
-    value builders multiply or add the bounds of their inputs."""
-    bound: dict[int, int] = {}
-    for node in reversed(list(ast.walk(bfs=False))):  # children before parents
-        name = _shown_name(node)
-        try:
-            size = _node_bound(node, bound)
-        except _UnboundedError as why:
-            return Oversized(node, name, None, why.reason)
-        bound[id(node)] = size
-        if size > MAX_SIZED_ARGUMENT:
-            return Oversized(node, name, size, "too large")
     return None

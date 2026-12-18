@@ -38,9 +38,10 @@ Implementation notes beyond the five steps:
   ``insert(...)``), checked by the function allow-list instead of step 2's keyword rule.
 - Bind parameters (``?``, ``:name``, ``$1``, ``@@var``) are UNSUPPORTED_SQL: nothing
   binds them, and ``@@`` reads server variables.
-- Values a query may build above ``functions.MAX_SIZED_ARGUMENT`` (nested builders,
-  format widths and non-literal sizes included, see ``functions.oversized_value``)
-  (``repeat('x', 2000000000)``) are LIMIT_EXCEEDED.
+- A value the query may build beyond the bounds of ``warded.sql.sizes`` (1,000,000
+  characters from literals or 1,000 values read, through any nesting, scope or
+  recursion), or whose size has no bound, is LIMIT_EXCEEDED: ``repeat('x', 2000000000)``,
+  a CTE value repeated in the outer query, a recursive CTE that doubles a string.
 - Finally the AST must survive a regeneration round trip: ``sql(ast)`` re-parses to
   exactly one statement that regenerates to the same text (UNSUPPORTED_SQL otherwise).
   What later stages send to a backend is always regenerated from this AST.
@@ -54,6 +55,7 @@ from collections.abc import Sequence
 from typing import Final
 
 import sqlglot
+from pydantic import JsonValue
 from sqlglot import exp
 from sqlglot.dialects.dialect import Dialect
 from sqlglot.errors import ErrorLevel, ParseError, TokenError, UnsupportedError
@@ -61,7 +63,8 @@ from sqlglot.tokenizer_core import Token, TokenType
 
 from warded.errors import ErrorCode, Position, WardedError
 from warded.sql.dialects import profile
-from warded.sql.functions import MAX_SIZED_ARGUMENT, check_function, oversized_value
+from warded.sql.functions import check_function
+from warded.sql.sizes import MAX_DATA_UNITS, MAX_SIZED_ARGUMENT, Oversized, oversized_value
 from warded.types import RESERVED_PREFIX
 
 __all__ = ["guard_sql", "position_at"]
@@ -503,27 +506,38 @@ def _check_functions(ast: exp.Expr, dialect: str, sql: str, tokens: Sequence[Tok
                 position=_token_position(sql, token) if token is not None else None,
                 details={"function": offending},
             )
-    oversized = oversized_value(ast)
+    oversized = oversized_value(ast, dialect=dialect)
     if oversized is not None:
-        if oversized.size is None:
-            message = (
-                f"'{oversized.function}' builds a value of unbounded size: {oversized.reason}."
-            )
-        else:
-            message = (
-                f"'{oversized.function}' may build a value of {oversized.size} characters; the"
-                f" limit is {MAX_SIZED_ARGUMENT}."
-            )
-        raise WardedError(
-            ErrorCode.LIMIT_EXCEEDED,
-            message,
-            hint="Build smaller values; sizes and format widths must be small integer literals.",
-            details={
-                "function": oversized.function,
-                "limit": MAX_SIZED_ARGUMENT,
-                "size": oversized.size,
-            },
+        raise _size_error(oversized)
+
+
+def _size_error(oversized: Oversized) -> WardedError:
+    name = oversized.function
+    details: dict[str, JsonValue] = {"function": name}
+    if oversized.size is not None:
+        message = (
+            f"'{name}' may build a value of {oversized.size} characters; the limit is"
+            f" {MAX_SIZED_ARGUMENT}."
         )
+        details.update(size=oversized.size, limit=MAX_SIZED_ARGUMENT)
+    elif oversized.data_units is not None:
+        message = (
+            f"'{name}' may build a value holding {oversized.data_units} copies of the values"
+            f" it reads; the limit is {MAX_DATA_UNITS}."
+        )
+        details.update(data_units=oversized.data_units, limit=MAX_DATA_UNITS)
+    else:
+        message = f"'{name}' builds a value of unbounded size: {oversized.reason}."
+        details.update(size=None, limit=MAX_SIZED_ARGUMENT)
+    return WardedError(
+        ErrorCode.LIMIT_EXCEEDED,
+        message,
+        hint=(
+            "Build smaller values: sizes, widths and format strings must be small literals,"
+            " and a recursive CTE must not grow a value in every step."
+        ),
+        details=details,
+    )
 
 
 def _int_literal(node: exp.Expr | None) -> int | None:

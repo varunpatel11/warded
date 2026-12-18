@@ -57,7 +57,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from multiprocessing.connection import Connection
 from typing import Any, ClassVar, Final
@@ -74,6 +74,7 @@ __all__ = [
     "Sandbox",
     "SandboxSpec",
     "error_to_json",
+    "keep_zygote",
     "memory_enforced",
     "memory_error",
     "supported",
@@ -89,6 +90,7 @@ _GRACE_S: Final = 0.5
 """How long after the call's deadline a worker may take to report its own TIMEOUT."""
 
 _START_TIMEOUT_S: Final = 60.0
+_STOP_WAIT_S: Final = 5.0
 _MAX_REPLY_BYTES: Final = 256 * 1024 * 1024
 _RECYCLE_FRACTION: Final = 0.5
 _PAGE_SIZE: Final = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
@@ -168,18 +170,54 @@ def _recv_exact(sock: socket.socket, size: int) -> bytes:
 
 class _Zygote:
     """The server's helper process that forks workers (``warded._zygote``). One per
-    server process, shared by every sandbox, restarted if it dies."""
+    server process, shared by every open sandbox (``attach``/``detach`` count them),
+    restarted if it dies, and stopped when the last sandbox closes."""
 
     _shared: ClassVar[_Zygote | None] = None
+    _users: ClassVar[int] = 0
     _shared_lock: ClassVar[threading.Lock] = threading.Lock()
 
     @classmethod
-    def shared(cls) -> _Zygote:
+    def attach(cls) -> None:
+        """One more open sandbox: start the zygote unless one is running."""
         with cls._shared_lock:
-            zygote = cls._shared
-            if zygote is None or zygote.process.poll() is not None:
-                zygote = cls._shared = cls()
-            return zygote
+            cls._users += 1
+            try:
+                cls._running()
+            except BaseException:
+                cls._users -= 1
+                raise
+
+    @classmethod
+    def detach(cls) -> None:
+        """One open sandbox fewer: stop the zygote when none is left."""
+        with cls._shared_lock:
+            if cls._users == 0:
+                return
+            cls._users -= 1
+            if cls._users:
+                return
+            zygote, cls._shared = cls._shared, None
+        if zygote is not None:
+            zygote.stop()
+
+    @classmethod
+    def shared(cls) -> _Zygote:
+        """The running zygote (restarted if it died) while a sandbox is open."""
+        with cls._shared_lock:
+            if cls._users == 0:
+                raise OSError("no sandbox is open")
+            return cls._running()
+
+    @classmethod
+    def _running(cls) -> _Zygote:
+        """Under ``_shared_lock``: the zygote, started (or restarted) when needed."""
+        zygote = cls._shared
+        if zygote is None or zygote.process.poll() is not None:
+            if zygote is not None:
+                zygote.stop()  # it died: release its socket
+            zygote = cls._shared = cls()
+        return zygote
 
     def __init__(self) -> None:
         ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -217,6 +255,29 @@ class _Zygote:
         finally:
             theirs.close()
         return pid, ours
+
+    def stop(self) -> None:
+        """Close the control socket, which ends the zygote, and wait for it to exit."""
+        with self._lock, contextlib.suppress(OSError):  # never in the middle of a fork
+            self._sock.close()
+        try:
+            self.process.wait(timeout=_STOP_WAIT_S)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(OSError):
+                self.process.kill()
+            self.process.wait()
+
+
+@contextlib.contextmanager
+def keep_zygote() -> Iterator[None]:
+    """Keep the zygote running while this is held, so that services opened and closed
+    one after another (a test suite, a notebook) do not each start a new one. Without
+    it, the zygote stops when the last open sandbox closes."""
+    _Zygote.attach()
+    try:
+        yield
+    finally:
+        _Zygote.detach()
 
 
 class _Worker:
@@ -332,7 +393,7 @@ class Sandbox:
                 " not enforced; request_timeout_s still is"
             )
         try:
-            _Zygote.shared()  # once per server process: later sandboxes share it
+            _Zygote.attach()  # one zygote per server process, shared by every sandbox
         except OSError as exc:
             raise WardedError(
                 ErrorCode.INTERNAL_ERROR, f"the sandbox could not start ({exc})"
@@ -422,13 +483,17 @@ class Sandbox:
         return WardedError(ErrorCode.INTERNAL_ERROR, "sandbox worker died")
 
     def close(self) -> None:
+        """Stop every worker, and the zygote when this was the last open sandbox."""
         with self._lock:
+            if self._closed:
+                return
             self._closed = True
             workers = [*self._idle, *self._busy]
             self._idle.clear()
             self._busy.clear()
         for worker in workers:
             worker.kill()
+        _Zygote.detach()
 
 
 def _call_payload(tool: str, request: Mapping[str, JsonValue], ctx: CallContext) -> bytes:

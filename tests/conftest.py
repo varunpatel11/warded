@@ -13,7 +13,7 @@ import os
 import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -37,6 +37,21 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
                 item.add_marker(pytest.mark.skip(reason=f"set {var} to run"))
         if item.get_closest_marker("network") and os.environ.get("WARDED_NETWORK_TESTS") != "1":
             item.add_marker(pytest.mark.skip(reason="set WARDED_NETWORK_TESTS=1 to run"))
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _one_zygote_per_session() -> Iterator[None]:
+    """Keep the sandbox zygote running for the whole session: every test's services
+    would otherwise stop it as they close, and the next test would start it again (about
+    40 s over the suite). Its shutdown when the last sandbox closes is tested in a fresh
+    process (tests/service/test_security_review_4.py)."""
+    from warded.sandbox import keep_zygote, supported
+
+    if not supported():
+        yield
+        return
+    with keep_zygote():
+        yield
 
 
 @pytest.fixture(scope="session")

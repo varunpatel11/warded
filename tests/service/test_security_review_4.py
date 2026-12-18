@@ -523,3 +523,49 @@ def test_f3_sqlglot_assertions_map_in_the_server_and_in_workers(make_app: Make) 
     }
     reply = serve_contained(app, json.dumps(message).encode())
     assert reply["error"]["code"] == "UNSUPPORTED_SQL"  # type: ignore[index,call-overload]
+
+
+# =========================================================================== F6
+
+_LIFECYCLE = """
+import json, sys
+from warded.sandbox import _Zygote
+from warded.service import Warded
+
+first = Warded.from_project(sys.argv[1], environ={})
+second = Warded.from_project(sys.argv[1], environ={})
+zygote = _Zygote._shared
+first.close()
+after_first = zygote.process.poll() is None and _Zygote._shared is zygote
+second.close()
+stopped = zygote.process.poll()
+third = Warded.from_project(sys.argv[1], environ={})  # a later service starts a new one
+restarted = _Zygote._shared is not None and _Zygote._shared is not zygote
+third.close()
+print(json.dumps({
+    "after_first": after_first, "stopped": stopped, "restarted": restarted,
+    "users": _Zygote._users, "left": _Zygote._shared is None,
+    "pids": [zygote.process.pid],
+}))
+"""
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="the sandbox needs fork")
+def test_f6_the_zygote_stops_when_the_last_service_closes(tmp_path: Path, demo_data: Path) -> None:
+    # A fresh process: this test session keeps its own zygote running (tests/conftest.py).
+    project = _project_copy(tmp_path)
+    done = subprocess.run(
+        [sys.executable, "-c", _LIFECYCLE, str(project / "warded.yaml")],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=True,
+        cwd=project,
+    )
+    facts = json.loads(done.stdout.strip().splitlines()[-1])
+    assert facts["after_first"] is True  # still serving the second service
+    assert facts["stopped"] is not None  # exited when the last service closed
+    assert facts["restarted"] is True
+    assert facts["users"] == 0 and facts["left"] is True
+    for pid in facts["pids"]:
+        assert not Path(f"/proc/{pid}").exists()

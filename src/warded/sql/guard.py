@@ -30,7 +30,8 @@ sessions stay as the backstop:
    ``MAX_QUERY_BLOCKS`` SELECT and VALUES blocks (LIMIT_EXCEEDED, ``details.limit``
    names which), so later recursive analysis stays within Python's stack; ``COLUMNS(...)``
    is UNSUPPORTED_SQL (it picks columns by pattern at the backend, where binding cannot
-   see them).
+   see them), and so is a PIVOT or UNPIVOT statement nested in another query (SQLGlot's
+   scope analysis cannot traverse it).
 5. **Functions and limits.** Every function must pass ``warded.sql.functions``, a
    default-deny allow-list per dialect (FUNCTION_DENIED with ``details.function``);
    table functions are denied unless allow-listed. Every LIMIT/OFFSET must be a
@@ -485,6 +486,17 @@ def _check_shape(ast: exp.Expr) -> None:
                 "COLUMNS(...) is not supported.",
                 hint="List the columns you want, or use * with EXCLUDE.",
                 details={"construct": "COLUMNS"},
+            )
+        elif isinstance(node, exp.Pivot) and node.arg_key != "pivots":
+            # DuckDB's PIVOT or UNPIVOT *statement* used as a query inside another (a
+            # statement on its own is WRITE_DENIED at step 2). SQLGlot's scope analysis
+            # cannot traverse it, so binding failed in its internals (security review 4).
+            kind = "UNPIVOT" if node.args.get("unpivot") else "PIVOT"
+            raise WardedError(
+                ErrorCode.UNSUPPORTED_SQL,
+                f"A {kind} statement inside another query is not supported.",
+                hint="Use conditional aggregation, e.g. count(*) FILTER (WHERE region = 'EMEA').",
+                details={"construct": kind},
             )
     for count, cap, what in (
         (ctes, MAX_CTES, "common table expressions"),

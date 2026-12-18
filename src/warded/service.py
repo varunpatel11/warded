@@ -1845,12 +1845,27 @@ def _log_internal(tool: str, query_id: str, exc: BaseException) -> None:
     logger.debug("internal error in %s (query_id=%s)", tool, query_id, exc_info=exc)
 
 
+def _raised_by_sqlglot(exc: BaseException) -> bool:
+    """True when ``exc`` was raised inside SQLGlot (its innermost frame is SQLGlot's)."""
+    tb = exc.__traceback__
+    if tb is None:
+        return False
+    while tb.tb_next is not None:
+        tb = tb.tb_next
+    module = tb.tb_frame.f_globals.get("__name__")
+    return isinstance(module, str) and (module == "sqlglot" or module.startswith("sqlglot."))
+
+
 def _unexpected_error(tool: str, query_id: str, exc: Exception) -> WardedError:
     """The stable error for an exception that is not a ``WardedError``, in the server and
     in sandbox workers alike."""
-    if isinstance(exc, sqlglot.errors.SqlglotError):
-        # SQLGlot failed on the caller's SQL somewhere its errors are not translated:
-        # refuse the query with a stable code (security review 2, L2).
+    if isinstance(exc, sqlglot.errors.SqlglotError) or (
+        isinstance(exc, AssertionError) and _raised_by_sqlglot(exc)
+    ):
+        # SQLGlot failed on the caller's SQL somewhere its errors are not translated
+        # (security review 2, L2), or one of its own assertions failed on it (an
+        # assert_is in its scope analysis, security review 4): either way a property of
+        # the SQL, refused with a stable code. Warded's own assertions stay internal.
         logger.warning(
             "SQL analysis failed in %s (query_id=%s): %s", tool, query_id, type(exc).__name__
         )

@@ -3,6 +3,8 @@ project. The decisions behind each fix are in docs/DECISIONS.md section 7.
 
 M1. A REST request body is limited before it is read, and credentials are checked from
     the headers before any body is parsed.
+F3. A PIVOT or UNPIVOT statement nested in a query, and any assertion SQLGlot's own
+    analysis fails on caller SQL, end in UNSUPPORTED_SQL, never INTERNAL_ERROR.
 """
 
 from __future__ import annotations
@@ -24,17 +26,32 @@ from typing import Any
 import anyio
 import pytest
 from fastapi.testclient import TestClient
+from sqlglot import exp
 
 from support.project import DEMO_TOKENS, with_project
 from tests_paths import DEMO_DIR
 from warded.audit.sinks import MemorySink
 from warded.config import LoadedConfig
-from warded.errors import ErrorCode
-from warded.service import Warded
+from warded.context import Credentials
+from warded.contracts import ExplainQueryRequest, QuerySqlRequest
+from warded.errors import ErrorCode, WardedError
+from warded.service import Warded, _unexpected_error, serve_contained
 from warded.surfaces import rest
 from warded.surfaces.mcp_server import build_http_app
+from warded.types import Surface
 
 Make = Callable[..., tuple[Warded, MemorySink]]
+
+
+def as_(subject: str) -> Credentials:
+    return Credentials(surface=Surface.PYTHON, local_subject=subject)
+
+
+def _error(app: Warded, who: str, sql: str, source: str | None = None) -> WardedError:
+    with pytest.raises(WardedError) as exc:
+        app.query_sql(as_(who), QuerySqlRequest(sql=sql, source=source))
+    return exc.value
+
 
 LIMIT = 64 * 1024
 """``limits.max_request_bytes`` of the in-process tests."""
@@ -400,3 +417,109 @@ def test_m1_server_memory_does_not_grow_with_the_body(tmp_path: Path, demo_data:
     assert after["VmHWM"] - before["VmHWM"] < 4 * 1024, (before, after)
     assert after["VmRSS"] - before["VmRSS"] < 4 * 1024, (before, after)
     assert os.path.exists(project / ".warded" / "audit.jsonl")
+
+
+# =========================================================================== F3
+
+
+@pytest.mark.parametrize(
+    ("who", "source", "sql", "construct"),
+    [
+        ("mo", "marketing", "SELECT * FROM (PIVOT campaigns ON region USING count(*)) p", "PIVOT"),
+        ("mo", "marketing", "SELECT * FROM (PIVOT campaigns ON region USING count(*))", "PIVOT"),
+        (
+            "mo",
+            "marketing",
+            "WITH p AS (PIVOT campaigns ON region USING count(*)) SELECT * FROM p",
+            "PIVOT",
+        ),
+        (
+            "mo",
+            "marketing",
+            "SELECT (SELECT count(*) FROM (PIVOT campaigns ON region USING count(*)) x) AS n",
+            "PIVOT",
+        ),
+        (
+            "mo",
+            "marketing",
+            "SELECT * FROM (UNPIVOT (SELECT 1 AS a, 2 AS b) ON a, b INTO NAME k VALUE v) u",
+            "UNPIVOT",
+        ),
+        (
+            "ada",
+            None,
+            "SELECT * FROM (PIVOT marketing.campaigns ON region USING count(*)) p",
+            "PIVOT",
+        ),
+    ],
+)
+def test_f3_a_nested_pivot_statement_is_unsupported(
+    make_app: Make, who: str, source: str | None, sql: str, construct: str
+) -> None:
+    app, sink = make_app()
+    error = _error(app, who, sql, source)
+    assert error.code is ErrorCode.UNSUPPORTED_SQL, error.message
+    assert error.details == {"construct": construct}
+    assert sink.events[-1].error_code is ErrorCode.UNSUPPORTED_SQL
+    with pytest.raises(WardedError) as explained:
+        app.explain_query(as_(who), ExplainQueryRequest(sql=sql, source=source))
+    assert explained.value.code is ErrorCode.UNSUPPORTED_SQL
+    # a PIVOT statement on its own is still refused as a statement that is not a query
+    alone = _error(app, "mo", "PIVOT campaigns ON region USING count(*)", "marketing")
+    assert alone.code is ErrorCode.WRITE_DENIED
+
+
+def _sqlglot_assertion() -> AssertionError:
+    try:
+        exp.Literal.number(1).assert_is(exp.Select)  # fails inside SQLGlot
+    except AssertionError as error:
+        return error
+    raise AssertionError("expected SQLGlot to assert")  # pragma: no cover
+
+
+def test_f3_an_assertion_inside_sqlglot_is_unsupported_sql_and_ours_stays_internal() -> None:
+    mapped = _unexpected_error("query_sql", "q1", _sqlglot_assertion())
+    assert mapped.code is ErrorCode.UNSUPPORTED_SQL
+    assert mapped.details == {"construct": "analysis"}
+    ours = _own_assertion()
+    assert _unexpected_error("query_sql", "q2", ours).code is ErrorCode.INTERNAL_ERROR
+
+
+def _own_assertion() -> AssertionError:
+    try:
+        raise AssertionError("an invariant of warded itself")
+    except AssertionError as error:
+        return error
+
+
+def _binder_that_trips_sqlglot(*args: object, **kwargs: object) -> object:
+    exp.Literal.number(1).assert_is(exp.Select)
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+def test_f3_sqlglot_assertions_map_in_the_server_and_in_workers(make_app: Make) -> None:
+    # Fault injection: a binder whose SQLGlot call asserts, as the PIVOT did. In this
+    # process (the double disables the sandbox) the service frame maps it ...
+    app, sink = make_app(bind=_binder_that_trips_sqlglot)
+    error = _error(app, "ana", "SELECT id FROM orders", "shop")
+    assert (error.code, error.details) == (ErrorCode.UNSUPPORTED_SQL, {"construct": "analysis"})
+    assert sink.events[-1].error_code is ErrorCode.UNSUPPORTED_SQL
+    # ... and so does a worker answering the same call (warded.sandbox.worker_main).
+    message = {
+        "tool": "query_sql",
+        "request": {"sql": "SELECT id FROM orders", "source": "shop"},
+        "query_id": "q3",
+        "principal": {
+            "subject": "ana",
+            "roles": ["analyst"],
+            "display_name": None,
+            "groups": [],
+            "attributes": {"region": "EMEA"},
+            "auth_method": "local",
+        },
+        "role": "analyst",
+        "surface": "python",
+        "remaining_s": 10.0,
+    }
+    reply = serve_contained(app, json.dumps(message).encode())
+    assert reply["error"]["code"] == "UNSUPPORTED_SQL"  # type: ignore[index,call-overload]

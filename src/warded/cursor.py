@@ -4,7 +4,8 @@ Format: ``base64url(zlib(json(payload))) + "." + base64url(hmac_sha256(key, body
 Decode checks, in order: shape and signature (INVALID_CURSOR), tool, subject and role
 match the current call (INVALID_CURSOR: a cursor cannot be replayed by someone else or
 under another role), ``config_version`` and ``issued_at + ttl_s`` (CURSOR_EXPIRED).
-The key comes from ``cursor.secret_env`` or is random per process.
+The key comes from ``cursor.secret_env`` (at least ``MIN_KEY_BYTES`` bytes, else
+CONFIG_INVALID) or is random per process.
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ from warded.config.models import CursorConfig
 from warded.errors import ErrorCode, WardedError
 from warded.ir import CursorPayload
 
-__all__ = ["HmacCursorCodec"]
+__all__ = ["MIN_KEY_BYTES", "HmacCursorCodec", "cursor_key"]
 
 MAX_TOKEN_CHARS: Final = 64_000
 """Longest token accepted; anything longer is INVALID_CURSOR before any other work."""
@@ -34,8 +35,32 @@ MAX_PAYLOAD_BYTES: Final = 256_000
 """Largest decompressed payload. The signature is checked first, so only tokens this
 process signed are ever decompressed; the cap is defence in depth."""
 
-MIN_KEY_BYTES: Final = 16
+MIN_KEY_BYTES: Final = 32
+"""Shortest signing key accepted: 256 bits, the size of an HMAC-SHA256 output. A shorter
+operator secret is refused (CONFIG_INVALID), never stretched: hashing a weak secret makes
+it longer, not harder to guess."""
 _FORMAT_VERSION: Final = 1
+
+
+def cursor_key(config: CursorConfig, *, environ: Mapping[str, str] | None = None) -> bytes:
+    """The signing key: the UTF-8 value of the variable named by ``config.secret_env``,
+    or a random per-process key when ``secret_env`` is unset or the variable is empty
+    (cursors then stop working after a restart). A value shorter than ``MIN_KEY_BYTES``
+    bytes is CONFIG_INVALID: generate one with ``openssl rand -base64 32``."""
+    env = os.environ if environ is None else environ
+    raw = env.get(config.secret_env, "") if config.secret_env else ""
+    if not raw:
+        return secrets.token_bytes(MIN_KEY_BYTES)
+    key = raw.encode("utf-8")
+    if len(key) < MIN_KEY_BYTES:
+        raise WardedError(
+            ErrorCode.CONFIG_INVALID,
+            f"The cursor key in {config.secret_env} is {len(key)} bytes; it must be at least"
+            f" {MIN_KEY_BYTES} bytes.",
+            hint="Generate one with 'openssl rand -base64 32'.",
+            details={"secret_env": config.secret_env, "min_bytes": MIN_KEY_BYTES},
+        )
+    return key
 
 
 def _b64e(data: bytes) -> str:
@@ -70,15 +95,9 @@ class HmacCursorCodec:
     def from_config(
         cls, config: CursorConfig, *, environ: Mapping[str, str] | None = None
     ) -> HmacCursorCodec:
-        """Key from the variable named by ``config.secret_env`` when it is set and not
-        empty, else a random per-process key (cursors then stop working on restart).
-        A short operator secret is stretched with SHA-256, never used as-is."""
-        env = os.environ if environ is None else environ
-        raw = env.get(config.secret_env, "") if config.secret_env else ""
-        key = raw.encode("utf-8") if raw else secrets.token_bytes(32)
-        if len(key) < MIN_KEY_BYTES:
-            key = hashlib.sha256(b"warded-cursor|" + key).digest()
-        return cls(key, ttl_s=config.ttl_s)
+        """A codec keyed by ``cursor_key``: the operator's secret (at least
+        ``MIN_KEY_BYTES`` bytes) or a random per-process key."""
+        return cls(cursor_key(config, environ=environ), ttl_s=config.ttl_s)
 
     def _sign(self, body: str) -> str:
         return _b64e(hmac.new(self._key, body.encode("ascii"), hashlib.sha256).digest())

@@ -18,7 +18,7 @@ from sqlglot import exp
 
 from warded.config.models import CursorConfig, FederationConfig, LimitsConfig
 from warded.context import CallContext
-from warded.cursor import HmacCursorCodec
+from warded.cursor import MIN_KEY_BYTES, HmacCursorCodec, cursor_key
 from warded.errors import ErrorCode, WardedError
 from warded.exec import ExecutorImpl, shape_result
 from warded.exec.cache import TtlCache
@@ -98,8 +98,9 @@ def test_cursor_from_another_key_or_with_forged_body_is_invalid() -> None:
 
 def test_cursor_key_from_environment() -> None:
     cfg = CursorConfig(secret_env="WARDED_CURSOR_KEY", ttl_s=60)
-    a = HmacCursorCodec.from_config(cfg, environ={"WARDED_CURSOR_KEY": "short"})
-    b = HmacCursorCodec.from_config(cfg, environ={"WARDED_CURSOR_KEY": "short"})
+    secret = "k" * MIN_KEY_BYTES
+    a = HmacCursorCodec.from_config(cfg, environ={"WARDED_CURSOR_KEY": secret})
+    b = HmacCursorCodec.from_config(cfg, environ={"WARDED_CURSOR_KEY": secret})
     assert _decode(b, a.encode(_payload())).offset == 10  # same secret, same key
     random_a = HmacCursorCodec.from_config(cfg, environ={})
     random_b = HmacCursorCodec.from_config(cfg, environ={})
@@ -108,6 +109,20 @@ def test_cursor_key_from_environment() -> None:
     with pytest.raises(WardedError) as exc:
         HmacCursorCodec(b"short", ttl_s=60)
     assert exc.value.code is ErrorCode.CONFIG_INVALID
+
+
+@pytest.mark.parametrize("secret", ["short", "k" * (MIN_KEY_BYTES - 1)])
+def test_a_short_cursor_secret_is_refused_not_stretched(secret: str) -> None:
+    cfg = CursorConfig(secret_env="WARDED_CURSOR_KEY", ttl_s=60)
+    with pytest.raises(WardedError) as exc:
+        HmacCursorCodec.from_config(cfg, environ={"WARDED_CURSOR_KEY": secret})
+    assert exc.value.code is ErrorCode.CONFIG_INVALID
+    assert exc.value.details == {"secret_env": "WARDED_CURSOR_KEY", "min_bytes": MIN_KEY_BYTES}
+    assert secret not in exc.value.message  # the secret itself is never echoed
+    with pytest.raises(WardedError) as exc:
+        cursor_key(cfg, environ={"WARDED_CURSOR_KEY": secret})
+    assert exc.value.code is ErrorCode.CONFIG_INVALID
+    assert len(cursor_key(cfg, environ={"WARDED_CURSOR_KEY": "k" * MIN_KEY_BYTES})) == 32
 
 
 # --------------------------------------------------------------------------- values

@@ -50,7 +50,6 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
-import secrets
 import threading
 import time
 import uuid
@@ -102,7 +101,7 @@ from warded.contracts import (
     WhoAmIRequest,
     WhoAmIResponse,
 )
-from warded.cursor import HmacCursorCodec
+from warded.cursor import HmacCursorCodec, cursor_key
 from warded.errors import ErrorCode, ErrorFamily, WardedError
 from warded.exec import ExecutorImpl, shape_result
 from warded.exec.cache import TtlCache
@@ -199,13 +198,12 @@ class WardedComponents:
 
 
 def _cursor_key(config: LoadedConfig, environ: Mapping[str, str]) -> bytes:
+    """The cursor signing key (``warded.cursor.cursor_key``): CONFIG_INVALID when the
+    operator's secret is shorter than 32 bytes."""
     env = config.project.cursor.secret_env
-    value = environ.get(env) if env else None
-    if value:
-        return value.encode("utf-8")
-    if env:
+    if env and not environ.get(env):
         logger.warning("cursor.secret_env %s is not set; cursors are valid for this process", env)
-    return secrets.token_bytes(32)
+    return cursor_key(config.project.cursor, environ=environ)
 
 
 def build_components(config: LoadedConfig, *, environ: Mapping[str, str]) -> WardedComponents:

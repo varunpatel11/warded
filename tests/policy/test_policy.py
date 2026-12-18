@@ -23,8 +23,6 @@ from warded.policy.rules import compile_rule
 from warded.sql import bind_sql, guard_sql
 from warded.types import Address, NamespacePath, Privilege
 
-pytestmark = pytest.mark.pending("WP-4")
-
 Ctx = Callable[..., CallContext]
 
 

@@ -221,9 +221,10 @@ open connection, idle keep-alive ones included:
 - The worst case is `server.max_connections` times these.
 
 Measured on the demo with 10 concurrent bodies of 1 MiB of empty lists, the shape that
-parses to about 25 times its size: without credentials the server grew by 4-6 MiB on REST
-and MCP over HTTP; with a valid token (refused for too many values) by 5-22 MiB. Before
-the fifth review the same requests grew it by 140-240 MiB.
+parses to about 25 times its size (two runs of two rounds each): without credentials the
+server grew by 4-7 MiB on REST and MCP over HTTP; with a valid token (refused for too
+many values) by 5-22 MiB. Before the fifth review the same requests grew it by 140-240
+MiB.
 
 Size all of these together for the host; on a small one, lower
 `max_concurrent_queries` first. The sandbox adds about 0.2-0.4 ms per call (median, warm

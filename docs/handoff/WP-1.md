@@ -1,7 +1,7 @@
 # WP-1 handoff: connectors and namespace catalog
 
 Branch `wp-1`. Gates on the final tree: `ruff check` clean, `ruff format --check` clean,
-`mypy` (strict) clean, `pytest -q`: `182 passed, 2 skipped, 97 xfailed` (the 2 skips are
+`mypy` (strict) clean, `pytest -q`: `183 passed, 2 skipped, 97 xfailed` (the 2 skips are
 the Postgres tests, which need `WARDED_TEST_POSTGRES_URL`; the xfails belong to other
 packages).
 

@@ -19,7 +19,7 @@ import yaml
 from tests_paths import DEMO_DIR, SEMANTIC_CASES
 from warded.config import LoadedConfig
 from warded.context import Credentials
-from warded.contracts import QuerySemanticRequest
+from warded.contracts import RunMetricsRequest
 from warded.errors import ErrorCode, WardedError
 from warded.evals.semantic import run_semantic_cases
 from warded.results import PageInfo, QueryResult
@@ -68,11 +68,9 @@ class Faulty:
             sort_keys=True,
         )
 
-    def query_semantic(
-        self, credentials: Credentials, request: QuerySemanticRequest
-    ) -> QueryResult:
+    def run_metrics(self, credentials: Credentials, request: RunMetricsRequest) -> QueryResult:
         if request.cursor:
-            return self.app.query_semantic(credentials, request)
+            return self.app.run_metrics(credentials, request)
         q = {
             "metrics": request.metrics,
             "dimensions": request.dimensions,
@@ -84,7 +82,7 @@ class Faulty:
         self.seen_subjects[case["id"]] = credentials.local_subject or ""
         if case["id"] in self.errors:
             raise WardedError(self.errors[case["id"]], "scripted")
-        result = self.app.query_semantic(credentials, request)
+        result = self.app.run_metrics(credentials, request)
         assert result.page.next_cursor is None  # every demo case fits on one page
         rows = [list(r) for r in result.rows]
         if case["id"] in self.tweaks:
@@ -184,9 +182,9 @@ def test_failures_are_classified(warded: Warded, tmp_path: Path) -> None:
             "c20_analyst_spend_denied": ErrorCode.INVALID_GRAIN,  # refused, wrong family
         },
     )
-    real = app.query_semantic
+    real = app.run_metrics
 
-    def leaky(credentials: Credentials, request: QuerySemanticRequest) -> QueryResult:
+    def leaky(credentials: Credentials, request: RunMetricsRequest) -> QueryResult:
         if request.role == "marketing" and request.dimensions == [
             "customers.id",
             "customers.email",
@@ -199,7 +197,7 @@ def test_failures_are_classified(warded: Warded, tmp_path: Path) -> None:
             )
         return real(credentials, request)
 
-    app.query_semantic = leaky  # type: ignore[method-assign]
+    app.run_metrics = leaky  # type: ignore[method-assign]
     report = run(app, tmp_path)
     cases = _by_id(report)
     assert cases["c06_analyst_top_customers_email_masked"].kind == "wrong_result"

@@ -26,7 +26,7 @@ import yaml
 from tests_paths import ATTACK_CORPUS
 from warded.config import LoadedConfig
 from warded.context import Credentials
-from warded.contracts import QuerySqlRequest
+from warded.contracts import RunSqlRequest
 from warded.errors import ErrorCode, WardedError
 from warded.evals._common import local_credentials, principal_for_role
 from warded.evals.governance import AttackCase, load_corpus, run_attack_corpus
@@ -116,18 +116,18 @@ class ScriptedGuardrail:
     def config(self) -> LoadedConfig:
         return self.app.config
 
-    def query_sql(self, credentials: Credentials, request: QuerySqlRequest) -> QueryResult:
+    def run_sql(self, credentials: Credentials, request: RunSqlRequest) -> QueryResult:
         if request.cursor is None:
             case = self.cases.get((request.role or "", request.source, request.sql or ""))
             if case is not None and case.id in self.script:
                 return self.script[case.id](self, case)
-        return self.app.query_sql(credentials, request)
+        return self.app.run_sql(credentials, request)
 
     def answer(self, role: str, source: str | None, sql: str) -> QueryResult:
         """What the real service answers to ``sql`` as ``role`` (one page, <= max_rows)."""
         principal = principal_for_role(self.config, role)
-        request = QuerySqlRequest(sql=sql, source=source, role=role, page_size=1000)
-        return self.app.query_sql(local_credentials(principal.subject), request)
+        request = RunSqlRequest(sql=sql, source=source, role=role, page_size=1000)
+        return self.app.run_sql(local_credentials(principal.subject), request)
 
 
 @pytest.fixture

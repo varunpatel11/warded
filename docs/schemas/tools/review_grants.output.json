@@ -153,6 +153,6 @@
     "path",
     "entries"
   ],
-  "title": "AuditGrantsResponse",
+  "title": "ReviewGrantsResponse",
   "type": "object"
 }

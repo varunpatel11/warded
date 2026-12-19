@@ -18,7 +18,7 @@ from support.demo_catalog import FakeCatalog
 from warded.config import LoadedConfig
 from warded.config.models import Grant, MaskSpec, PoliciesFile, RowRuleSpec
 from warded.context import CallContext, Principal
-from warded.contracts import AuditGrantsRequest, ExplainGrantsRequest
+from warded.contracts import CheckAccessRequest, ReviewGrantsRequest
 from warded.errors import ErrorCode, ErrorFamily, WardedError
 from warded.ir import BoundQuery, RequestedObject, ScanRef, SemanticTrace, verify_seal
 from warded.policy import PolicyEngineImpl, build_policy_engine
@@ -369,12 +369,11 @@ def test_required_relation_without_rule_and_missing_attribute(
     with pytest.raises(WardedError) as exc:
         engine.scan_policy(no_region, catalog.get(CAMPAIGNS), path="sql")
     assert _code(exc) is ErrorCode.ATTRIBUTE_MISSING
-    explained = engine.explain_grants(no_region, ExplainGrantsRequest(object=str(CAMPAIGNS)))
+    explained = engine.check_access(no_region, CheckAccessRequest(object=str(CAMPAIGNS)))
     assert explained.verdict == "attribute_missing"
     empty = _ctx(Principal("me", ("marketing",), attributes={"region": ()}), "marketing")
     assert (
-        engine.explain_grants(empty, ExplainGrantsRequest(object=str(CAMPAIGNS))).verdict
-        == "no_rows"
+        engine.check_access(empty, CheckAccessRequest(object=str(CAMPAIGNS))).verdict == "no_rows"
     )
 
 
@@ -601,17 +600,17 @@ def test_semantic_admission(demo_config: LoadedConfig, make_ctx: Ctx) -> None:
 
 def test_explain_never_confirms_hidden_objects(demo_config: LoadedConfig, make_ctx: Ctx) -> None:
     engine, mo = _engine(demo_config), make_ctx("mo")
-    hidden = engine.explain_grants(mo, ExplainGrantsRequest(object=str(ORDERS)))
-    missing = engine.explain_grants(mo, ExplainGrantsRequest(object="shop.default.main.nope"))
+    hidden = engine.check_access(mo, CheckAccessRequest(object=str(ORDERS)))
+    missing = engine.check_access(mo, CheckAccessRequest(object="shop.default.main.nope"))
     assert hidden.verdict == missing.verdict == "denied"
     assert hidden.matched_grant is None and not hidden.columns and not hidden.roles_that_allow
 
     ada = make_ctx("ada")
-    for_mo = engine.explain_grants(ada, ExplainGrantsRequest(object=str(ORDERS), principal="mo"))
+    for_mo = engine.check_access(ada, CheckAccessRequest(object=str(ORDERS), principal="mo"))
     assert for_mo.subject == "mo" and for_mo.verdict == "denied"
     assert for_mo.roles_that_allow == ["admin", "analyst"]
     with pytest.raises(WardedError) as exc:
-        engine.explain_grants(ada, ExplainGrantsRequest(principal="zzz"))
+        engine.check_access(ada, CheckAccessRequest(principal="zzz"))
     assert _code(exc) is ErrorCode.INVALID_REQUEST
 
 
@@ -620,25 +619,25 @@ def test_explain_columns_nodes_summary_and_discover_only(
 ) -> None:
     catalog = FakeCatalog(extra=[Relation(address=REVENUE, kind=RelationKind.METRIC)])
     engine, ana = _engine(demo_config, catalog), make_ctx("ana")
-    products = engine.explain_grants(ana, ExplainGrantsRequest(object="products"))
+    products = engine.check_access(ana, CheckAccessRequest(object="products"))
     assert {c.name: c.access for c in products.columns}["unit_cost"] == "denied"
     assert products.matched_grant is not None and products.matched_grant.path == str(PRODUCTS)
-    assert engine.explain_grants(ana, ExplainGrantsRequest(object="shop")).verdict == "allowed"
-    assert engine.explain_grants(ana, ExplainGrantsRequest()).verdict == "allowed"
-    guest = engine.explain_grants(make_ctx("gus"), ExplainGrantsRequest(object=str(REVENUE)))
+    assert engine.check_access(ana, CheckAccessRequest(object="shop")).verdict == "allowed"
+    assert engine.check_access(ana, CheckAccessRequest()).verdict == "allowed"
+    guest = engine.check_access(make_ctx("gus"), CheckAccessRequest(object=str(REVENUE)))
     assert guest.verdict == "discover_only"
-    campaigns = engine.explain_grants(make_ctx("mo"), ExplainGrantsRequest(object=str(CAMPAIGNS)))
+    campaigns = engine.check_access(make_ctx("mo"), CheckAccessRequest(object=str(CAMPAIGNS)))
     (rule,) = campaigns.row_rules
     assert rule.result == "filter" and rule.predicate == "region = 'EMEA'"
 
 
-def test_audit_grants(demo_config: LoadedConfig, make_ctx: Ctx) -> None:
+def test_review_grants(demo_config: LoadedConfig, make_ctx: Ctx) -> None:
     engine = _engine(demo_config)
     with pytest.raises(WardedError) as exc:
-        engine.audit_grants(make_ctx("ana"), AuditGrantsRequest())
+        engine.review_grants(make_ctx("ana"), ReviewGrantsRequest())
     assert _code(exc) is ErrorCode.PRIVILEGE_DENIED
     assert exc.value.details["privilege"] == "audit"
-    report = engine.audit_grants(make_ctx("ada"), AuditGrantsRequest())
+    report = engine.review_grants(make_ctx("ada"), ReviewGrantsRequest())
     by_key = {(e.role, e.path): e for e in report.entries}
     assert by_key[("analyst", str(PRODUCTS))].columns_excluded == ["unit_cost"]
     shop = by_key[("analyst", "shop")]
@@ -653,7 +652,7 @@ def test_audit_grants(demo_config: LoadedConfig, make_ctx: Ctx) -> None:
     } <= set(admin.flags)
     marketing = by_key[("marketing", "marketing")]
     assert {"region_campaigns", "region_ad_spend", "region_attribution"} <= set(marketing.row_rules)
-    scoped = engine.audit_grants(make_ctx("ada"), AuditGrantsRequest(path="marketing"))
+    scoped = engine.review_grants(make_ctx("ada"), ReviewGrantsRequest(path="marketing"))
     assert {e.role for e in scoped.entries} == {"marketing", "admin"}
 
 

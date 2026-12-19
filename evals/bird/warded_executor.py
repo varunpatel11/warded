@@ -4,7 +4,7 @@ For each BIRD database the executor writes a throwaway warded project under a wo
 directory: one SQLite source named after the ``db_id``, an ``admin`` role with a
 wildcard grant and an explicit ``allow_all`` row rule, one local principal (``bird``),
 federation off, audit off and generous row limits. Every query then goes through
-``Warded.query_sql`` pinned to that source, exactly as an agent's SQL would: guard,
+``Warded.run_sql`` pinned to that source, exactly as an agent's SQL would: guard,
 binding, governance, planning, read-only execution, result shaping and pagination.
 
 Two numbers come out of a run (see ``bird_runner.evaluate``):
@@ -34,7 +34,7 @@ import bird_runner
 import yaml
 
 from warded.context import Credentials
-from warded.contracts import QuerySqlRequest
+from warded.contracts import RunSqlRequest
 from warded.errors import ErrorCode, ErrorFamily, WardedError
 from warded.types import Surface
 
@@ -128,7 +128,7 @@ def _default_factory(project_dir: Path) -> Any:
 
 
 class WardedExecutor:
-    """``bird_runner.Executor`` that runs SQL through ``Warded.query_sql`` as admin."""
+    """``bird_runner.Executor`` that runs SQL through ``Warded.run_sql`` as admin."""
 
     name = "warded"
 
@@ -168,16 +168,16 @@ class WardedExecutor:
     def run(self, db_path: Path, db_id: str, sql: str, timeout_s: float) -> list[tuple]:
         app = self.app_for(db_path, db_id, timeout_s)
         credentials = Credentials(surface=Surface.PYTHON, local_subject=SUBJECT)
-        request = QuerySqlRequest(
+        request = RunSqlRequest(
             sql=sql, source=source_name(db_id), role=ROLE, page_size=min(PAGE_SIZE, self.max_rows)
         )
         try:
-            page = app.query_sql(credentials, request)
+            page = app.run_sql(credentials, request)
             rows = list(page.rows)
             truncated = page.annotations.truncated
             while page.page.next_cursor:
-                page = app.query_sql(
-                    credentials, QuerySqlRequest(cursor=page.page.next_cursor, role=ROLE)
+                page = app.run_sql(
+                    credentials, RunSqlRequest(cursor=page.page.next_cursor, role=ROLE)
                 )
                 rows.extend(page.rows)
                 truncated = truncated or page.annotations.truncated

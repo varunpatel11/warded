@@ -28,18 +28,18 @@ and traceback (which can quote SQL or data values) are logged at DEBUG level, wh
 
 Tool bodies:
 
-- ``query_sql``: decode cursor (if any) -> dialect = pinned source's or canonical ->
+- ``run_sql``: decode cursor (if any) -> dialect = pinned source's or canonical ->
   ``guard_sql`` -> ``bind_sql`` (record names in the audit draft *before* authorization)
   -> ``policy.govern`` -> ``planner.plan`` -> ``executor.execute`` -> ``shape_result``.
-- ``query_semantic``: decode cursor -> ``compiler.compile`` -> ``policy.govern`` ->
+- ``run_metrics``: decode cursor -> ``compiler.compile`` -> ``policy.govern`` ->
   plan -> execute -> shape.
-- ``explain_query``: the same up to ``plan``; render fragments, policies and lineage;
+- ``explain_plan``: the same up to ``plan``; render fragments, policies and lineage;
   no execution.
-- ``list_namespace`` / ``describe_relation`` / ``search_glossary``: catalog, registry and
+- ``list_namespace`` / ``describe_object`` / ``search_glossary``: catalog, registry and
   search filtered by ``policy.can(..., DISCOVER)``; column access from
   ``policy.scan_policy`` (physical) or the semantic grant (fields); next_steps only
   suggest calls the role may make.
-- ``explain_grants`` / ``audit_grants``: delegate to the policy engine (explain for
+- ``check_access`` / ``review_grants``: delegate to the policy engine (explain for
   another principal resolves that principal from ``policies.yaml`` bindings).
 - ``whoami``: principal, roles, active role, attributes.
 
@@ -84,13 +84,11 @@ from warded.connectors import create_connector
 from warded.context import CallContext, Credentials, Principal, new_query_id
 from warded.contracts import (
     TOOL_MODELS,
-    AuditGrantsRequest,
-    AuditGrantsResponse,
+    CheckAccessRequest,
     ColumnDescription,
-    DescribeRelationRequest,
-    ExplainGrantsRequest,
-    ExplainQueryRequest,
-    ExplainQueryResponse,
+    DescribeObjectRequest,
+    ExplainPlanRequest,
+    ExplainPlanResponse,
     FragmentView,
     GrantExplanation,
     LineageView,
@@ -100,10 +98,12 @@ from warded.contracts import (
     MeasureDescription,
     MetricDescription,
     NamespaceEntry,
-    QuerySemanticRequest,
-    QuerySqlRequest,
     RelationDescription,
     RelationshipDescription,
+    ReviewGrantsRequest,
+    ReviewGrantsResponse,
+    RunMetricsRequest,
+    RunSqlRequest,
     ScanPolicyView,
     SearchGlossaryRequest,
     SearchGlossaryResponse,
@@ -520,8 +520,8 @@ class Warded:
 
         return self._run("list_namespace", credentials, request.role, body)
 
-    def describe_relation(
-        self, credentials: Credentials, request: DescribeRelationRequest
+    def describe_object(
+        self, credentials: Credentials, request: DescribeObjectRequest
     ) -> RelationDescription:
         def body(ctx: CallContext, draft: _AuditDraft) -> RelationDescription:
             draft.objects = [request.name]
@@ -534,7 +534,7 @@ class Warded:
                 return self._describe_metric(ctx, rel)
             return self._describe_dataset(ctx, rel, detailed)
 
-        return self._run("describe_relation", credentials, request.role, body)
+        return self._run("describe_object", credentials, request.role, body)
 
     def search_glossary(
         self, credentials: Credentials, request: SearchGlossaryRequest
@@ -563,7 +563,7 @@ class Warded:
                 if target is not None:
                     steps.append(
                         NextStep(
-                            tool="describe_relation",
+                            tool="describe_object",
                             arguments={"name": target},
                             why="See columns, access and how to query the best match.",
                         )
@@ -572,36 +572,34 @@ class Warded:
 
         return self._run("search_glossary", credentials, request.role, body)
 
-    def query_semantic(
-        self, credentials: Credentials, request: QuerySemanticRequest
-    ) -> QueryResult:
+    def run_metrics(self, credentials: Credentials, request: RunMetricsRequest) -> QueryResult:
         return self._run(
-            "query_semantic",
+            "run_metrics",
             credentials,
             request.role,
-            self._contained("query_semantic", request, QueryResult),
+            self._contained("run_metrics", request, QueryResult),
             admit=True,
         )
 
-    def query_sql(self, credentials: Credentials, request: QuerySqlRequest) -> QueryResult:
+    def run_sql(self, credentials: Credentials, request: RunSqlRequest) -> QueryResult:
         return self._run(
-            "query_sql",
+            "run_sql",
             credentials,
             request.role,
-            self._contained("query_sql", request, QueryResult),
+            self._contained("run_sql", request, QueryResult),
             admit=True,
             sql=request.sql,
             source=request.source,
         )
 
-    def explain_query(
-        self, credentials: Credentials, request: ExplainQueryRequest
-    ) -> ExplainQueryResponse:
+    def explain_plan(
+        self, credentials: Credentials, request: ExplainPlanRequest
+    ) -> ExplainPlanResponse:
         return self._run(
-            "explain_query",
+            "explain_plan",
             credentials,
             request.role,
-            self._contained("explain_query", request, ExplainQueryResponse),
+            self._contained("explain_plan", request, ExplainPlanResponse),
             admit=True,
             sql=request.sql,
             source=request.source,
@@ -635,20 +633,20 @@ class Warded:
     @property
     def _bodies(self) -> dict[str, Callable[[CallContext, _AuditDraft, Any], BaseModel]]:
         return {
-            "query_sql": self._query_sql_body,
-            "query_semantic": self._query_semantic_body,
-            "explain_query": self._explain_query_body,
+            "run_sql": self._run_sql_body,
+            "run_metrics": self._run_metrics_body,
+            "explain_plan": self._explain_plan_body,
         }
 
-    def _query_semantic_body(
-        self, ctx: CallContext, draft: _AuditDraft, request: QuerySemanticRequest
+    def _run_metrics_body(
+        self, ctx: CallContext, draft: _AuditDraft, request: RunMetricsRequest
     ) -> QueryResult:
         limits = self.limits_for(ctx.role)
         spec = _spec_of(request)
         offset = 0
         page_size = self._page_size(request.page_size, limits)
         if request.cursor is not None:
-            payload = self._decode_cursor(ctx, request.cursor, "query_semantic")
+            payload = self._decode_cursor(ctx, request.cursor, "run_metrics")
             try:
                 original = SemanticQuerySpec.model_validate(payload.request)
             except ValidationError:
@@ -669,19 +667,19 @@ class Warded:
             offset=offset,
             page_size=page_size,
             limits=limits,
-            tool="query_semantic",
+            tool="run_metrics",
             request=spec.model_dump(mode="json"),
         )
 
-    def _query_sql_body(
-        self, ctx: CallContext, draft: _AuditDraft, request: QuerySqlRequest
+    def _run_sql_body(
+        self, ctx: CallContext, draft: _AuditDraft, request: RunSqlRequest
     ) -> QueryResult:
         limits = self.limits_for(ctx.role)
         sql, source = request.sql, request.source
         offset = 0
         page_size = self._page_size(request.page_size, limits)
         if request.cursor is not None:
-            payload = self._decode_cursor(ctx, request.cursor, "query_sql")
+            payload = self._decode_cursor(ctx, request.cursor, "run_sql")
             original_sql = payload.request.get("sql")
             original_source = payload.request.get("source")
             if not isinstance(original_sql, str) or not (
@@ -707,13 +705,13 @@ class Warded:
             offset=offset,
             page_size=page_size,
             limits=limits,
-            tool="query_sql",
+            tool="run_sql",
             request={"sql": sql, "source": source},
         )
 
-    def _explain_query_body(
-        self, ctx: CallContext, draft: _AuditDraft, request: ExplainQueryRequest
-    ) -> ExplainQueryResponse:
+    def _explain_plan_body(
+        self, ctx: CallContext, draft: _AuditDraft, request: ExplainPlanRequest
+    ) -> ExplainPlanResponse:
         limits = self.limits_for(ctx.role)
         if request.semantic is not None:
             bound = self._compile(ctx, draft, request.semantic)
@@ -738,26 +736,26 @@ class Warded:
         draft.federated = plan.federated
         return self._explanation(ctx, request, bound, governed, plan, sources)
 
-    def explain_grants(
-        self, credentials: Credentials, request: ExplainGrantsRequest
+    def check_access(
+        self, credentials: Credentials, request: CheckAccessRequest
     ) -> GrantExplanation:
         def body(ctx: CallContext, draft: _AuditDraft) -> GrantExplanation:
             if request.object is not None:
                 draft.objects = [request.object]
             if request.principal is not None and request.principal != ctx.subject:
                 draft.on_behalf_of = request.principal
-            return self._policy.explain_grants(ctx, request)
+            return self._policy.check_access(ctx, request)
 
-        return self._run("explain_grants", credentials, request.role, body)
+        return self._run("check_access", credentials, request.role, body)
 
-    def audit_grants(
-        self, credentials: Credentials, request: AuditGrantsRequest
-    ) -> AuditGrantsResponse:
-        def body(ctx: CallContext, draft: _AuditDraft) -> AuditGrantsResponse:
+    def review_grants(
+        self, credentials: Credentials, request: ReviewGrantsRequest
+    ) -> ReviewGrantsResponse:
+        def body(ctx: CallContext, draft: _AuditDraft) -> ReviewGrantsResponse:
             draft.objects = [request.path] if request.path else []
-            return self._policy.audit_grants(ctx, request)
+            return self._policy.review_grants(ctx, request)
 
-        return self._run("audit_grants", credentials, request.role, body)
+        return self._run("review_grants", credentials, request.role, body)
 
     # ---------------------------------------------------------------- dispatch
 
@@ -792,13 +790,13 @@ class Warded:
         handlers: dict[str, Callable[[Credentials, Any], BaseModel]] = {
             "whoami": self.whoami,
             "list_namespace": self.list_namespace,
-            "describe_relation": self.describe_relation,
+            "describe_object": self.describe_object,
             "search_glossary": self.search_glossary,
-            "query_semantic": self.query_semantic,
-            "query_sql": self.query_sql,
-            "explain_query": self.explain_query,
-            "explain_grants": self.explain_grants,
-            "audit_grants": self.audit_grants,
+            "run_metrics": self.run_metrics,
+            "run_sql": self.run_sql,
+            "explain_plan": self.explain_plan,
+            "check_access": self.check_access,
+            "review_grants": self.review_grants,
         }
         return handlers[tool](credentials, request)
 
@@ -1170,7 +1168,7 @@ class Warded:
         if source == SEMANTIC_SOURCE:
             raise WardedError(
                 ErrorCode.UNKNOWN_SOURCE,
-                "'semantic' holds curated models; query them with query_semantic.",
+                "'semantic' holds curated models; query them with run_metrics.",
                 candidates=sorted(visible),
             )
         if source not in visible:
@@ -1219,7 +1217,7 @@ class Warded:
                 raise WardedError(
                     ErrorCode.RELATION_DENIED,
                     f"Your role may not query source {source!r} with SQL.",
-                    hint="Call explain_grants on the source, or use a semantic metric.",
+                    hint="Call check_access on the source, or use a semantic metric.",
                     details={"source": source},
                 )
             return
@@ -1228,7 +1226,7 @@ class Warded:
             raise WardedError(
                 ErrorCode.RELATION_DENIED,
                 "Your role may not run SQL on any source.",
-                hint="Use query_semantic with a metric your role may query.",
+                hint="Use run_metrics with a metric your role may query.",
             )
 
     def _prepare_sql(
@@ -1385,12 +1383,12 @@ class Warded:
     def _explanation(
         self,
         ctx: CallContext,
-        request: ExplainQueryRequest,
+        request: ExplainPlanRequest,
         bound: BoundQuery,
         governed: GovernedQuery,
         plan: Plan,
         sources: _SourceRedactor,
-    ) -> ExplainQueryResponse:
+    ) -> ExplainPlanResponse:
         # Explain shows only what the caller may discover. A scan that reads a relation
         # the caller cannot discover (a metric's physical tables, a via rule's parent)
         # keeps its row rule names, but not its SQL, predicate or backend names; a hidden
@@ -1456,7 +1454,7 @@ class Warded:
         if request.semantic is not None:
             steps.append(
                 NextStep(
-                    tool="query_semantic",
+                    tool="run_metrics",
                     arguments=request.semantic.model_dump(mode="json", exclude_defaults=True),
                     why="Run this query.",
                 )
@@ -1465,8 +1463,8 @@ class Warded:
             args: dict[str, JsonValue] = {"sql": request.sql}
             if request.source is not None:
                 args["source"] = request.source
-            steps.append(NextStep(tool="query_sql", arguments=args, why="Run this query."))
-        return ExplainQueryResponse(
+            steps.append(NextStep(tool="run_sql", arguments=args, why="Run this query."))
+        return ExplainPlanResponse(
             query_id=ctx.query_id,
             mode=bound.mode,
             sources=sources.names(sorted(governed.sources)),
@@ -1560,7 +1558,7 @@ class Warded:
             raise _invalid(f"Invalid path: {exc}", argument="path") from None
         if path.depth >= 4:
             raise _invalid(
-                "The path names a relation; call describe_relation for it.", argument="path"
+                "The path names a relation; call describe_object for it.", argument="path"
             )
         if path.depth > 0 and not self._policy.can(ctx, path, Privilege.DISCOVER):
             code = ErrorCode.UNKNOWN_SOURCE if path.depth == 1 else ErrorCode.UNKNOWN_RELATION
@@ -1636,8 +1634,8 @@ class Warded:
         """Whether the caller may query a search hit, or None when the hit is a field the
         caller may not even discover (a hidden field fails like a missing one). A field is
         queryable only when its dataset is and the field is not denied to the role (a
-        column rule, or a join key to an excluded field), exactly as describe_relation
-        and query_semantic decide (security review 2, N1)."""
+        column rule, or a join key to an excluded field), exactly as describe_object
+        and run_metrics decide (security review 2, N1)."""
         target = _relation_of(hit.name)
         if target is None:
             return False
@@ -1705,14 +1703,14 @@ class Warded:
             ).limit(10)
             steps.append(
                 NextStep(
-                    tool="query_sql",
+                    tool="run_sql",
                     arguments={"sql": sql.sql(dialect=dialect), "source": source},
                     why="Preview rows as your role sees them.",
                 )
             )
         steps.append(
             NextStep(
-                tool="explain_grants",
+                tool="check_access",
                 arguments={"object": str(rel.address)},
                 why="See which grant, masks and row rules apply to you here.",
             )
@@ -1736,7 +1734,7 @@ class Warded:
     ) -> tuple[
         dict[str, tuple[Literal["clear", "masked", "denied"], MaskKind | None]], GrantExplanation
     ]:
-        explanation = self._policy.explain_grants(ctx, ExplainGrantsRequest(object=str(dataset)))
+        explanation = self._policy.check_access(ctx, CheckAccessRequest(object=str(dataset)))
         return {c.name: (c.access, c.mask) for c in explanation.columns}, explanation
 
     def _describe_dataset(
@@ -1746,7 +1744,7 @@ class Warded:
         queryable = self._policy.can(ctx, rel.address.path, Privilege.QUERY)
         access, explanation = self._field_access(ctx, rel.address)
         tags = {c.name: c.tags for c in rel.columns}
-        # explain_grants lists every field the role may see; a field it leaves out reads a
+        # check_access lists every field the role may see; a field it leaves out reads a
         # column restricted tags hide, and is counted in hidden_column_count, never shown
         # (security review 3: it was listed as clear).
         columns = [
@@ -1825,7 +1823,7 @@ class Warded:
                 usable[dataset] = set()
                 if self._policy.can(ctx, dataset_path, Privilege.DISCOVER):
                     access, _ = self._field_access(ctx, dataset_path.to_address())
-                    # fields explain_grants lists and does not deny: a hidden field (one
+                    # fields check_access lists and does not deny: a hidden field (one
                     # that reads a column restricted tags hide) is not listed at all
                     usable[dataset] = {n for n, (a, _) in access.items() if a != "denied"}
             if field_name not in usable[dataset]:
@@ -1841,7 +1839,7 @@ class Warded:
         if queryable:
             steps.append(
                 NextStep(
-                    tool="query_semantic",
+                    tool="run_metrics",
                     arguments={"metrics": [f"{model.parts[-1]}.{rel.address.relation}"]},
                     why="Compute this metric (add dimensions to slice it).",
                 )
@@ -1849,7 +1847,7 @@ class Warded:
         else:
             steps.append(
                 NextStep(
-                    tool="explain_grants",
+                    tool="check_access",
                     arguments={"object": str(rel.address)},
                     why="See why you cannot query this metric.",
                 )
@@ -2074,7 +2072,7 @@ def serve_contained(app: Warded, data: bytes) -> dict[str, JsonValue]:
     return reply
 
 
-def _spec_of(request: QuerySemanticRequest) -> SemanticQuerySpec:
+def _spec_of(request: RunMetricsRequest) -> SemanticQuerySpec:
     fields = set(SemanticQuerySpec.model_fields)
     return SemanticQuerySpec.model_validate(
         {k: v for k, v in request.model_dump().items() if k in fields}
@@ -2227,7 +2225,7 @@ def _listing_steps(entries: Sequence[NamespaceEntry]) -> list[NextStep]:
     if relation is not None:
         steps.append(
             NextStep(
-                tool="describe_relation",
+                tool="describe_object",
                 arguments={"name": relation.path},
                 why="See columns, your access and how to query it.",
             )

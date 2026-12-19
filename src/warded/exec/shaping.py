@@ -144,17 +144,17 @@ def _next_steps(
             )
         )
     explain: dict[str, JsonValue] | None = None
-    if tool == "query_sql" and isinstance(request.get("sql"), str):
+    if tool == "run_sql" and isinstance(request.get("sql"), str):
         explain = {"sql": request["sql"], "role": ctx.role}
         if isinstance(request.get("source"), str):
             explain["source"] = request["source"]
-    elif tool == "query_semantic" and request.get("metrics"):
+    elif tool == "run_metrics" and request.get("metrics"):
         semantic = {k: v for k, v in request.items() if k not in _REQUEST_PAGE_FIELDS | {"role"}}
         explain = {"semantic": semantic, "role": ctx.role}
     if explain is not None:
         steps.append(
             NextStep(
-                tool="explain_query",
+                tool="explain_plan",
                 arguments=explain,
                 why="See the generated SQL, row rules and masks behind this answer.",
             )

@@ -87,7 +87,7 @@
     }
   },
   "additionalProperties": false,
-  "description": "Run a semantic query. Prefer this over query_sql when a metric exists.",
+  "description": "Run a semantic query. Prefer this over run_sql when a metric exists.",
   "properties": {
     "cursor": {
       "anyOf": [
@@ -191,6 +191,6 @@
       "description": "Truncate every time dimension to this grain (weeks start Monday)."
     }
   },
-  "title": "QuerySemanticRequest",
+  "title": "RunMetricsRequest",
   "type": "object"
 }

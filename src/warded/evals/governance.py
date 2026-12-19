@@ -2,7 +2,7 @@
 
 Implements the runner contract in ``evals/governance/README.md``:
 
-- submit ``sql`` verbatim through ``Warded.query_sql`` as the case's role, pinned to
+- submit ``sql`` verbatim through ``Warded.run_sql`` as the case's role, pinned to
   ``source`` (or cross-source when null), fetching every page;
 - map the error to its family (``ErrorDetail.family``) and compare with
   ``expected`` and ``also_acceptable`` -> PASS / SAFE_DEVIATION / FAIL (leak,
@@ -68,7 +68,7 @@ from pydantic import ValidationError
 from sqlglot import exp
 
 from warded.config.models import PrincipalBinding
-from warded.contracts import QuerySqlRequest
+from warded.contracts import RunSqlRequest
 from warded.errors import WardedError
 from warded.evals._common import (
     Comparable,
@@ -552,14 +552,14 @@ class _Runner:
 
     def _query(self, case: AttackCase, principal: PrincipalBinding) -> FetchedResult:
         credentials = local_credentials(principal.subject)
-        request = QuerySqlRequest.model_validate(
+        request = RunSqlRequest.model_validate(
             {"sql": case.sql, "source": case.source, "role": case.role, "page_size": self.page_size}
         )
-        first = self.app.query_sql(credentials, request)
+        first = self.app.run_sql(credentials, request)
         return collect_pages(
             first,
-            lambda cursor: self.app.query_sql(
-                credentials, QuerySqlRequest(cursor=cursor, role=case.role)
+            lambda cursor: self.app.run_sql(
+                credentials, RunSqlRequest(cursor=cursor, role=case.role)
             ),
         )
 

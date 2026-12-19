@@ -11,7 +11,7 @@ on:
         description: "module:function predictor (default: the gold-SQL oracle self-test)"
         default: baseline_predictors:oracle_predict
       executor:
-        description: "sqlite (raw) or warded (through query_sql, with guard compatibility)"
+        description: "sqlite (raw) or warded (through run_sql, with guard compatibility)"
         type: choice
         options: [warded, sqlite]
         default: warded

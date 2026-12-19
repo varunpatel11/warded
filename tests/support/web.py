@@ -143,7 +143,7 @@ def http_get(port: int, path: str, headers: dict[str, str] | None = None) -> tup
 
 
 def http_post(
-    port: int, body: bytes, headers: dict[str, str], path: str = "/v1/query/sql"
+    port: int, body: bytes, headers: dict[str, str], path: str = "/v1/run/sql"
 ) -> tuple[int, bytes]:
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
     try:
@@ -167,7 +167,7 @@ def status_line(sock: socket.socket) -> int:
     return int(data.split(b" ", 2)[1])
 
 
-def send_declared(port: int, size: int, path: str = "/v1/query/sql") -> int:
+def send_declared(port: int, size: int, path: str = "/v1/run/sql") -> int:
     """Declare a ``size``-byte body and read the answer before sending any of it: the
     server must answer from the headers alone."""
     with socket.create_connection(("127.0.0.1", port), timeout=30) as sock:
@@ -180,7 +180,7 @@ def send_declared(port: int, size: int, path: str = "/v1/query/sql") -> int:
 
 
 def send_chunked(
-    port: int, size: int, chunk: int = 64 * 1024, path: str = "/v1/query/sql"
+    port: int, size: int, chunk: int = 64 * 1024, path: str = "/v1/run/sql"
 ) -> tuple[int, int]:
     """Stream a chunked body until the server answers: ``(status, bytes sent)``."""
     with socket.create_connection(("127.0.0.1", port), timeout=30) as sock:

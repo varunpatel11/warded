@@ -30,7 +30,7 @@ First release, not yet tagged.
   `audit`; column include and exclude rules closed over join keys; masks (`null`,
   `redact`, `hash`, `partial`, `band`, `expression`) and row rules (attribute, subject,
   group, `via` parent, SQL, combinators) applied at the scan on every path; restricted
-  tags; one sealed `govern` step; `explain_grants`, `audit_grants` and a policy linter.
+  tags; one sealed `govern` step; `check_access`, `review_grants` and a policy linter.
 - **Planning and execution**: single-source push-down, cross-source plans federated in
   an in-memory DuckDB with fragment caps, an optional TTL cache keyed on governed SQL,
   result shaping with annotations, and HMAC-signed stateless cursors.
@@ -50,7 +50,7 @@ First release, not yet tagged.
 - **Service and surfaces**: the `Warded` service (identity, one active role, limits,
   concurrency budgets, audit on every call); MCP over stdio and stateless Streamable
   HTTP with nine read-only tools; a REST API; a CLI (`warded check`, `ls`, `describe`,
-  `search`, `sql`, `semantic`, `explain`, `grants`, `audit-grants`, `serve`, `models`,
+  `search`, `sql`, `semantic`, `explain`, `grants`, `review-grants`, `serve`, `models`,
   `eval`).
 - **Demo**: a synthetic SQLite shop and DuckDB marketing database, two models, four
   personas and 20 semantic cases with exact expected rows.
@@ -60,6 +60,29 @@ First release, not yet tagged.
   compatibility.
 - Error codes `AMBIGUOUS_COLUMN` and `PRIVILEGE_DENIED`; `WardedError.query_id`;
   `SourceInfo.truncated`; a per-call statement timeout in `PageSpec`.
+
+### Changed
+
+- **Breaking (0.x):** six tools are renamed. Clients that call them by their old names
+  must switch; their arguments, results and behaviour are unchanged.
+
+  | Old tool | New tool | Old REST route | New REST route |
+  |---|---|---|---|
+  | `query_sql` | `run_sql` | `POST /v1/query/sql` | `POST /v1/run/sql` |
+  | `query_semantic` | `run_metrics` | `POST /v1/query/semantic` | `POST /v1/run/metrics` |
+  | `explain_query` | `explain_plan` | `POST /v1/explain/query` | `POST /v1/explain/plan` |
+  | `explain_grants` | `check_access` | `POST /v1/explain/grants` | `POST /v1/check/access` |
+  | `describe_relation` | `describe_object` | `GET /v1/relations/{name}` | `GET /v1/objects/{name}` |
+  | `audit_grants` | `review_grants` | `GET /v1/audit/grants` | `GET /v1/review/grants` |
+
+  The new names apply to MCP tool names, REST operation ids, the `Warded` and policy
+  engine methods, the `tool` field of audit records, the tool a cursor is bound to (a
+  cursor issued under an old name is refused with INVALID_CURSOR) and the files under
+  `docs/schemas/tools/`. The request and response models are now `RunSqlRequest`,
+  `RunMetricsRequest`, `ExplainPlanRequest`, `ExplainPlanResponse`,
+  `CheckAccessRequest`, `DescribeObjectRequest`, `ReviewGrantsRequest` and
+  `ReviewGrantsResponse`. The CLI command `audit-grants` is now `review-grants`; the
+  other commands keep their names.
 
 ### Security
 
@@ -72,7 +95,7 @@ Fixed before release, after five rounds of security review (details in
   governed scan or a CTE in scope.
 - A pinned SQL call that named no table skipped the source gate.
 - A model field exclusion could be read back through a join key.
-- Backend error text, `explain_query` output and value-building functions could leak or
+- Backend error text, `explain_plan` output and value-building functions could leak or
   exhaust more than allowed; refused SQL left thin audit records; unpinned SQL was
   checked against one dialect's allow-list and run in another.
 - Values built in a CTE, derived table or recursive CTE escaped the value-size bound.

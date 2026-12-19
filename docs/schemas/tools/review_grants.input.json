@@ -22,6 +22,6 @@
       "title": "Role"
     }
   },
-  "title": "AuditGrantsRequest",
+  "title": "ReviewGrantsRequest",
   "type": "object"
 }

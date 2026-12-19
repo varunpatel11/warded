@@ -54,7 +54,7 @@ project: expect a reply within a week, and a fix or a documented limitation afte
   `server.max_connections` (64) connections are open at once, idle keep-alive ones
   included.
 - **Containment is the resource guarantee.** The three tools that take a caller's query
-  (`query_sql`, `query_semantic`, `explain_query`) run in sandbox worker processes, from
+  (`run_sql`, `run_metrics`, `explain_plan`) run in sandbox worker processes, from
   the guard to the shaped result. The server kills a worker whose resident memory passes
   `limits.max_memory_mb` (default 1,024; RESULT_TOO_LARGE) or that is still busy 0.5 s
   after the call's deadline (`request_timeout_s`, counted from the moment the call

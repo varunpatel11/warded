@@ -94,8 +94,8 @@ class Privilege(StrEnum):
 
     DISCOVER = "discover"  # see the object in list, describe and search
     QUERY = "query"  # read values through it
-    EXPLAIN_ANY = "explain_any"  # explain grants on behalf of another principal (audited)
-    AUDIT = "audit"  # read the access register (audit_grants)
+    EXPLAIN_ANY = "explain_any"  # check another principal's access (audited)
+    AUDIT = "audit"  # read the access register (review_grants)
 
 
 class SourceType(StrEnum):

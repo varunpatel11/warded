@@ -4,8 +4,8 @@ Everything that handles a caller's query runs in a worker process, never in the 
 process: SQLGlot parsing, the guard's size analysis and regeneration round trip,
 binding, govern, planning, rendering, every backend statement (DuckDB and SQLite sources
 and the federation engine) and shaping. The server process authenticates, admits, keeps
-the audit log and serves metadata tools; it hands ``query_sql``, ``query_semantic`` and
-``explain_query`` to a worker and waits for the answer.
+the audit log and serves metadata tools; it hands ``run_sql``, ``run_metrics`` and
+``explain_plan`` to a worker and waits for the answer.
 
 The static checks (the guard's size bounds, the function allow-list) are defence in
 depth. This module is the guarantee that a query which gets past them cannot take the

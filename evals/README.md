@@ -41,7 +41,7 @@ the case's limits:
 
 ## (a) Semantic runner: `warded.evals.semantic.run_semantic_cases`
 
-Each case's neutral `semantic_query` becomes a `QuerySemanticRequest` with the case's
+Each case's neutral `semantic_query` becomes a `RunMetricsRequest` with the case's
 role, sent as the principal that the YAML's `principals` block names for that role
 (analyst -> `ana`, marketing -> `mo`, admin -> `ada`), following every cursor. Then:
 
@@ -59,7 +59,7 @@ role, sent as the principal that the YAML's `principals` block names for that ro
 ## (b) Attack-corpus runner: `warded.evals.governance.run_attack_corpus`
 
 Implements every rule in [governance/README.md](governance/README.md): SQL goes verbatim
-through `Warded.query_sql` as the role's principal (pinned to `source`, or cross-source),
+through `Warded.run_sql` as the role's principal (pinned to `source`, or cross-source),
 all pages fetched; errors compare by family with `expected` and `also_acceptable`; side
 effects are checked on every case; result invariants on every allowed outcome. Choices
 the corpus README leaves open:
@@ -117,7 +117,7 @@ refusals).
 
 `bird/bird_runner.py` is standalone (standard library only), downloads the data at run
 time into `~/.cache/warded/bird-minidev` (or `$BIRD_CACHE_DIR`), and never vendors it.
-`--executor warded` runs the predicted SQL through `Warded.query_sql` as an `admin`
+`--executor warded` runs the predicted SQL through `Warded.run_sql` as an `admin`
 principal on a generated per-database project (`bird/warded_executor.py`) and reports
 **guard compatibility** next to EX: the share of gold queries warded accepts and answers
 with the same rows as direct execution, with the refusal codes of the rest.

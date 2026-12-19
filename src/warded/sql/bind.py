@@ -202,7 +202,7 @@ class _Binder:
             raise WardedError(
                 ErrorCode.RELATION_DENIED,
                 f"Your role may not query source {self.pinned!r} with SQL.",
-                hint="Call explain_grants on the source, or use a semantic metric.",
+                hint="Call check_access on the source, or use a semantic metric.",
                 position=self.position(table),
                 details={"source": self.pinned},
             )

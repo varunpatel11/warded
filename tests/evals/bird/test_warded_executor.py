@@ -19,7 +19,7 @@ import warded_executor as wx
 
 from warded.config import load_project
 from warded.context import Credentials
-from warded.contracts import QuerySqlRequest
+from warded.contracts import RunSqlRequest
 from warded.errors import ErrorCode, WardedError
 from warded.results import PageInfo, QueryResult, ResultColumn
 from warded.types import DataType
@@ -59,11 +59,11 @@ class FakeWarded:
         src = self.config.sources.sources[0]
         self.source = src.name
         self.path = self.config.resolve(src.path)  # type: ignore[union-attr]
-        self.calls: list[QuerySqlRequest] = []
+        self.calls: list[RunSqlRequest] = []
         self._pending: dict[str, tuple[list[list[Any]], int]] = {}
         self.closed = False
 
-    def query_sql(self, credentials: Credentials, request: QuerySqlRequest) -> QueryResult:
+    def run_sql(self, credentials: Credentials, request: RunSqlRequest) -> QueryResult:
         assert credentials.local_subject == wx.SUBJECT
         assert request.role == wx.ROLE
         self.calls.append(request)
@@ -153,7 +153,7 @@ def test_oracle_through_warded_reports_ex_and_guard_compatibility(
 
 def test_timeouts_map_to_pred_timeout(dataset: Path, tmp_path: Path) -> None:
     class SlowWarded(FakeWarded):
-        def query_sql(self, credentials: Credentials, request: QuerySqlRequest) -> QueryResult:
+        def run_sql(self, credentials: Credentials, request: RunSqlRequest) -> QueryResult:
             raise WardedError(ErrorCode.TIMEOUT, "statement timed out")
 
     with wx.WardedExecutor(tmp_path / "work", app_factory=SlowWarded) as executor:

@@ -15,7 +15,7 @@ from support.demo_catalog import FakeCatalog
 from warded.config import LoadedConfig
 from warded.config.models import Grant, RowRuleSpec
 from warded.context import CallContext
-from warded.contracts import ExplainGrantsRequest
+from warded.contracts import CheckAccessRequest
 from warded.errors import ErrorCode, WardedError
 from warded.ir import BoundQuery, verify_seal
 from warded.policy import PolicyEngineImpl
@@ -113,15 +113,15 @@ def test_raw_sql_on_ungranted_source_is_refused(demo_config: LoadedConfig, make_
     assert exc.value.family.value == "RELATION_DENIED"
 
 
-def test_explain_grants_is_person_centred(demo_config: LoadedConfig, make_ctx: Ctx) -> None:
+def test_check_access_is_person_centred(demo_config: LoadedConfig, make_ctx: Ctx) -> None:
     engine = _engine(demo_config)
-    ana = engine.explain_grants(
-        make_ctx("ana"), ExplainGrantsRequest(object="shop.default.main.customers")
+    ana = engine.check_access(
+        make_ctx("ana"), CheckAccessRequest(object="shop.default.main.customers")
     )
     assert ana.verdict == "allowed"
     assert {c.name: c.access for c in ana.columns}["email"] == "masked"
-    mo = engine.explain_grants(
-        make_ctx("mo"), ExplainGrantsRequest(object="marketing.default.main.campaigns")
+    mo = engine.check_access(
+        make_ctx("mo"), CheckAccessRequest(object="marketing.default.main.campaigns")
     )
     assert mo.verdict == "allowed_filtered"
     assert mo.roles_that_allow == []  # mo has neither audit nor explain_any
@@ -132,11 +132,9 @@ def test_explaining_someone_else_needs_explain_any(
 ) -> None:
     engine = _engine(demo_config)
     with pytest.raises(WardedError) as exc:
-        engine.explain_grants(make_ctx("ana"), ExplainGrantsRequest(principal="mo"))
+        engine.check_access(make_ctx("ana"), CheckAccessRequest(principal="mo"))
     assert exc.value.code.value == "PRIVILEGE_DENIED"
-    assert (
-        engine.explain_grants(make_ctx("ada"), ExplainGrantsRequest(principal="mo")).subject == "mo"
-    )
+    assert engine.check_access(make_ctx("ada"), CheckAccessRequest(principal="mo")).subject == "mo"
 
 
 def test_lint_passes_on_demo(demo_config: LoadedConfig) -> None:

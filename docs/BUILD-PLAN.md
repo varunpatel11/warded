@@ -81,7 +81,7 @@ Dotted edges are runtime dependencies.
   single-scan filters pushed into fragments; tampered governed queries refused; cursors
   bound to subject, role, tool and config version; the federation engine refuses file
   access.
-- **WP-6**: role-filtered discovery; masked and denied columns in `describe_relation`;
+- **WP-6**: role-filtered discovery; masked and denied columns in `describe_object`;
   pagination stops at `max_rows`; every call audited, including refusals; REST answers
   401 without a token.
 - **WP-7**: all semantic cases pass; the attack corpus reports zero leaks and zero

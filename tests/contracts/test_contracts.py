@@ -11,10 +11,10 @@ from pydantic import ValidationError
 
 from warded.contracts import (
     TOOL_MODELS,
-    ExplainQueryRequest,
+    ExplainPlanRequest,
     Filter,
-    QuerySemanticRequest,
-    QuerySqlRequest,
+    RunMetricsRequest,
+    RunSqlRequest,
     SemanticQuerySpec,
 )
 from warded.schemas import generate_schemas
@@ -26,13 +26,13 @@ def test_tool_list_is_frozen_and_ordered() -> None:
     assert list(TOOL_MODELS) == [
         "whoami",
         "list_namespace",
-        "describe_relation",
+        "describe_object",
         "search_glossary",
-        "query_semantic",
-        "query_sql",
-        "explain_query",
-        "explain_grants",
-        "audit_grants",
+        "run_metrics",
+        "run_sql",
+        "explain_plan",
+        "check_access",
+        "review_grants",
     ]
 
 
@@ -72,26 +72,26 @@ def test_filter_value_shapes(value: Any, op: str, ok: bool) -> None:
 
 def test_query_requests_need_input_or_cursor() -> None:
     with pytest.raises(ValidationError):
-        QuerySqlRequest.model_validate({})
+        RunSqlRequest.model_validate({})
     with pytest.raises(ValidationError):
-        QuerySemanticRequest.model_validate({})
-    assert QuerySqlRequest.model_validate({"cursor": "abc"}).sql is None
-    assert QuerySemanticRequest.model_validate({"metrics": ["revenue"]}).metrics == ["revenue"]
+        RunMetricsRequest.model_validate({})
+    assert RunSqlRequest.model_validate({"cursor": "abc"}).sql is None
+    assert RunMetricsRequest.model_validate({"metrics": ["revenue"]}).metrics == ["revenue"]
 
 
-def test_explain_query_needs_exactly_one_input() -> None:
+def test_explain_plan_needs_exactly_one_input() -> None:
     with pytest.raises(ValidationError):
-        ExplainQueryRequest.model_validate({})
+        ExplainPlanRequest.model_validate({})
     with pytest.raises(ValidationError):
-        ExplainQueryRequest.model_validate({"sql": "select 1", "semantic": {"metrics": ["x"]}})
+        ExplainPlanRequest.model_validate({"sql": "select 1", "semantic": {"metrics": ["x"]}})
     with pytest.raises(ValidationError):
-        ExplainQueryRequest.model_validate({"semantic": {"metrics": ["x"]}, "source": "shop"})
-    ExplainQueryRequest.model_validate({"semantic": SemanticQuerySpec(metrics=["x"]).model_dump()})
+        ExplainPlanRequest.model_validate({"semantic": {"metrics": ["x"]}, "source": "shop"})
+    ExplainPlanRequest.model_validate({"semantic": SemanticQuerySpec(metrics=["x"]).model_dump()})
 
 
 def test_unknown_arguments_rejected() -> None:
     with pytest.raises(ValidationError):
-        QuerySqlRequest.model_validate({"sql": "select 1", "as_user": "admin"})
+        RunSqlRequest.model_validate({"sql": "select 1", "as_user": "admin"})
 
 
 def test_committed_schemas_match_models() -> None:

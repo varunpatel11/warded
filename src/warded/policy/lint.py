@@ -34,7 +34,7 @@ Added at integration (security review F3):
   and stays readable until the policy excludes it.
 
 "Admin-like" means the grant itself holds ``audit``. POLICY_UNMASKED_TAG skips admin-like
-roles (their unmasked access is shown by ``audit_grants`` as ``unmasked_tagged_column``).
+roles (their unmasked access is shown by ``review_grants`` as ``unmasked_tagged_column``).
 """
 
 from __future__ import annotations

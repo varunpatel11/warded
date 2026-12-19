@@ -33,10 +33,10 @@ read for the person asking.
   describe tool, filtered to what the caller may discover.
 - **Semantic layer** in YAML shaped like [Apache Ossie](https://github.com/apache/ossie),
   compiled per dialect with [SQLGlot](https://github.com/tobymao/sqlglot);
-  `explain_query` shows the generated SQL, the policies applied and column lineage.
+  `explain_plan` shows the generated SQL, the policies applied and column lineage.
 - **Governance**: identity per call from the transport, one active role,
   deny-by-default grants, masks and row rules applied at the scan on every path,
-  layered read-only defences, limits, a JSONL audit log, and `explain_grants` that
+  layered read-only defences, limits, a JSONL audit log, and `check_access` that
   answers in the caller's own terms.
 - **Agent-friendly answers**: stable error codes with families, hints and candidates;
   results that say when they are truncated, filtered, masked, cached or federated;

@@ -326,6 +326,6 @@
     "lineage",
     "output_columns"
   ],
-  "title": "ExplainQueryResponse",
+  "title": "ExplainPlanResponse",
   "type": "object"
 }

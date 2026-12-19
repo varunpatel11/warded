@@ -154,7 +154,7 @@ n
 (1 row(s))
 
 error COLUMN_DENIED (COLUMN_DENIED): Your role 'analyst' may not read 'unit_cost' of shop.default.main.products.
-hint: Remove the column named in details.column, or call explain_grants on the relation.
+hint: Remove the column named in details.column, or call check_access on the relation.
 
 id  sku       name             category
 --  --------  ---------------  -----------
@@ -231,7 +231,7 @@ summary: Role 'marketing' has no grant that lets it see 'shop.default.main.order
   shop relation, so `shop.orders` gets the same answer as a made-up `zzz.orders`.
 - Customer-level fields are refused (case c13), and so is `orders.customer_id`: it joins
   to the excluded `customers.id`, so it carries the same values and is excluded with it.
-- `grants` (`explain_grants`) answers in mo's own terms. `roles_that_allow` stays empty
+- `grants` (`check_access`) answers in mo's own terms. `roles_that_allow` stays empty
   for mo: listing other roles needs `audit` or `explain_any`.
 - `uv run warded --as mo explain semantic -m revenue -d customers.country` shows the
   plan with the shop fragment's SQL redacted, the scans named by their datasets and the
@@ -268,7 +268,7 @@ warning: Fragment f2 reads every governed row of shop.default.main.order_items f
 uv run warded --as ada sql "SELECT id, email FROM customers ORDER BY id LIMIT 3" --source shop
 uv run warded --as ada --role analyst sql "SELECT id, email FROM customers ORDER BY id LIMIT 3" --source shop
 uv run warded --as ada grants shop.default.main.customers --principal mo
-uv run warded --as ada audit-grants shop
+uv run warded --as ada review-grants shop
 ```
 
 ```text
@@ -289,7 +289,7 @@ id  email
 
 - One subject, two roles: exactly one is active per call and nothing merges across them.
 - Explaining another principal needs `explain_any` and is audited with `on_behalf_of`
-  (here: verdict `denied`, `roles_that_allow: [admin, analyst]`). `audit-grants` lists
+  (here: verdict `denied`, `roles_that_allow: [admin, analyst]`). `review-grants` lists
   who can see what under `shop`, with risk flags such as `allow_all_rows`.
 
 ### 4. gus (guest): browse but not query
@@ -307,7 +307,7 @@ aov            relation  metric  false      Average order value.
 revenue        relation  metric  false      Net revenue of completed and shipped orders.
 
 error RELATION_DENIED (RELATION_DENIED): Your role 'guest' can see semantic.default.commerce.revenue but not query it.
-hint: Call explain_grants on the object to see why.
+hint: Call check_access on the object to see why.
 ```
 
 ### 5. Connect an MCP client
@@ -326,16 +326,16 @@ Over stdio, the identity is fixed when the server starts (one server per persona
 }
 ```
 
-The client lists nine read-only tools (`whoami`, `list_namespace`, `describe_relation`,
-`search_glossary`, `query_semantic`, `query_sql`, `explain_query`, `explain_grants`,
-`audit_grants`). A smoke run with the MCP Python SDK's stdio client, one server per
+The client lists nine read-only tools (`whoami`, `list_namespace`, `describe_object`,
+`search_glossary`, `run_metrics`, `run_sql`, `explain_plan`, `check_access`,
+`review_grants`). A smoke run with the MCP Python SDK's stdio client, one server per
 persona:
 
 ```text
-ana: 9 tools; query_sql -> rows=[['***'], ['***']]
-mo: 9 tools; query_semantic -> rows=[['AE', 19907.8285], ['DE', 93436.7], ['ES', 17541.04]]
-ada: 9 tools; query_sql -> rows=[[771]]
-gus: 9 tools; query_semantic -> error: RELATION_DENIED: Your role 'guest' can see semantic.default.commerce.revenue but not query it.
+ana: 9 tools; run_sql -> rows=[['***'], ['***']]
+mo: 9 tools; run_metrics -> rows=[['AE', 19907.8285], ['DE', 93436.7], ['ES', 17541.04]]
+ada: 9 tools; run_sql -> rows=[[771]]
+gus: 9 tools; run_metrics -> error: RELATION_DENIED: Your role 'guest' can see semantic.default.commerce.revenue but not query it.
 ```
 
 Over HTTP, start one server and let each caller bring its own token:

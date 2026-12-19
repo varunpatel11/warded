@@ -58,7 +58,7 @@ class AuditEvent(BaseModel):
         default=None, description="None only when authentication failed."
     )
     on_behalf_of: str | None = Field(
-        default=None, description="Subject explained by explain_grants(principal=...)."
+        default=None, description="Subject explained by check_access(principal=...)."
     )
     outcome: Literal["ok", "denied", "error"]
     error_code: ErrorCode | None = None

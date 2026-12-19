@@ -272,7 +272,7 @@ ERROR_SPECS: Final[Mapping[ErrorCode, ErrorSpec]] = MappingProxyType(
             404,
             False,
             "No column with that name is visible on the relation.",
-            "Call describe_relation to list the columns you can use.",
+            "Call describe_object to list the columns you can use.",
         ),
         C.UNKNOWN_METRIC: ErrorSpec(
             F.RELATION_DENIED,
@@ -288,7 +288,7 @@ ERROR_SPECS: Final[Mapping[ErrorCode, ErrorSpec]] = MappingProxyType(
             404,
             False,
             "No dimension with that name is reachable from the requested metrics.",
-            "Call describe_relation on the metric to list its dimensions.",
+            "Call describe_object on the metric to list its dimensions.",
         ),
         C.AMBIGUOUS_NAME: ErrorSpec(
             F.RELATION_DENIED,
@@ -321,7 +321,7 @@ ERROR_SPECS: Final[Mapping[ErrorCode, ErrorSpec]] = MappingProxyType(
             403,
             False,
             "You can see this object but your role may not query it.",
-            "Call explain_grants on the object to see which grant is missing.",
+            "Call check_access on the object to see which grant is missing.",
         ),
         C.COLUMN_DENIED: ErrorSpec(
             F.COLUMN_DENIED,
@@ -329,7 +329,7 @@ ERROR_SPECS: Final[Mapping[ErrorCode, ErrorSpec]] = MappingProxyType(
             403,
             False,
             "A referenced column or field is not granted to your role.",
-            "Remove the column named in details.column, or call explain_grants on the relation.",
+            "Remove the column named in details.column, or call check_access on the relation.",
         ),
         C.ROW_POLICY_MISSING: ErrorSpec(
             F.RELATION_DENIED,
@@ -337,7 +337,7 @@ ERROR_SPECS: Final[Mapping[ErrorCode, ErrorSpec]] = MappingProxyType(
             403,
             False,
             "The relation requires a row rule and your role has none, so access is denied.",
-            "Ask an administrator to add a row rule for your role; explain_grants shows the gap.",
+            "Ask an administrator to add a row rule for your role; check_access shows the gap.",
         ),
         C.ATTRIBUTE_MISSING: ErrorSpec(
             F.RELATION_DENIED,
@@ -361,7 +361,7 @@ ERROR_SPECS: Final[Mapping[ErrorCode, ErrorSpec]] = MappingProxyType(
             422,
             False,
             "The semantic query is not valid for these metrics and dimensions.",
-            "Fix the part named in details; describe_relation on a metric lists valid inputs.",
+            "Fix the part named in details; describe_object on a metric lists valid inputs.",
         ),
         C.INVALID_GRAIN: ErrorSpec(
             F.SEMANTIC,
@@ -377,7 +377,7 @@ ERROR_SPECS: Final[Mapping[ErrorCode, ErrorSpec]] = MappingProxyType(
             422,
             False,
             "A dimension or filter cannot be reached from a metric's dataset.",
-            "Use dimensions listed by describe_relation for every requested metric.",
+            "Use dimensions listed by describe_object for every requested metric.",
         ),
         C.AMBIGUOUS_JOIN_PATH: ErrorSpec(
             F.SEMANTIC,
@@ -433,7 +433,7 @@ ERROR_SPECS: Final[Mapping[ErrorCode, ErrorSpec]] = MappingProxyType(
             502,
             False,
             "The backend rejected the generated statement.",
-            "Check the message; explain_query shows the SQL that was sent.",
+            "Check the message; explain_plan shows the SQL that was sent.",
         ),
         C.CONFIG_INVALID: ErrorSpec(
             F.CONFIG,

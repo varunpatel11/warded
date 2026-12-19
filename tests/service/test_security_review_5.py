@@ -54,7 +54,7 @@ from warded.audit.sinks import MemorySink
 from warded.config import LoadedConfig
 from warded.config.models import LimitsConfig
 from warded.context import Credentials
-from warded.contracts import TOOL_MODELS, QuerySqlRequest
+from warded.contracts import TOOL_MODELS, RunSqlRequest
 from warded.errors import ErrorCode, WardedError
 from warded.sandbox import OWNER_LOCK, _Zygote, sweep_runtimes
 from warded.service import Warded
@@ -99,7 +99,7 @@ def _sql(extra: str = "") -> str:
     return f"SELECT email FROM customers WHERE name = '{MARKER}'{extra}"
 
 
-def _mcp_call(arguments: dict[str, Any], tool: str = "query_sql") -> dict[str, Any]:
+def _mcp_call(arguments: dict[str, Any], tool: str = "run_sql") -> dict[str, Any]:
     return {
         "jsonrpc": "2.0",
         "id": 7,
@@ -290,15 +290,15 @@ def test_n1_a_body_within_the_value_limit_parses_to_a_bounded_size(
 # =========================================================================== N1: REST
 
 TOOL_NAMES = {
-    "/v1/query/sql": "query_sql",
-    "/v1/query/semantic": "query_semantic",
-    "/v1/explain/query": "explain_query",
-    "/v1/explain/grants": "explain_grants",
+    "/v1/run/sql": "run_sql",
+    "/v1/run/metrics": "run_metrics",
+    "/v1/explain/plan": "explain_plan",
+    "/v1/check/access": "check_access",
 }
 
 
 @pytest.mark.parametrize(
-    "path", ["/v1/query/sql", "/v1/query/semantic", "/v1/explain/query", "/v1/explain/grants"]
+    "path", ["/v1/run/sql", "/v1/run/metrics", "/v1/explain/plan", "/v1/check/access"]
 )
 @pytest.mark.parametrize(
     "auth",
@@ -341,7 +341,7 @@ def test_n1_rest_counts_a_known_callers_body_before_parsing_it(
     app, sink = make_app(config=with_project(demo_config, limits={"max_request_values": 100}))
     client = TestClient(rest.create_app(app))
     many = json.dumps({"sql": _sql(), "source": "shop", "x": [0] * 100}).encode()
-    response = client.post("/v1/query/sql", content=many, headers={**JSON, **bearer("ana")})
+    response = client.post("/v1/run/sql", content=many, headers={**JSON, **bearer("ana")})
     assert response.status_code == 400
     detail = response.json()
     assert detail["code"] == "INVALID_REQUEST"
@@ -354,13 +354,13 @@ def test_n1_rest_counts_a_known_callers_body_before_parsing_it(
     fits = {"sql": "SELECT count(*) FROM customers WHERE id IN (" + ",".join(["1"] * 90) + ")"}
     fits_body = json.dumps({**fits, "source": "shop"}).encode()
     assert json_values(fits_body) < 100
-    ok = client.post("/v1/query/sql", content=fits_body, headers={**JSON, **bearer("ana")})
+    ok = client.post("/v1/run/sql", content=fits_body, headers={**JSON, **bearer("ana")})
     assert ok.status_code == 200 and ok.json()["rows"] == [[1]]
     semantic = {
         "metrics": ["revenue"],
         "filters": [{"field": "orders.status", "op": "in", "value": ["completed"] * 80}],
     }
-    answer = client.post("/v1/query/semantic", json=semantic, headers=bearer("ana"))
+    answer = client.post("/v1/run/metrics", json=semantic, headers=bearer("ana"))
     assert answer.status_code == 200, answer.text
 
 
@@ -370,8 +370,8 @@ def test_n1_rest_refuses_the_reviews_body_unparsed_with_the_default_limits(
     app, sink = make_app()
     client = TestClient(rest.create_app(app))
     raw = _amplifying({"sql": _sql(), "x": "__pad__"}, (1 << 20) - 64)  # under 1 MiB
-    nobody = client.post("/v1/query/sql", content=raw, headers=JSON)
-    known = client.post("/v1/query/sql", content=raw, headers={**JSON, **bearer("ana")})
+    nobody = client.post("/v1/run/sql", content=raw, headers=JSON)
+    known = client.post("/v1/run/sql", content=raw, headers={**JSON, **bearer("ana")})
     assert (nobody.status_code, known.status_code) == (401, 400)
     assert known.json()["details"]["limit"] == "max_request_values"
     assert parsed == []
@@ -384,10 +384,10 @@ def test_n1_rest_reads_json_as_utf8_only(make_app: Make) -> None:
     query = {"sql": "SELECT 1 AS x", "source": "shop"}
     for encoding in ("utf-16", "utf-32"):  # json.loads would decode both (RFC 8259: UTF-8)
         body = json.dumps(query).encode(encoding)
-        response = client.post("/v1/query/sql", content=body, headers={**JSON, **bearer("ana")})
+        response = client.post("/v1/run/sql", content=body, headers={**JSON, **bearer("ana")})
         assert response.status_code == 400 and response.json()["code"] == "INVALID_REQUEST"
     with_bom = b"\xef\xbb\xbf" + json.dumps(query).encode()  # as json.loads accepts it
-    response = client.post("/v1/query/sql", content=with_bom, headers={**JSON, **bearer("ana")})
+    response = client.post("/v1/run/sql", content=with_bom, headers={**JSON, **bearer("ana")})
     assert response.status_code == 200 and response.json()["rows"] == [[1]]
 
 
@@ -398,19 +398,17 @@ def test_n1_the_service_never_tokenizes_an_unknown_callers_sql(
     nobody = Credentials(surface=Surface.PYTHON, bearer_token="nope")
     sql = _sql()
     with pytest.raises(WardedError) as refused:
-        app.query_sql(nobody, QuerySqlRequest(sql=sql, source="shop"))
+        app.run_sql(nobody, RunSqlRequest(sql=sql, source="shop"))
     assert refused.value.code is ErrorCode.UNAUTHENTICATED
     with pytest.raises(WardedError) as invalid:  # invalid arguments, checked first
-        app.call("query_sql", nobody, {"sql": sql, "bogus": 1})
+        app.call("run_sql", nobody, {"sql": sql, "bogus": 1})
     assert invalid.value.code is ErrorCode.INVALID_REQUEST
     assert parsed == []
     raw = "sha256-raw:" + hashlib.sha256(sql.encode()).hexdigest()
     assert [(e.principal, e.sql_fingerprint, e.sql) for e in sink.events] == [(None, raw, None)] * 2
     # A known caller's refused SQL is still recorded from its tokens.
     with pytest.raises(WardedError):
-        app.call(
-            "query_sql", Credentials(Surface.PYTHON, local_subject="ana"), {"sql": sql, "x": 1}
-        )
+        app.call("run_sql", Credentials(Surface.PYTHON, local_subject="ana"), {"sql": sql, "x": 1})
     assert parsed == ["tokenize"]
     assert sink.events[-1].sql_fingerprint is not None
     assert sink.events[-1].sql_fingerprint.startswith("sha256-tokens:")
@@ -504,7 +502,7 @@ def test_n1_mcp_still_serves_known_callers_and_only_the_health_check_is_open(
     assert [t["name"] for t in tools.json()["result"]["tools"]] == list(TOOL_MODELS)
     assert rows.status_code == 200
     assert rows.json()["result"]["structuredContent"]["rows"] == [["***"], ["***"]]
-    assert [e.tool for e in sink.events] == ["query_sql"]  # health, unknown paths: no record
+    assert [e.tool for e in sink.events] == ["run_sql"]  # health, unknown paths: no record
 
 
 @pytest.mark.parametrize(
@@ -558,7 +556,7 @@ def test_n1_a_client_that_leaves_mid_body_is_handled_quietly(
     app, sink = make_app()
     headers = {**MCP, **(bearer(who) if who else {})}
     for api, path, tool in (
-        (rest.create_app(app), "/v1/query/sql", "query_sql"),
+        (rest.create_app(app), "/v1/run/sql", "run_sql"),
         (build_http_app(app), "/mcp", "/mcp"),
     ):
         before = len(sink.events)
@@ -658,7 +656,7 @@ async def _real_client(url: str, headers: dict[str, str]) -> tuple[list[str], An
     ):
         tools = await client.list_tools()
         result = await client.call_tool(
-            "query_sql",
+            "run_sql",
             {"sql": "SELECT email FROM customers ORDER BY id LIMIT 2", "source": "shop"},
         )
         return [tool.name for tool in tools.tools], result.structured_content
@@ -761,13 +759,13 @@ def test_fa_this_sandboxs_runtime_directory_holds_its_owner_lock() -> None:
 _KILLED_TOGETHER = """
 import json, sys, time
 from warded.context import Credentials
-from warded.contracts import QuerySqlRequest
+from warded.contracts import RunSqlRequest
 from warded.sandbox import _Zygote
 from warded.service import Warded
 from warded.types import Surface
 
 app = Warded.from_project(sys.argv[1], environ={})
-app.query_sql(Credentials(Surface.PYTHON, local_subject="ada"), QuerySqlRequest(sql="SELECT 1"))
+app.run_sql(Credentials(Surface.PYTHON, local_subject="ada"), RunSqlRequest(sql="SELECT 1"))
 (worker,) = app._components.sandbox._idle
 spill = worker.spill / "source-marketing"
 spill.mkdir()

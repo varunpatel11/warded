@@ -89,7 +89,7 @@ def principals(demo_config: LoadedConfig) -> dict[str, Principal]:
 
 @pytest.fixture
 def make_ctx(principals: dict[str, Principal]) -> Callable[..., CallContext]:
-    """``make_ctx("ana")`` or ``make_ctx("ada", role="analyst", tool="query_sql")``."""
+    """``make_ctx("ana")`` or ``make_ctx("ada", role="analyst", tool="run_sql")``."""
 
     def _make(subject: str, *, role: str | None = None, tool: str = "test") -> CallContext:
         p = principals[subject]

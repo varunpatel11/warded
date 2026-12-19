@@ -19,13 +19,13 @@ from warded.config import LoadedConfig
 from warded.config.models import RoleLimits
 from warded.context import CallContext, Credentials
 from warded.contracts import (
-    AuditGrantsRequest,
-    DescribeRelationRequest,
-    ExplainGrantsRequest,
-    ExplainQueryRequest,
+    CheckAccessRequest,
+    DescribeObjectRequest,
+    ExplainPlanRequest,
     ListNamespaceRequest,
-    QuerySemanticRequest,
-    QuerySqlRequest,
+    ReviewGrantsRequest,
+    RunMetricsRequest,
+    RunSqlRequest,
     SearchGlossaryRequest,
     SemanticQuerySpec,
     WhoAmIRequest,
@@ -95,16 +95,16 @@ def test_local_identity_needs_allow_local(make_app: MakeApp, demo_config: Loaded
 
 def test_sql_is_masked_annotated_and_audited(make_app: MakeApp) -> None:
     app, sink = make_app()
-    result = app.query_sql(
+    result = app.run_sql(
         as_("ana"),
-        QuerySqlRequest(
+        RunSqlRequest(
             sql="SELECT email FROM customers WHERE country = 'DE' LIMIT 3", source="shop"
         ),
     )
     assert result.rows and all(r == ["***"] for r in result.rows)
     assert result.annotations.masked_columns == ["email"]
     (event,) = sink.events
-    assert event.outcome == "ok" and event.tool == "query_sql" and event.mode is QueryMode.SQL
+    assert event.outcome == "ok" and event.tool == "run_sql" and event.mode is QueryMode.SQL
     assert event.pinned_source == "shop"
     assert event.relations == ["shop.default.main.customers"]
     assert event.masked_columns == ["shop.default.main.customers.email"]
@@ -118,8 +118,8 @@ def test_denied_column_is_audited_with_names_before_authorization(make_app: Make
     app, sink = make_app()
     err = raises(
         ErrorCode.COLUMN_DENIED,
-        lambda: app.query_sql(
-            as_("ana"), QuerySqlRequest(sql="SELECT unit_cost FROM products", source="shop")
+        lambda: app.run_sql(
+            as_("ana"), RunSqlRequest(sql="SELECT unit_cost FROM products", source="shop")
         ),
     )
     (event,) = sink.events
@@ -131,8 +131,8 @@ def test_denied_column_is_audited_with_names_before_authorization(make_app: Make
 
 def test_star_drops_denied_columns_and_audits_no_star_columns(make_app: MakeApp) -> None:
     app, sink = make_app()
-    result = app.query_sql(
-        as_("ana"), QuerySqlRequest(sql="SELECT * FROM products LIMIT 2", source="shop")
+    result = app.run_sql(
+        as_("ana"), RunSqlRequest(sql="SELECT * FROM products LIMIT 2", source="shop")
     )
     assert [c.name for c in result.columns] == ["id", "sku", "name", "category"]
     assert sink.events[-1].columns == []  # a star names no column
@@ -142,7 +142,7 @@ def test_guard_refusals_are_audited(make_app: MakeApp) -> None:
     app, sink = make_app()
     raises(
         ErrorCode.WRITE_DENIED,
-        lambda: app.query_sql(as_("ana"), QuerySqlRequest(sql="DELETE FROM orders", source="shop")),
+        lambda: app.run_sql(as_("ana"), RunSqlRequest(sql="DELETE FROM orders", source="shop")),
     )
     event = sink.events[-1]
     assert event.outcome == "denied" and event.objects == ["orders"]
@@ -155,7 +155,7 @@ def test_marketing_cannot_read_shop_with_sql(make_app: MakeApp) -> None:
     app, _ = make_app()
     err = raises(
         ErrorCode.UNKNOWN_RELATION,
-        lambda: app.query_sql(as_("mo"), QuerySqlRequest(sql="SELECT count(*) FROM shop.orders")),
+        lambda: app.run_sql(as_("mo"), RunSqlRequest(sql="SELECT count(*) FROM shop.orders")),
     )
     assert err.family is ErrorFamily.RELATION_DENIED
     assert "shop" not in "".join(err.candidates) and "source" not in err.details
@@ -166,8 +166,8 @@ def test_pinned_source_must_be_visible(make_app: MakeApp) -> None:
     for source in ("marketing", "nowhere", "semantic"):
         err = raises(
             ErrorCode.UNKNOWN_SOURCE,
-            lambda s=source: app.query_sql(  # type: ignore[misc]
-                as_("ana"), QuerySqlRequest(sql="SELECT 1 FROM campaigns", source=s)
+            lambda s=source: app.run_sql(  # type: ignore[misc]
+                as_("ana"), RunSqlRequest(sql="SELECT 1 FROM campaigns", source=s)
             ),
         )
         assert "marketing" not in err.candidates
@@ -176,32 +176,32 @@ def test_pinned_source_must_be_visible(make_app: MakeApp) -> None:
 def test_sql_length_is_limited(make_app: MakeApp, demo_config: LoadedConfig) -> None:
     app, _ = make_app(config=with_project(demo_config, limits={"max_sql_chars": 100}))
     sql = "SELECT id FROM orders WHERE " + " OR ".join(["id = 1"] * 20)
-    raises(ErrorCode.INVALID_REQUEST, lambda: app.query_sql(as_("ana"), QuerySqlRequest(sql=sql)))
+    raises(ErrorCode.INVALID_REQUEST, lambda: app.run_sql(as_("ana"), RunSqlRequest(sql=sql)))
 
 
 def test_pagination_follows_cursors(make_app: MakeApp) -> None:
     app, _ = make_app()
     sql = "SELECT id FROM orders WHERE id <= 25 ORDER BY id"
-    first = app.query_sql(as_("ana"), QuerySqlRequest(sql=sql, source="shop", page_size=10))
+    first = app.run_sql(as_("ana"), RunSqlRequest(sql=sql, source="shop", page_size=10))
     assert first.page.has_more and first.page.next_cursor
-    second = app.query_sql(as_("ana"), QuerySqlRequest(cursor=first.page.next_cursor))
+    second = app.run_sql(as_("ana"), RunSqlRequest(cursor=first.page.next_cursor))
     assert second.page.offset == 10 and [r[0] for r in second.rows] == list(range(11, 21))
-    third = app.query_sql(as_("ana"), QuerySqlRequest(cursor=second.page.next_cursor))
+    third = app.run_sql(as_("ana"), RunSqlRequest(cursor=second.page.next_cursor))
     assert third.page.returned == 5 and third.page.next_cursor is None
     assert third.page.total_rows == 25
     raises(
         ErrorCode.INVALID_CURSOR,
-        lambda: app.query_sql(
-            as_("ana"), QuerySqlRequest(sql="SELECT 2", cursor=first.page.next_cursor)
+        lambda: app.run_sql(
+            as_("ana"), RunSqlRequest(sql="SELECT 2", cursor=first.page.next_cursor)
         ),
     )
     raises(
         ErrorCode.INVALID_CURSOR,
-        lambda: app.query_sql(as_("mo"), QuerySqlRequest(cursor=first.page.next_cursor)),
+        lambda: app.run_sql(as_("mo"), RunSqlRequest(cursor=first.page.next_cursor)),
     )
     raises(
         ErrorCode.INVALID_CURSOR,
-        lambda: app.query_semantic(as_("ana"), QuerySemanticRequest(cursor=first.page.next_cursor)),
+        lambda: app.run_metrics(as_("ana"), RunMetricsRequest(cursor=first.page.next_cursor)),
     )
 
 
@@ -209,11 +209,11 @@ def test_max_rows_stops_pages_and_marks_truncation(
     make_app: MakeApp, demo_config: LoadedConfig
 ) -> None:
     app, sink = make_app(config=with_project(demo_config, limits={"max_rows": 12}))
-    first = app.query_sql(
+    first = app.run_sql(
         as_("ana"),
-        QuerySqlRequest(sql="SELECT id FROM orders ORDER BY id", source="shop", page_size=10),
+        RunSqlRequest(sql="SELECT id FROM orders ORDER BY id", source="shop", page_size=10),
     )
-    second = app.query_sql(as_("ana"), QuerySqlRequest(cursor=first.page.next_cursor))
+    second = app.run_sql(as_("ana"), RunSqlRequest(cursor=first.page.next_cursor))
     assert second.page.returned == 2 and second.annotations.truncated
     assert second.annotations.truncated_reason == "max_rows"
     assert second.page.next_cursor is None and sink.events[-1].truncated
@@ -234,7 +234,7 @@ def test_role_limits_only_narrow(demo_config: LoadedConfig, make_app: MakeApp) -
     assert app.limits_for("marketing").max_rows == 1000
     assert app.limits_for("marketing").statement_timeout_s == 2
     assert app.limits_for("unknown-role").max_rows == 1000
-    result = app.query_sql(as_("ana"), QuerySqlRequest(sql="SELECT id FROM orders"))
+    result = app.run_sql(as_("ana"), RunSqlRequest(sql="SELECT id FROM orders"))
     assert result.page.returned == 5 and result.annotations.truncated
 
 
@@ -253,7 +253,7 @@ def test_role_statement_timeout_reaches_the_connectors(
     )
     err = raises(
         ErrorCode.TIMEOUT,
-        lambda: app.query_sql(as_("mo"), QuerySqlRequest(sql=slow, source="marketing")),
+        lambda: app.run_sql(as_("mo"), RunSqlRequest(sql=slow, source="marketing")),
     )
     assert err.family is ErrorFamily.LIMIT_EXCEEDED
 
@@ -263,7 +263,7 @@ def test_role_statement_timeout_reaches_the_connectors(
 
 def test_semantic_query_and_unresolved_names(make_app: MakeApp) -> None:
     app, sink = make_app()
-    result = app.query_semantic(as_("ana"), QuerySemanticRequest(metrics=["revenue"]))
+    result = app.run_metrics(as_("ana"), RunMetricsRequest(metrics=["revenue"]))
     assert result.page.returned == 1
     event = sink.events[-1]
     assert event.mode is QueryMode.SEMANTIC and event.semantic is not None
@@ -271,41 +271,39 @@ def test_semantic_query_and_unresolved_names(make_app: MakeApp) -> None:
     assert event.relations == ["shop.default.main.order_items", "shop.default.main.orders"]
     raises(
         ErrorCode.UNKNOWN_METRIC,
-        lambda: app.query_semantic(as_("ana"), QuerySemanticRequest(metrics=["revnue"])),
+        lambda: app.run_metrics(as_("ana"), RunMetricsRequest(metrics=["revnue"])),
     )
     assert sink.events[-1].unresolved == ["revnue"]
     raises(  # explicitly denied for marketing, so it is invisible: unknown, not denied
         ErrorCode.UNKNOWN_METRIC,
-        lambda: app.query_semantic(as_("mo"), QuerySemanticRequest(metrics=["gross_margin"])),
+        lambda: app.run_metrics(as_("mo"), RunMetricsRequest(metrics=["gross_margin"])),
     )
 
 
 def test_semantic_cursor_replays_the_original_spec(make_app: MakeApp) -> None:
     app, _ = make_app()
     spec = {"metrics": ["revenue"], "dimensions": ["orders.order_date"], "time_grain": "month"}
-    whole = app.query_semantic(as_("ana"), QuerySemanticRequest.model_validate(spec))
+    whole = app.run_metrics(as_("ana"), RunMetricsRequest.model_validate(spec))
     total = whole.page.returned
     assert total > 10 and not whole.page.has_more
-    first = app.query_semantic(
-        as_("ana"), QuerySemanticRequest.model_validate({**spec, "page_size": 10})
-    )
+    first = app.run_metrics(as_("ana"), RunMetricsRequest.model_validate({**spec, "page_size": 10}))
     assert first.page.next_cursor
-    second = app.query_semantic(as_("ana"), QuerySemanticRequest(cursor=first.page.next_cursor))
+    second = app.run_metrics(as_("ana"), RunMetricsRequest(cursor=first.page.next_cursor))
     assert second.page.offset == 10 and second.page.returned == total - 10
     assert first.rows + second.rows == whole.rows
     raises(
         ErrorCode.INVALID_CURSOR,
-        lambda: app.query_semantic(
+        lambda: app.run_metrics(
             as_("ana"),
-            QuerySemanticRequest(metrics=["gross_margin"], cursor=first.page.next_cursor),
+            RunMetricsRequest(metrics=["gross_margin"], cursor=first.page.next_cursor),
         ),
     )
 
 
 def test_explain_shows_fragments_policies_and_lineage(make_app: MakeApp) -> None:
     app, sink = make_app()
-    exp_ = app.explain_query(
-        as_("mo"), ExplainQueryRequest(semantic=SemanticQuerySpec(metrics=["revenue"]))
+    exp_ = app.explain_plan(
+        as_("mo"), ExplainPlanRequest(semantic=SemanticQuerySpec(metrics=["revenue"]))
     )
     assert exp_.mode is QueryMode.SEMANTIC and not exp_.federated
     # mo cannot discover shop: its scans show as the datasets that read them, with the
@@ -318,20 +316,20 @@ def test_explain_shows_fragments_policies_and_lineage(make_app: MakeApp) -> None
     assert all(p.row_predicate is None for p in exp_.policies)
     assert "main.orders" not in exp_.fragments[0].sql
     assert [line.output for line in exp_.lineage] == ["revenue"]
-    own = app.explain_query(
-        as_("mo"), ExplainQueryRequest(sql="SELECT id FROM campaigns", source="marketing")
+    own = app.explain_plan(
+        as_("mo"), ExplainPlanRequest(sql="SELECT id FROM campaigns", source="marketing")
     )
     (policy,) = own.policies  # a relation mo may discover: the predicate is shown
     assert policy.relation == "marketing.default.main.campaigns"
     assert policy.row_predicate is not None and "'EMEA'" in policy.row_predicate
-    assert exp_.next_steps[0].tool == "query_semantic"
+    assert exp_.next_steps[0].tool == "run_metrics"
     event = sink.events[-2]
     assert event.row_rules == ["region_order_items", "region_orders"]
     assert event.rows_returned is None
 
-    fed = app.explain_query(
+    fed = app.explain_plan(
         as_("ada"),
-        ExplainQueryRequest(sql="SELECT o.id FROM shop.orders o JOIN marketing.campaigns c ON 1=1"),
+        ExplainPlanRequest(sql="SELECT o.id FROM shop.orders o JOIN marketing.campaigns c ON 1=1"),
     )
     assert fed.federated and {f.source for f in fed.fragments} == {"shop", "marketing"}
     assert all(f.row_cap for f in fed.fragments) and fed.remainder_sql
@@ -364,7 +362,7 @@ def test_listing_pages_with_cursors_and_filters(make_app: MakeApp) -> None:
     path = "shop.default.main"
     first = app.list_namespace(as_("ana"), ListNamespaceRequest(path=path, page_size=3))
     assert first.total == 4 and len(first.entries) == 3 and first.next_cursor
-    assert first.next_steps[0].tool == "describe_relation"
+    assert first.next_steps[0].tool == "describe_object"
     rest = app.list_namespace(as_("ana"), ListNamespaceRequest(cursor=first.next_cursor))
     assert [e.name for e in rest.entries] == ["products"] and rest.next_cursor is None
     found = app.list_namespace(as_("ana"), ListNamespaceRequest(path=path, search="ORDER"))
@@ -373,34 +371,34 @@ def test_listing_pages_with_cursors_and_filters(make_app: MakeApp) -> None:
 
 def test_describe_physical_relation(make_app: MakeApp) -> None:
     app, _ = make_app()
-    desc = app.describe_relation(
-        as_("ana"), DescribeRelationRequest(name="shop.default.main.customers")
+    desc = app.describe_object(
+        as_("ana"), DescribeObjectRequest(name="shop.default.main.customers")
     )
     access = {c.name: c.access for c in desc.columns}
     assert access["email"] == "masked" and access["id"] == "clear" and desc.queryable
-    products = app.describe_relation(
-        as_("ana"), DescribeRelationRequest(name="shop.default.main.products", detail="detailed")
+    products = app.describe_object(
+        as_("ana"), DescribeObjectRequest(name="shop.default.main.products", detail="detailed")
     )
     assert [c.name for c in products.columns][-1] == "unit_cost"
     assert {c.name: c.access for c in products.columns}["unit_cost"] == "denied"
     preview = products.next_steps[0]
-    assert preview.tool == "query_sql" and "unit_cost" not in str(preview.arguments["sql"])
-    preview_rows = app.query_sql(
+    assert preview.tool == "run_sql" and "unit_cost" not in str(preview.arguments["sql"])
+    preview_rows = app.run_sql(
         as_("ana"),
-        QuerySqlRequest(sql=str(preview.arguments["sql"]), source=str(preview.arguments["source"])),
+        RunSqlRequest(sql=str(preview.arguments["sql"]), source=str(preview.arguments["source"])),
     )
     assert preview_rows.page.returned == 10  # the suggested call works for the role
     raises(  # marketing cannot discover shop: hidden is unknown
         ErrorCode.UNKNOWN_RELATION,
-        lambda: app.describe_relation(
-            as_("mo"), DescribeRelationRequest(name="shop.default.main.customers")
+        lambda: app.describe_object(
+            as_("mo"), DescribeObjectRequest(name="shop.default.main.customers")
         ),
     )
 
 
 def test_describe_metric_and_dataset(make_app: MakeApp) -> None:
     app, _ = make_app()
-    metric = app.describe_relation(as_("ana"), DescribeRelationRequest(name="revenue"))
+    metric = app.describe_object(as_("ana"), DescribeObjectRequest(name="revenue"))
     assert metric.metric is not None
     assert {"orders.order_date", "orders.status", "products.category"} <= set(
         metric.metric.dimensions
@@ -409,14 +407,14 @@ def test_describe_metric_and_dataset(make_app: MakeApp) -> None:
     assert "orders.order_date" in metric.metric.time_dimensions
     assert "month" in metric.metric.time_grains
     assert metric.next_steps[0].arguments == {"metrics": ["commerce.revenue"]}
-    mo_metric = app.describe_relation(as_("mo"), DescribeRelationRequest(name="revenue"))
+    mo_metric = app.describe_object(as_("mo"), DescribeObjectRequest(name="revenue"))
     assert mo_metric.metric is not None
     assert "customers.region" in mo_metric.metric.dimensions
     assert not {"customers.id", "customers.name", "customers.email"} & set(
         mo_metric.metric.dimensions
     )  # fields excluded by marketing's grant
-    dataset = app.describe_relation(
-        as_("ana"), DescribeRelationRequest(name="semantic.default.commerce.orders")
+    dataset = app.describe_object(
+        as_("ana"), DescribeObjectRequest(name="semantic.default.commerce.orders")
     )
     assert [c.name for c in dataset.columns] == ["id", "customer_id", "order_date", "status"]
     assert dataset.primary_key == ["id"]
@@ -437,20 +435,20 @@ def test_search_marks_queryable_hits(make_app: MakeApp) -> None:
     )
 
 
-def test_explain_and_audit_grants_delegate(make_app: MakeApp) -> None:
+def test_check_access_and_review_grants_delegate(make_app: MakeApp) -> None:
     app, sink = make_app()
-    out = app.explain_grants(
-        as_("ada"), ExplainGrantsRequest(object="shop.default.main.orders", principal="ana")
+    out = app.check_access(
+        as_("ada"), CheckAccessRequest(object="shop.default.main.orders", principal="ana")
     )
     assert out.subject == "ana" and sink.events[-1].on_behalf_of == "ana"
     assert sink.events[-1].objects == ["shop.default.main.orders"]
     err = raises(
         ErrorCode.PRIVILEGE_DENIED,
-        lambda: app.explain_grants(as_("ana"), ExplainGrantsRequest(principal="mo")),
+        lambda: app.check_access(as_("ana"), CheckAccessRequest(principal="mo")),
     )
     assert err.family is ErrorFamily.AUTH and sink.events[-1].outcome == "denied"
-    assert app.audit_grants(as_("ada"), AuditGrantsRequest()).entries
-    raises(ErrorCode.PRIVILEGE_DENIED, lambda: app.audit_grants(as_("ana"), AuditGrantsRequest()))
+    assert app.review_grants(as_("ada"), ReviewGrantsRequest()).entries
+    raises(ErrorCode.PRIVILEGE_DENIED, lambda: app.review_grants(as_("ana"), ReviewGrantsRequest()))
 
 
 # ---------------------------------------------------------------- dispatch and failure modes
@@ -460,14 +458,14 @@ def test_call_validates_arguments_and_audits_refusals(make_app: MakeApp) -> None
     app, sink = make_app()
     result = app.call("whoami", as_("ana"), {})
     assert result.model_dump()["subject"] == "ana"
-    err = raises(ErrorCode.INVALID_REQUEST, lambda: app.call("query_sql", as_("ana"), {"sql": 5}))
+    err = raises(ErrorCode.INVALID_REQUEST, lambda: app.call("run_sql", as_("ana"), {"sql": 5}))
     assert err.details["errors"] and "sql" in err.message
     event = sink.events[-1]
     assert event.outcome == "error" and event.principal is not None
     assert err.to_detail().query_id == event.query_id
     raises(ErrorCode.INVALID_REQUEST, lambda: app.call("whoami", as_("ana"), {"subject": "ada"}))
     raises(ErrorCode.INVALID_REQUEST, lambda: app.call("drop_table", as_("ana"), {}))
-    raises(ErrorCode.INVALID_REQUEST, lambda: app.call("query_semantic", as_("ana"), {}))
+    raises(ErrorCode.INVALID_REQUEST, lambda: app.call("run_metrics", as_("ana"), {}))
 
 
 def test_retired_tools_name_their_replacement(
@@ -492,7 +490,7 @@ def test_unexpected_exceptions_become_internal_error(make_app: MakeApp) -> None:
     app, sink = make_app(executor=ExplodingExecutor())
     err = raises(
         ErrorCode.INTERNAL_ERROR,
-        lambda: app.query_sql(as_("ana"), QuerySqlRequest(sql="SELECT id FROM orders")),
+        lambda: app.run_sql(as_("ana"), RunSqlRequest(sql="SELECT id FROM orders")),
     )
     assert "hunter2" not in err.to_detail().model_dump_json()
     assert sink.events[-1].outcome == "error" and sink.events[-1].stage == "internal"
@@ -513,7 +511,7 @@ def test_required_audit_fails_closed(make_app: MakeApp, demo_config: LoadedConfi
     raises(ErrorCode.INTERNAL_ERROR, lambda: app.whoami(as_("ana"), WhoAmIRequest()))
     raises(  # a query result is never returned without its audit record
         ErrorCode.INTERNAL_ERROR,
-        lambda: app.query_sql(as_("ana"), QuerySqlRequest(sql="SELECT 1 AS one")),
+        lambda: app.run_sql(as_("ana"), RunSqlRequest(sql="SELECT 1 AS one")),
     )
     relaxed, _ = make_app(
         config=with_project(demo_config, audit={"required": False}), audit=BrokenSink()
@@ -539,18 +537,18 @@ def test_admission_is_bounded_per_principal(make_app: MakeApp, demo_config: Load
 
         def execute(self, plan: Plan, ctx: CallContext) -> RawResult:
             try:
-                holder["app"].query_sql(as_("ana"), QuerySqlRequest(sql="SELECT id FROM orders"))
+                holder["app"].run_sql(as_("ana"), RunSqlRequest(sql="SELECT id FROM orders"))
             except WardedError as exc:
                 inner.append(exc)
             return RawResult(columns=(), rows=[], has_more=False, truncated=False)
 
     app, _ = make_app(config=config, executor=ReentrantExecutor())
     holder["app"] = app
-    app.query_sql(as_("ana"), QuerySqlRequest(sql="SELECT id FROM orders"))
+    app.run_sql(as_("ana"), RunSqlRequest(sql="SELECT id FROM orders"))
     (busy,) = inner
     assert busy.code is ErrorCode.BUSY and busy.retry_after_s and busy.spec.retryable
     assert busy.details["scope"] == "principal"
-    assert app.query_sql(as_("ana"), QuerySqlRequest(sql="SELECT id FROM orders")) is not None
+    assert app.run_sql(as_("ana"), RunSqlRequest(sql="SELECT id FROM orders")) is not None
 
 
 def test_admission_is_bounded_globally(make_app: MakeApp, demo_config: LoadedConfig) -> None:
@@ -567,14 +565,14 @@ def test_admission_is_bounded_globally(make_app: MakeApp, demo_config: LoadedCon
 
     app, _ = make_app(config=config, executor=BlockingExecutor())
     worker = threading.Thread(
-        target=app.query_sql, args=(as_("ana"), QuerySqlRequest(sql="SELECT id FROM orders"))
+        target=app.run_sql, args=(as_("ana"), RunSqlRequest(sql="SELECT id FROM orders"))
     )
     worker.start()
     try:
         assert started.wait(5)
         err = raises(
             ErrorCode.BUSY,
-            lambda: app.query_sql(as_("mo"), QuerySqlRequest(sql="SELECT id FROM campaigns")),
+            lambda: app.run_sql(as_("mo"), RunSqlRequest(sql="SELECT id FROM campaigns")),
         )
         assert err.details["scope"] == "server"
         assert app.whoami(as_("mo"), WhoAmIRequest()).subject == "mo"  # discovery is not admitted

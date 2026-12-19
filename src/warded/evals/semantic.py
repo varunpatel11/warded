@@ -1,8 +1,8 @@
 """Semantic correctness runner. Owner: WP-7.
 
 For each case in ``semantic_cases.yaml``: map the neutral ``semantic_query`` to a
-``QuerySemanticRequest`` (``role`` from the case; principal = the demo principal bound
-to that role), run it through ``Warded.query_semantic`` (all pages), then compare:
+``RunMetricsRequest`` (``role`` from the case; principal = the demo principal bound
+to that role), run it through ``Warded.run_metrics`` (all pages), then compare:
 
 - refusals: ``expected.error: access_denied`` passes on any error in family
   RELATION_DENIED or COLUMN_DENIED;
@@ -28,7 +28,7 @@ import yaml
 from pydantic import JsonValue, ValidationError
 
 from warded.config.loader import LoadedConfig
-from warded.contracts import QuerySemanticRequest
+from warded.contracts import RunMetricsRequest
 from warded.errors import ErrorFamily, WardedError
 from warded.evals._common import (
     FetchedResult,
@@ -92,7 +92,7 @@ def _run_case(
 
     try:
         subject = principal_for_role(config, role, overrides).subject
-        request = QuerySemanticRequest.model_validate(
+        request = RunMetricsRequest.model_validate(
             {**_strip_nulls(query), "role": role, "page_size": page_size}
         )
     except (ValueError, ValidationError) as exc:
@@ -100,11 +100,11 @@ def _run_case(
     credentials = local_credentials(subject)
 
     try:
-        first = app.query_semantic(credentials, request)
+        first = app.run_metrics(credentials, request)
         fetched = collect_pages(
             first,
-            lambda cursor: app.query_semantic(
-                credentials, QuerySemanticRequest(cursor=cursor, role=role)
+            lambda cursor: app.run_metrics(
+                credentials, RunMetricsRequest(cursor=cursor, role=role)
             ),
         )
     except WardedError as err:

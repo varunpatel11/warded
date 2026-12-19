@@ -20,11 +20,11 @@ from typing import Literal, Protocol, runtime_checkable
 from warded.audit.events import AuditEvent
 from warded.context import CallContext, Credentials, Principal
 from warded.contracts import (
-    AuditGrantsRequest,
-    AuditGrantsResponse,
-    ExplainGrantsRequest,
+    CheckAccessRequest,
     GrantExplanation,
     LintFinding,
+    ReviewGrantsRequest,
+    ReviewGrantsResponse,
     SearchHit,
     SemanticQuerySpec,
 )
@@ -295,13 +295,11 @@ class PolicyEngine(Protocol):
         CROSS_SOURCE_DENIED, ROW_POLICY_MISSING, ATTRIBUTE_MISSING."""
         ...
 
-    def explain_grants(
-        self, ctx: CallContext, request: ExplainGrantsRequest
-    ) -> GrantExplanation: ...
+    def check_access(self, ctx: CallContext, request: CheckAccessRequest) -> GrantExplanation: ...
 
-    def audit_grants(
-        self, ctx: CallContext, request: AuditGrantsRequest
-    ) -> AuditGrantsResponse: ...
+    def review_grants(
+        self, ctx: CallContext, request: ReviewGrantsRequest
+    ) -> ReviewGrantsResponse: ...
 
     def lint(self) -> Sequence[LintFinding]:
         """Dangling references, wildcard grants, missing row rules, unmasked tagged columns,

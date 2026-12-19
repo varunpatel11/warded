@@ -89,7 +89,7 @@ def test_mcp_call_returns_structured_content_with_local_identity(demo_app: DemoA
     app, sink = demo_app
     result = call_mcp(
         app,
-        "query_sql",
+        "run_sql",
         {"sql": "SELECT email FROM customers ORDER BY id LIMIT 2", "source": "shop"},
     )
     assert not result.is_error and result.structured_content is not None
@@ -97,14 +97,14 @@ def test_mcp_call_returns_structured_content_with_local_identity(demo_app: DemoA
     assert result.structured_content["annotations"]["masked_columns"] == ["email"]
     assert json.loads(result.content[0].text) == result.structured_content  # type: ignore[union-attr]
     (event,) = sink.events
-    assert event.surface is Surface.MCP and event.tool == "query_sql"
+    assert event.surface is Surface.MCP and event.tool == "run_sql"
     assert event.principal is not None and event.principal.subject == "ana"
     assert event.principal.auth_method is AuthMethod.LOCAL
 
 
 def test_mcp_caller_errors_are_tool_results(demo_app: DemoApp) -> None:
     app, sink = demo_app
-    result = call_mcp(app, "query_sql", {"sql": "SELECT unit_cost FROM products", "source": "shop"})
+    result = call_mcp(app, "run_sql", {"sql": "SELECT unit_cost FROM products", "source": "shop"})
     assert result.is_error and result.structured_content is not None
     assert result.structured_content["code"] == "COLUMN_DENIED"
     assert result.structured_content["query_id"] == sink.events[-1].query_id
@@ -123,7 +123,7 @@ def test_mcp_internal_errors_use_the_protocol_error_channel(
 ) -> None:
     app, sink = make_demo_app(components={"executor": ExplodingExecutor()})
     with pytest.raises(MCPError) as exc:
-        call_mcp(app, "query_sql", {"sql": "SELECT id FROM orders", "source": "shop"})
+        call_mcp(app, "run_sql", {"sql": "SELECT id FROM orders", "source": "shop"})
     assert exc.value.code == -32603 and "secret" not in exc.value.message
     assert exc.value.data == {"query_id": sink.events[-1].query_id}
 
@@ -219,7 +219,7 @@ def test_rest_routes_pass_arguments_and_bearer(demo_app: DemoApp) -> None:
     assert event.principal.auth_method is AuthMethod.STATIC_TOKEN
 
     rows = client.post(
-        "/v1/query/sql",
+        "/v1/run/sql",
         json={"sql": "SELECT email FROM customers ORDER BY id", "source": "shop", "page_size": 2},
         headers=bearer("ana"),
     )
@@ -234,7 +234,7 @@ def test_rest_routes_pass_arguments_and_bearer(demo_app: DemoApp) -> None:
     assert found.status_code == 200
     assert {h["kind"] for h in found.json()["hits"]} <= {"metric", "field"}
     described = client.get(
-        "/v1/relations/shop.default.main.orders",
+        "/v1/objects/shop.default.main.orders",
         params={"detail": "detailed"},
         headers=bearer("ana"),
     )
@@ -247,17 +247,17 @@ def test_rest_maps_errors_to_status_codes(
     app, sink = demo_app
     client = TestClient(create_app(app))
     denied = client.post(
-        "/v1/query/sql",
+        "/v1/run/sql",
         json={"sql": "SELECT unit_cost FROM products", "source": "shop"},
         headers=bearer("ana"),
     )
     assert denied.status_code == 403 and denied.json()["code"] == "COLUMN_DENIED"
     assert denied.json()["query_id"] == sink.events[-1].query_id
-    privilege = client.get("/v1/audit/grants", headers=bearer("ana"))
+    privilege = client.get("/v1/review/grants", headers=bearer("ana"))
     assert privilege.status_code == 403 and privilege.json()["code"] == "PRIVILEGE_DENIED"
-    bad = client.post("/v1/query/sql", json=["not", "an", "object"], headers=bearer("ana"))
+    bad = client.post("/v1/run/sql", json=["not", "an", "object"], headers=bearer("ana"))
     assert bad.status_code == 400 and bad.json()["code"] == "INVALID_REQUEST"
-    nobody = client.post("/v1/query/sql", json={"sql": "SELECT 1"})
+    nobody = client.post("/v1/run/sql", json={"sql": "SELECT 1"})
     assert nobody.status_code == 401 and nobody.headers["WWW-Authenticate"] == "Bearer"
     wrong = client.get("/v1/whoami", headers={"Authorization": "Bearer not-a-demo-token"})
     assert wrong.status_code == 401
@@ -299,7 +299,7 @@ def test_rest_health_proxy_identity_and_openapi(make_demo_app: MakeDemoApp) -> N
     spec = client.get("/openapi.json").json()
     operations = {op["operationId"] for path in spec["paths"].values() for op in path.values()}
     assert operations == set(TOOL_MODELS)
-    body = spec["paths"]["/v1/query/sql"]["post"]["requestBody"]["content"]["application/json"]
+    body = spec["paths"]["/v1/run/sql"]["post"]["requestBody"]["content"]["application/json"]
     assert "sql" in body["schema"]["properties"]
 
 

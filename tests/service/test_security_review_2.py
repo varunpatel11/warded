@@ -22,9 +22,9 @@ from warded.audit.sinks import MemorySink
 from warded.config import LoadedConfig, load_project
 from warded.context import Credentials
 from warded.contracts import (
-    DescribeRelationRequest,
-    ExplainQueryRequest,
-    QuerySqlRequest,
+    DescribeObjectRequest,
+    ExplainPlanRequest,
+    RunSqlRequest,
     SearchGlossaryRequest,
 )
 from warded.errors import ErrorCode, WardedError
@@ -45,12 +45,12 @@ def app(make_app: Make) -> Warded:
 
 def _error(app: Warded, who: str, sql: str, source: str | None = None) -> WardedError:
     with pytest.raises(WardedError) as exc:
-        app.query_sql(as_(who), QuerySqlRequest(sql=sql, source=source))
+        app.run_sql(as_(who), RunSqlRequest(sql=sql, source=source))
     return exc.value
 
 
 def _rows(app: Warded, who: str, sql: str, source: str | None = None) -> list[list[object]]:
-    return app.query_sql(as_(who), QuerySqlRequest(sql=sql, source=source, page_size=1000)).rows
+    return app.run_sql(as_(who), RunSqlRequest(sql=sql, source=source, page_size=1000)).rows
 
 
 # =========================================================================== M1
@@ -150,7 +150,7 @@ def test_h1_a_hidden_source_fails_like_a_missing_one(
     missing = _error(app, who, sql.format("zzz"), source)
     _same_refusal(hidden, missing, name)
     with pytest.raises(WardedError) as explained:
-        app.explain_query(as_(who), ExplainQueryRequest(sql=sql.format(name), source=source))
+        app.explain_plan(as_(who), ExplainPlanRequest(sql=sql.format(name), source=source))
     _same_refusal(explained.value, missing, name)
 
 
@@ -366,11 +366,11 @@ def test_l1_every_rest_refusal_is_audited(
     client = _client(app)
     raw = body if isinstance(body, bytes) else json.dumps(body).encode()
     response = client.post(
-        "/v1/query/sql", content=raw, headers={**headers, "Content-Type": "application/json"}
+        "/v1/run/sql", content=raw, headers={**headers, "Content-Type": "application/json"}
     )
     assert (response.status_code, response.json()["code"]) == (status, code)
     (event,) = sink.events
-    assert (event.tool, event.surface, event.error_code) == ("query_sql", "rest", code)
+    assert (event.tool, event.surface, event.error_code) == ("run_sql", "rest", code)
     assert response.json()["query_id"] == event.query_id
     assert (event.principal.subject if event.principal else None) == subject
     if fingerprint == "tokens":
@@ -412,7 +412,7 @@ def test_n4_get_routes_take_their_own_fields_as_query_parameters(app: Warded) ->
     assert search["kinds"]["explode"] is True and search["query"]["required"] is True
     assert "kind" in namespace and "kinds" not in namespace
     assert "explode" not in namespace["kind"]
-    relation = parameters("/v1/relations/{name}")
+    relation = parameters("/v1/objects/{name}")
     assert relation["name"]["in"] == "path" and relation["detail"]["in"] == "query"
 
 
@@ -429,7 +429,7 @@ def test_n1_search_marks_fields_queryable_as_describe_does(
     ).hits
     for hit in hits:
         dataset, _, field = hit.name.rpartition(".")
-        described = app.describe_relation(as_(who), DescribeRelationRequest(name=dataset))
+        described = app.describe_object(as_(who), DescribeObjectRequest(name=dataset))
         access = {c.name: c.access for c in described.columns}[field]
         assert hit.queryable == (described.queryable and access != "denied"), hit.name
 
@@ -471,16 +471,16 @@ def test_n1_fields_excluded_for_marketing_are_not_queryable(app: Warded) -> None
 def test_n2_duckdb_only_constructs_run_in_the_federation_engine(
     app: Warded, construct: str, unpinned: str, pinned: str
 ) -> None:
-    result = app.query_sql(as_("ana"), QuerySqlRequest(sql=unpinned))
+    result = app.run_sql(as_("ana"), RunSqlRequest(sql=unpinned))
     assert result.annotations.federated
     assert any(construct in w for w in result.annotations.warnings)
     assert result.rows == _rows(app, "ana", pinned, "shop")
 
 
 def test_n2_a_positional_join_runs_in_the_federation_engine(app: Warded) -> None:
-    result = app.query_sql(
+    result = app.run_sql(
         as_("ana"),
-        QuerySqlRequest(
+        RunSqlRequest(
             sql="SELECT c.id, o.id AS oid FROM shop.customers c POSITIONAL JOIN shop.orders o"
             " ORDER BY c.id LIMIT 5"
         ),
@@ -492,8 +492,8 @@ def test_n2_a_positional_join_runs_in_the_federation_engine(app: Warded) -> None
 
 
 def test_n2_a_whole_row_reference_carries_only_governed_values(app: Warded) -> None:
-    result = app.query_sql(
-        as_("ana"), QuerySqlRequest(sql="SELECT c FROM shop.customers c ORDER BY c.id LIMIT 3")
+    result = app.run_sql(
+        as_("ana"), RunSqlRequest(sql="SELECT c FROM shop.customers c ORDER BY c.id LIMIT 3")
     )
     rows = [r[0] for r in result.rows]
     assert all(isinstance(r, dict) and r["email"] == "***" for r in rows)
@@ -512,9 +512,9 @@ def test_n2_without_federation_the_construct_is_unsupported(
 
 
 def test_n2_no_filter_is_pushed_below_an_asof_or_positional_join(app: Warded) -> None:
-    explained = app.explain_query(
+    explained = app.explain_plan(
         as_("ana"),
-        ExplainQueryRequest(
+        ExplainPlanRequest(
             sql="SELECT c.id FROM shop.customers c POSITIONAL JOIN shop.orders o"
             " WHERE o.status = 'shipped' AND c.id > 3"
         ),
@@ -536,7 +536,7 @@ def test_n2_no_filter_is_pushed_below_an_asof_or_positional_join(app: Warded) ->
 def test_n2_sql_the_source_cannot_run_as_written_runs_in_the_hub(
     app: Warded, sql: str, rows: list[list[object]]
 ) -> None:
-    result = app.query_sql(as_("ana"), QuerySqlRequest(sql=sql))
+    result = app.run_sql(as_("ana"), RunSqlRequest(sql=sql))
     assert result.annotations.federated and result.rows == rows
     assert any("federation engine" in w for w in result.annotations.warnings)
 

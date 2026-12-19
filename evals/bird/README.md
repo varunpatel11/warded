@@ -72,7 +72,7 @@ ORACLE=1 uv run python bird_runner.py run --predictor baseline_predictors:oracle
 `warded_executor.py` writes a throwaway warded project per database (one SQLite source
 named after the `db_id`, an `admin` role with a wildcard grant and an explicit
 `allow_all` row rule, a local principal, federation and audit off) and runs the
-predicted SQL through `Warded.query_sql` pinned to that source, so the guard, binding,
+predicted SQL through `Warded.run_sql` pinned to that source, so the guard, binding,
 governance, planner, read-only execution and pagination all apply. The report then
 also carries **guard compatibility**: for every question, whether the *gold* SQL is
 accepted by warded and returns the same rows as direct execution (`compatible`,

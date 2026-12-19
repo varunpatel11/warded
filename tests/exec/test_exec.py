@@ -20,7 +20,7 @@ from warded.types import DataType
 
 def _payload(**kw: object) -> CursorPayload:
     base: dict[str, object] = {
-        "tool": "query_sql", "request": {"sql": "SELECT 1"}, "offset": 100, "page_size": 100,
+        "tool": "run_sql", "request": {"sql": "SELECT 1"}, "offset": 100, "page_size": 100,
         "subject": "ana", "role": "analyst", "config_version": "v1", "issued_at": time.time(),
     }  # fmt: skip
     base.update(kw)
@@ -30,7 +30,7 @@ def _payload(**kw: object) -> CursorPayload:
 def test_cursor_round_trip_and_binding() -> None:
     codec = HmacCursorCodec(b"k" * 32, ttl_s=60)
     token = codec.encode(_payload())
-    ok = codec.decode(token, tool="query_sql", subject="ana", role="analyst", config_version="v1")
+    ok = codec.decode(token, tool="run_sql", subject="ana", role="analyst", config_version="v1")
     assert ok.offset == 100
     for kwargs, code in [
         ({"subject": "mo"}, ErrorCode.INVALID_CURSOR),
@@ -38,7 +38,7 @@ def test_cursor_round_trip_and_binding() -> None:
         ({"config_version": "v2"}, ErrorCode.CURSOR_EXPIRED),
     ]:
         args = {
-            "tool": "query_sql",
+            "tool": "run_sql",
             "subject": "ana",
             "role": "analyst",
             "config_version": "v1",
@@ -48,7 +48,7 @@ def test_cursor_round_trip_and_binding() -> None:
         assert exc.value.code is code
     with pytest.raises(WardedError) as exc:
         codec.decode(
-            token[:-2] + "xx", tool="query_sql", subject="ana", role="analyst", config_version="v1"
+            token[:-2] + "xx", tool="run_sql", subject="ana", role="analyst", config_version="v1"
         )
     assert exc.value.code is ErrorCode.INVALID_CURSOR
 

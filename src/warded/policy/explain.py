@@ -1,12 +1,12 @@
-"""explain_grants and audit_grants. Owner: WP-4.
+"""check_access and review_grants. Owner: WP-4.
 
-explain_grants answers in the caller's terms (``Verdict``): allowed, allowed_filtered,
+check_access answers in the caller's terms (``Verdict``): allowed, allowed_filtered,
 no_rows, discover_only, denied, not_configured, row_rule_missing, attribute_missing.
 It never names objects the caller cannot discover; ``roles_that_allow`` is filled only
 for callers holding ``audit`` or ``explain_any``. Explaining another principal needs
 ``explain_any`` and is audited with ``on_behalf_of``.
 
-audit_grants (needs ``audit``) lists, per role and grant under a path, the privileges,
+review_grants (needs ``audit``) lists, per role and grant under a path, the privileges,
 principals, excluded and masked columns, row rules, and risk flags: wildcard_grant,
 allow_all_rows, unmasked_tagged_column, restricted_tag_allowed, no_row_rule,
 view_exposed. It appends the lint findings for that path.
@@ -32,12 +32,12 @@ from warded.config.models import Grant, RoleDef
 from warded.context import CallContext
 from warded.contracts import (
     AccessEntry,
-    AuditGrantsRequest,
-    AuditGrantsResponse,
+    CheckAccessRequest,
     ColumnAccessView,
-    ExplainGrantsRequest,
     GrantExplanation,
     GrantRef,
+    ReviewGrantsRequest,
+    ReviewGrantsResponse,
     RowRuleView,
     Verdict,
 )
@@ -59,7 +59,7 @@ from warded.types import (
 if TYPE_CHECKING:
     from warded.policy.engine import PolicyEngineImpl
 
-__all__ = ["audit_grants", "explain_grants"]
+__all__ = ["check_access", "review_grants"]
 
 _ROOT = NamespacePath()
 
@@ -141,7 +141,7 @@ def _resolve(
 
 
 def _target(
-    engine: PolicyEngineImpl, ctx: CallContext, request: ExplainGrantsRequest
+    engine: PolicyEngineImpl, ctx: CallContext, request: CheckAccessRequest
 ) -> tuple[CallContext, bool]:
     """The context to evaluate for, and whether it is on someone else's behalf."""
     if request.principal is None or request.principal == ctx.subject:
@@ -169,8 +169,8 @@ def _target(
     return engine.acting_as(ctx, target, role), True
 
 
-def explain_grants(
-    engine: PolicyEngineImpl, ctx: CallContext, request: ExplainGrantsRequest
+def check_access(
+    engine: PolicyEngineImpl, ctx: CallContext, request: CheckAccessRequest
 ) -> GrantExplanation:
     target, on_behalf = _target(engine, ctx, request)
     if not target.principal.roles or engine.role_def(target) is None:
@@ -352,7 +352,7 @@ def _explain_relation(
         rules,
         [
             NextStep(
-                tool="describe_relation",
+                tool="describe_object",
                 arguments={"name": str(relation.address)},
                 why="See the columns and how to query them.",
             )
@@ -474,9 +474,9 @@ def _covered_physical(
     return out
 
 
-def audit_grants(
-    engine: PolicyEngineImpl, ctx: CallContext, request: AuditGrantsRequest
-) -> AuditGrantsResponse:
+def review_grants(
+    engine: PolicyEngineImpl, ctx: CallContext, request: ReviewGrantsRequest
+) -> ReviewGrantsResponse:
     try:
         path = NamespacePath.parse(request.path)
     except ValueError:
@@ -484,8 +484,8 @@ def audit_grants(
     if not engine.can(ctx, path, Privilege.AUDIT):
         raise WardedError(
             ErrorCode.PRIVILEGE_DENIED,
-            "audit_grants needs the audit privilege on this path.",
-            hint="Use explain_grants to see your own access.",
+            "review_grants needs the audit privilege on this path.",
+            hint="Use check_access to see your own access.",
             details={"privilege": Privilege.AUDIT.value, "path": request.path},
         )
     policies = engine.config.policies
@@ -549,4 +549,4 @@ def audit_grants(
     if path.depth:
         prefix = str(path)
         findings = [f for f in findings if prefix in f.message or prefix in f.where]
-    return AuditGrantsResponse(path=request.path, entries=entries, findings=findings)
+    return ReviewGrantsResponse(path=request.path, entries=entries, findings=findings)

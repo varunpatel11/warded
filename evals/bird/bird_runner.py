@@ -6,7 +6,7 @@ at run time into a cache directory, verifies it and extracts only the SQLite par
     python bird_runner.py download
     ORACLE=1 python bird_runner.py run --predictor baseline_predictors:oracle_predict --limit 20
     ORACLE=1 uv run python bird_runner.py run --predictor baseline_predictors:oracle_predict \\
-        --executor warded --limit 20      # through warded's query_sql + guard compatibility
+        --executor warded --limit 20      # through warded's run_sql + guard compatibility
 
 A predictor is any callable ``(question, evidence, db_id, schema_text) -> sql``.
 
@@ -716,7 +716,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         choices=["sqlite", "warded"],
         default="sqlite",
         help="sqlite: raw read-only connection (default); warded: run SQL through warded's"
-        " query_sql as admin and also report guard compatibility (needs the warded package)",
+        " run_sql as admin and also report guard compatibility (needs the warded package)",
     )
     r.add_argument(
         "--work-dir",

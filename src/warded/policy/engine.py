@@ -47,11 +47,11 @@ from warded.config.loader import LoadedConfig
 from warded.config.models import Grant, MaskRule, MaskSpec, RoleDef
 from warded.context import CallContext, Principal
 from warded.contracts import (
-    AuditGrantsRequest,
-    AuditGrantsResponse,
-    ExplainGrantsRequest,
+    CheckAccessRequest,
     GrantExplanation,
     LintFinding,
+    ReviewGrantsRequest,
+    ReviewGrantsResponse,
 )
 from warded.errors import ErrorCode, WardedError
 from warded.interfaces import Catalog, PolicyEngine, SemanticRegistry
@@ -571,7 +571,7 @@ class PolicyEngineImpl:
             raise WardedError(
                 ErrorCode.RELATION_DENIED,
                 f"Your role {ctx.role!r} can see {requested.address} but not query it.",
-                hint="Call explain_grants on the object to see why.",
+                hint="Call check_access on the object to see why.",
             )
         if not requested.columns:
             return
@@ -597,11 +597,11 @@ class PolicyEngineImpl:
 
     # ------------------------------------------------------------------ explain, lint
 
-    def explain_grants(self, ctx: CallContext, request: ExplainGrantsRequest) -> GrantExplanation:
-        return _explain.explain_grants(self, ctx, request)
+    def check_access(self, ctx: CallContext, request: CheckAccessRequest) -> GrantExplanation:
+        return _explain.check_access(self, ctx, request)
 
-    def audit_grants(self, ctx: CallContext, request: AuditGrantsRequest) -> AuditGrantsResponse:
-        return _explain.audit_grants(self, ctx, request)
+    def review_grants(self, ctx: CallContext, request: ReviewGrantsRequest) -> ReviewGrantsResponse:
+        return _explain.review_grants(self, ctx, request)
 
     def lint(self) -> Sequence[LintFinding]:
         return _lint.lint_policies(self._config, self._catalog)

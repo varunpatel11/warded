@@ -34,14 +34,12 @@ from warded.types import (
 __all__ = [
     "TOOL_MODELS",
     "AccessEntry",
-    "AuditGrantsRequest",
-    "AuditGrantsResponse",
+    "CheckAccessRequest",
     "ColumnAccessView",
     "ColumnDescription",
-    "DescribeRelationRequest",
-    "ExplainGrantsRequest",
-    "ExplainQueryRequest",
-    "ExplainQueryResponse",
+    "DescribeObjectRequest",
+    "ExplainPlanRequest",
+    "ExplainPlanResponse",
     "Filter",
     "FragmentView",
     "GrantExplanation",
@@ -55,11 +53,13 @@ __all__ = [
     "NamespaceEntry",
     "OrderBy",
     "QueryResult",
-    "QuerySemanticRequest",
-    "QuerySqlRequest",
     "RelationDescription",
     "RelationshipDescription",
+    "ReviewGrantsRequest",
+    "ReviewGrantsResponse",
     "RowRuleView",
+    "RunMetricsRequest",
+    "RunSqlRequest",
     "ScanPolicyView",
     "SearchGlossaryRequest",
     "SearchGlossaryResponse",
@@ -147,9 +147,7 @@ class ListNamespaceRequest(_Request):
 
 class NamespaceEntry(_Response):
     name: str
-    path: str = Field(
-        description="Full dotted path; pass it to list_namespace or describe_relation."
-    )
+    path: str = Field(description="Full dotted path; pass it to list_namespace or describe_object.")
     node_type: NodeType
     kind: RelationKind | None = Field(default=None, description="Set for relations.")
     description: str | None = None
@@ -171,7 +169,7 @@ class ListNamespaceResponse(_Response):
     next_steps: list[NextStep] = Field(default_factory=list)
 
 
-class DescribeRelationRequest(_Request):
+class DescribeObjectRequest(_Request):
     """Describe one table, view, model or metric: columns, types, your access, how to query it."""
 
     name: str = Field(
@@ -348,8 +346,8 @@ class SemanticQuerySpec(_Request):
     )
 
 
-class QuerySemanticRequest(SemanticQuerySpec):
-    """Run a semantic query. Prefer this over query_sql when a metric exists."""
+class RunMetricsRequest(SemanticQuerySpec):
+    """Run a semantic query. Prefer this over run_sql when a metric exists."""
 
     page_size: int | None = _PAGE_SIZE
     cursor: str | None = _CURSOR
@@ -365,7 +363,7 @@ class QuerySemanticRequest(SemanticQuerySpec):
 # =========================================================================== SQL query
 
 
-class QuerySqlRequest(_Request):
+class RunSqlRequest(_Request):
     """Run one read-only SELECT. With 'source', write that source's own SQL dialect and
     reach only its tables. Without it, write DuckDB SQL and name tables as 'source.table'
     or 'source.schema.table' to join across sources."""
@@ -390,16 +388,16 @@ class QuerySqlRequest(_Request):
         return self
 
 
-# =========================================================================== explain query
+# =========================================================================== explain plan
 
 
-class ExplainQueryRequest(_Request):
+class ExplainPlanRequest(_Request):
     """Show how a query would run, without running it: generated SQL per source, the row
     rules and masks applied for your role, and column lineage. Give 'semantic' or 'sql'."""
 
     semantic: SemanticQuerySpec | None = None
     sql: str | None = Field(default=None, max_length=MAX_SQL_CHARS)
-    source: str | None = Field(default=None, description="As in query_sql; only with 'sql'.")
+    source: str | None = Field(default=None, description="As in run_sql; only with 'sql'.")
     role: str | None = _ROLE
 
     @model_validator(mode="after")
@@ -438,7 +436,7 @@ class LineageView(_Response):
     transform: Literal["direct", "expression", "aggregate", "window"]
 
 
-class ExplainQueryResponse(_Response):
+class ExplainPlanResponse(_Response):
     query_id: str
     mode: QueryMode
     sources: list[str]
@@ -458,7 +456,7 @@ class ExplainQueryResponse(_Response):
     next_steps: list[NextStep] = Field(default_factory=list)
 
 
-# =========================================================================== explain grants
+# =========================================================================== check access
 
 Verdict = Literal[
     "allowed",  # you can query it; no row rule narrows it
@@ -472,7 +470,7 @@ Verdict = Literal[
 ]
 
 
-class ExplainGrantsRequest(_Request):
+class CheckAccessRequest(_Request):
     """Explain why you can or cannot see an object, in your own terms."""
 
     object: str | None = Field(
@@ -528,10 +526,10 @@ class GrantExplanation(_Response):
     next_steps: list[NextStep] = Field(default_factory=list)
 
 
-# =========================================================================== audit grants
+# =========================================================================== review grants
 
 
-class AuditGrantsRequest(_Request):
+class ReviewGrantsRequest(_Request):
     """Who can see what under a namespace path, with risk flags. Needs the audit privilege."""
 
     path: str = Field(default="", description="Namespace prefix; '' for everything.")
@@ -567,7 +565,7 @@ class AccessEntry(_Response):
     ] = Field(default_factory=list)
 
 
-class AuditGrantsResponse(_Response):
+class ReviewGrantsResponse(_Response):
     path: str
     entries: list[AccessEntry]
     findings: list[LintFinding] = Field(default_factory=list)
@@ -578,12 +576,12 @@ class AuditGrantsResponse(_Response):
 TOOL_MODELS: dict[str, tuple[type[BaseModel], type[BaseModel]]] = {
     "whoami": (WhoAmIRequest, WhoAmIResponse),
     "list_namespace": (ListNamespaceRequest, ListNamespaceResponse),
-    "describe_relation": (DescribeRelationRequest, RelationDescription),
+    "describe_object": (DescribeObjectRequest, RelationDescription),
     "search_glossary": (SearchGlossaryRequest, SearchGlossaryResponse),
-    "query_semantic": (QuerySemanticRequest, QueryResult),
-    "query_sql": (QuerySqlRequest, QueryResult),
-    "explain_query": (ExplainQueryRequest, ExplainQueryResponse),
-    "explain_grants": (ExplainGrantsRequest, GrantExplanation),
-    "audit_grants": (AuditGrantsRequest, AuditGrantsResponse),
+    "run_metrics": (RunMetricsRequest, QueryResult),
+    "run_sql": (RunSqlRequest, QueryResult),
+    "explain_plan": (ExplainPlanRequest, ExplainPlanResponse),
+    "check_access": (CheckAccessRequest, GrantExplanation),
+    "review_grants": (ReviewGrantsRequest, ReviewGrantsResponse),
 }
 """Tool name -> (input model, output model). Order is the deterministic tools/list order."""

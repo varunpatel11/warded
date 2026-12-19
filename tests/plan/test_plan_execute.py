@@ -271,7 +271,7 @@ def run(
         raw,
         plan,
         ctx,
-        tool="query_sql",
+        tool="run_sql",
         request=request or {"sql": "SELECT ..."},
         codec=CODEC,
         limits=LimitsConfig(),
@@ -291,7 +291,7 @@ def test_single_source_pages_through_with_signed_cursors(
         {"s1": (ORDERS, "o", "SELECT id, customer_id, status FROM main.orders")},
         output=(OutputColumn("id", DataType.INTEGER),),
     )
-    ctx = make_ctx("ana", tool="query_sql")
+    ctx = make_ctx("ana", tool="run_sql")
     seen: list[JsonValue] = []
     offset, pages = 0, 0
     while True:
@@ -305,7 +305,7 @@ def test_single_source_pages_through_with_signed_cursors(
         assert result.page.next_cursor and result.annotations.unordered_pagination is False
         assert result.next_steps[0].arguments["cursor"] == result.page.next_cursor
         payload = CODEC.decode(
-            result.page.next_cursor, tool="query_sql", subject="ana", role="analyst",
+            result.page.next_cursor, tool="run_sql", subject="ana", role="analyst",
             config_version="v1",
         )  # fmt: skip
         offset = payload.offset
@@ -318,7 +318,7 @@ def test_max_rows_truncates_without_a_cursor(conns: dict[str, _Conn], make_ctx: 
         "SELECT o.id FROM s1 ORDER BY o.id",
         {"s1": (ORDERS, "o", "SELECT id FROM main.orders")},
     )
-    ctx = make_ctx("ana", tool="query_sql")
+    ctx = make_ctx("ana", tool="run_sql")
     p = planner(max_rows=5)
     _, first = run(g, conns, ctx, p=p, page=PageSpec(offset=0, page_size=3, max_rows=5))
     assert first.page.has_more and not first.annotations.truncated

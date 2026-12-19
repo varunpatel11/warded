@@ -42,6 +42,6 @@
       "title": "Role"
     }
   },
-  "title": "ExplainGrantsRequest",
+  "title": "CheckAccessRequest",
   "type": "object"
 }

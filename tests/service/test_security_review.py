@@ -20,11 +20,11 @@ from warded.config import LoadedConfig, load_project
 from warded.connectors.base import classify_backend_error
 from warded.context import Credentials
 from warded.contracts import (
-    DescribeRelationRequest,
-    ExplainGrantsRequest,
-    ExplainQueryRequest,
-    QuerySemanticRequest,
-    QuerySqlRequest,
+    CheckAccessRequest,
+    DescribeObjectRequest,
+    ExplainPlanRequest,
+    RunMetricsRequest,
+    RunSqlRequest,
     SemanticQuerySpec,
 )
 from warded.errors import ErrorCode, WardedError
@@ -45,12 +45,12 @@ def app(make_app: Make) -> Warded:
 
 
 def _sql(app: Warded, who: str, sql: str, source: str | None = None) -> list[list[object]]:
-    return app.query_sql(as_(who), QuerySqlRequest(sql=sql, source=source, page_size=1000)).rows
+    return app.run_sql(as_(who), RunSqlRequest(sql=sql, source=source, page_size=1000)).rows
 
 
 def _code(app: Warded, who: str, sql: str, source: str | None = None) -> ErrorCode:
     with pytest.raises(WardedError) as exc:
-        app.query_sql(as_(who), QuerySqlRequest(sql=sql, source=source))
+        app.run_sql(as_(who), RunSqlRequest(sql=sql, source=source))
     return exc.value.code
 
 
@@ -58,9 +58,9 @@ def _code(app: Warded, who: str, sql: str, source: str | None = None) -> ErrorCo
 
 
 def test_f1_recursive_self_reference_reads_the_governed_table(app: Warded) -> None:
-    rows = app.query_sql(
+    rows = app.run_sql(
         as_("mo"),
-        QuerySqlRequest(
+        RunSqlRequest(
             sql="WITH RECURSIVE campaigns AS (SELECT * FROM campaigns) SELECT * FROM campaigns",
             source="marketing",
         ),
@@ -102,9 +102,9 @@ def test_f1_unpinned_query_with_a_self_shadowing_cte_stays_governed(app: Warded)
 
 
 def test_f1_explain_shows_the_renamed_cte_and_its_policy(app: Warded) -> None:
-    explained = app.explain_query(
+    explained = app.explain_plan(
         as_("mo"),
-        ExplainQueryRequest(
+        ExplainPlanRequest(
             sql="WITH RECURSIVE campaigns AS (SELECT * FROM campaigns) SELECT * FROM campaigns",
             source="marketing",
         ),
@@ -154,7 +154,7 @@ def browser_app(demo_data: Path, tmp_path: Path) -> Iterator[Warded]:
 def test_f2_discover_alone_runs_no_sql(browser_app: Warded, sql: str, source: str | None) -> None:
     assert _code(browser_app, "bob", sql, source) is ErrorCode.RELATION_DENIED
     with pytest.raises(WardedError) as exc:
-        browser_app.explain_query(as_("bob"), ExplainQueryRequest(sql=sql, source=source))
+        browser_app.explain_plan(as_("bob"), ExplainPlanRequest(sql=sql, source=source))
     assert exc.value.code is ErrorCode.RELATION_DENIED
 
 
@@ -180,17 +180,17 @@ def test_f2_sql_that_names_no_table_needs_the_source_gate(app: Warded) -> None:
 )
 def test_f3_keys_that_join_to_an_excluded_field_are_excluded(app: Warded, spec: dict) -> None:
     with pytest.raises(WardedError) as exc:
-        app.query_semantic(as_("mo"), QuerySemanticRequest.model_validate(spec))
+        app.run_metrics(as_("mo"), RunMetricsRequest.model_validate(spec))
     assert exc.value.code is ErrorCode.COLUMN_DENIED
 
 
 def test_f3_aggregates_still_work_and_describe_shows_the_key_denied(app: Warded) -> None:
-    result = app.query_semantic(
-        as_("mo"), QuerySemanticRequest(metrics=["revenue"], dimensions=["customers.country"])
+    result = app.run_metrics(
+        as_("mo"), RunMetricsRequest(metrics=["revenue"], dimensions=["customers.country"])
     )
     assert result.rows
-    orders = app.describe_relation(
-        as_("mo"), DescribeRelationRequest(name="semantic.default.commerce.orders")
+    orders = app.describe_object(
+        as_("mo"), DescribeObjectRequest(name="semantic.default.commerce.orders")
     )
     assert {c.name: c.access for c in orders.columns}["customer_id"] == "denied"
 
@@ -208,13 +208,13 @@ def test_f3_the_engine_closes_exclusions_even_when_the_policy_omits_the_key(
     parts = build_components(with_project(loose, audit={"sink": "none"}), environ={})
     with Warded(loose, environ={}, components=parts) as app:
         with pytest.raises(WardedError) as exc:
-            app.query_semantic(
+            app.run_metrics(
                 as_("mo"),
-                QuerySemanticRequest(metrics=["revenue"], dimensions=["orders.customer_id"]),
+                RunMetricsRequest(metrics=["revenue"], dimensions=["orders.customer_id"]),
             )
         assert exc.value.code is ErrorCode.COLUMN_DENIED
-        view = app.explain_grants(
-            as_("mo"), ExplainGrantsRequest(object="semantic.default.commerce.orders")
+        view = app.check_access(
+            as_("mo"), CheckAccessRequest(object="semantic.default.commerce.orders")
         )
         assert {c.name: c.access for c in view.columns}["customer_id"] == "denied"
     findings = [f for f in parts.policy.lint() if f.code == "POLICY_KEY_EXPOSED"]
@@ -229,7 +229,7 @@ def test_f4_backend_errors_reach_the_caller_without_backend_text(make_app: Make)
     app, sink = make_app()
     sql = "SELECT id FROM campaigns WHERE CAST(name AS INTEGER) = 1"
     with pytest.raises(WardedError) as exc:
-        app.query_sql(as_("mo"), QuerySqlRequest(sql=sql, source="marketing"))
+        app.run_sql(as_("mo"), RunSqlRequest(sql=sql, source="marketing"))
     error = exc.value
     assert error.code is ErrorCode.SOURCE_ERROR
     assert error.details["error_class"] == "conversion" and error.details["error_id"]
@@ -259,7 +259,7 @@ def test_f4_internal_errors_carry_no_detail(make_app: Make) -> None:
 
     app, _ = make_app(planner=Broken())
     with pytest.raises(WardedError) as exc:
-        app.query_sql(as_("mo"), QuerySqlRequest(sql="SELECT 1 AS x", source="marketing"))
+        app.run_sql(as_("mo"), RunSqlRequest(sql="SELECT 1 AS x", source="marketing"))
     assert exc.value.code is ErrorCode.INTERNAL_ERROR
     assert "customers" not in exc.value.message
 
@@ -296,7 +296,7 @@ def test_f5_ordinary_formatting_still_works(app: Warded) -> None:
 
 def test_f6_explain_hides_what_the_caller_cannot_discover(app: Warded) -> None:
     spec = SemanticQuerySpec(metrics=["revenue"], dimensions=["customers.country"])
-    mo = app.explain_query(as_("mo"), ExplainQueryRequest(semantic=spec))
+    mo = app.explain_plan(as_("mo"), ExplainPlanRequest(semantic=spec))
     text = mo.model_dump_json()
     assert "main.customers" not in text and "email" not in text and "__warded_t" not in text
     # shop is hidden from mo: its fragments carry no backend name or dialect (review 3)
@@ -309,14 +309,14 @@ def test_f6_explain_hides_what_the_caller_cannot_discover(app: Warded) -> None:
         "semantic.default.commerce.order_items",
     }
     assert all(i.startswith("semantic.") for line in mo.lineage for i in line.inputs)
-    ana = app.explain_query(as_("ana"), ExplainQueryRequest(semantic=spec))
+    ana = app.explain_plan(as_("ana"), ExplainPlanRequest(semantic=spec))
     assert "main.customers" in ana.fragments[0].sql  # ana may discover shop
 
 
 def test_f6_cross_source_explain_hides_only_the_hidden_side(app: Warded) -> None:
-    roas = app.explain_query(
+    roas = app.explain_plan(
         as_("mo"),
-        ExplainQueryRequest(
+        ExplainPlanRequest(
             semantic=SemanticQuerySpec(metrics=["roas"], dimensions=["campaigns.channel"])
         ),
     )
@@ -335,8 +335,8 @@ def test_f6_cross_source_explain_hides_only_the_hidden_side(app: Warded) -> None
 
 
 def test_f6_result_warnings_name_hidden_relations_by_their_datasets(app: Warded) -> None:
-    result = app.query_semantic(
-        as_("mo"), QuerySemanticRequest(metrics=["roas"], dimensions=["campaigns.channel"])
+    result = app.run_metrics(
+        as_("mo"), RunMetricsRequest(metrics=["roas"], dimensions=["campaigns.channel"])
     )
     text = " ".join(result.annotations.warnings)
     assert "shop.default.main" not in text
@@ -348,9 +348,9 @@ def test_f6_result_warnings_name_hidden_relations_by_their_datasets(app: Warded)
 
 
 def test_f7_unpinned_sql_runs_where_its_functions_exist(app: Warded) -> None:
-    result = app.query_sql(
+    result = app.run_sql(
         as_("ana"),
-        QuerySqlRequest(sql="SELECT regexp_extract(email, '@.*') AS d FROM shop.customers LIMIT 5"),
+        RunSqlRequest(sql="SELECT regexp_extract(email, '@.*') AS d FROM shop.customers LIMIT 5"),
     )
     assert len(result.rows) == 5 and result.annotations.federated
     assert all("@" not in str(r[0]) for r in result.rows)  # the masked value has no domain
@@ -375,7 +375,7 @@ def test_f8_refused_sql_is_fingerprinted_and_searchable(
 ) -> None:
     app, sink = make_app()
     with pytest.raises(WardedError) as exc:
-        app.query_sql(as_("ana"), QuerySqlRequest(sql=sql, source="shop"))
+        app.run_sql(as_("ana"), RunSqlRequest(sql=sql, source="shop"))
     assert exc.value.code is code
     (event,) = sink.events
     assert event.outcome == "denied" and event.objects == objects

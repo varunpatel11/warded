@@ -191,7 +191,7 @@
         }
       ],
       "default": null,
-      "description": "As in query_sql; only with 'sql'.",
+      "description": "As in run_sql; only with 'sql'.",
       "title": "Source"
     },
     "sql": {
@@ -208,6 +208,6 @@
       "title": "Sql"
     }
   },
-  "title": "ExplainQueryRequest",
+  "title": "ExplainPlanRequest",
   "type": "object"
 }

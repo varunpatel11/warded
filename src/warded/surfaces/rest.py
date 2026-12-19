@@ -8,13 +8,13 @@ method   path                        tool
 =======  ==========================  ======================================
 GET      /whoami                     whoami
 GET      /namespace                  list_namespace (query params)
-GET      /relations/{name}           describe_relation
+GET      /objects/{name}             describe_object
 GET      /search                     search_glossary
-POST     /query/semantic             query_semantic
-POST     /query/sql                  query_sql
-POST     /explain/query              explain_query
-POST     /explain/grants             explain_grants
-GET      /audit/grants               audit_grants
+POST     /run/metrics                run_metrics
+POST     /run/sql                    run_sql
+POST     /explain/plan               explain_plan
+POST     /check/access               check_access
+GET      /review/grants              review_grants
 GET      /healthz, /readyz           liveness, readiness (no auth)
 =======  ==========================  ======================================
 
@@ -362,13 +362,13 @@ def create_app(app: Warded, *, prefix: str | None = None) -> FastAPI:
     routes: list[tuple[Callable[[str, str], None], str, str]] = [
         (get_route, "/whoami", "whoami"),
         (get_route, "/namespace", "list_namespace"),
-        (get_route, "/relations/{name:path}", "describe_relation"),
+        (get_route, "/objects/{name:path}", "describe_object"),
         (get_route, "/search", "search_glossary"),
-        (post_route, "/query/semantic", "query_semantic"),
-        (post_route, "/query/sql", "query_sql"),
-        (post_route, "/explain/query", "explain_query"),
-        (post_route, "/explain/grants", "explain_grants"),
-        (get_route, "/audit/grants", "audit_grants"),
+        (post_route, "/run/metrics", "run_metrics"),
+        (post_route, "/run/sql", "run_sql"),
+        (post_route, "/explain/plan", "explain_plan"),
+        (post_route, "/check/access", "check_access"),
+        (get_route, "/review/grants", "review_grants"),
     ]
     for add, path, tool in routes:
         add(path, tool)

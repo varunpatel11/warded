@@ -163,7 +163,7 @@ class LimitsConfig(_Cfg):
     )
     sandbox: bool = Field(
         default=True,
-        description="Run query_sql, query_semantic and explain_query in sandbox worker"
+        description="Handle run_sql, run_metrics and explain_plan in sandbox worker"
         " processes, where max_memory_mb and request_timeout_s are enforced by stopping"
         " the worker. Turn off only where the host contains the server another way.",
     )

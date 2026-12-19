@@ -28,7 +28,7 @@ def test_audit_event_never_carries_rows() -> None:
         event_id="e1",
         query_id="q1",
         surface=Surface.MCP,
-        tool="query_sql",
+        tool="run_sql",
         principal=AuditPrincipal(subject="ana", role="analyst", auth_method=AuthMethod.LOCAL),
         outcome="denied",
         error_code=ErrorCode.COLUMN_DENIED,

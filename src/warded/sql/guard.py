@@ -687,6 +687,6 @@ def _check_round_trip(ast: exp.Expr, reader: Dialect) -> None:
         raise WardedError(
             ErrorCode.UNSUPPORTED_SQL,
             "The query does not survive a regeneration round trip unchanged.",
-            hint="Simplify the query; explain_query shows how it is read.",
+            hint="Simplify the query; explain_plan shows how it is read.",
             details={"construct": "round_trip"},
         )

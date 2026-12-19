@@ -71,6 +71,6 @@
       "title": "Sql"
     }
   },
-  "title": "QuerySqlRequest",
+  "title": "RunSqlRequest",
   "type": "object"
 }

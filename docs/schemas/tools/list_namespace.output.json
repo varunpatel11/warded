@@ -35,7 +35,7 @@
           "$ref": "#/$defs/NodeType"
         },
         "path": {
-          "description": "Full dotted path; pass it to list_namespace or describe_relation.",
+          "description": "Full dotted path; pass it to list_namespace or describe_object.",
           "title": "Path",
           "type": "string"
         },

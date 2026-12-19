@@ -1,4 +1,4 @@
-"""The query result shape returned by ``query_semantic`` and ``query_sql``.
+"""The query result shape returned by ``run_metrics`` and ``run_sql``.
 
 FROZEN CONTRACT.
 

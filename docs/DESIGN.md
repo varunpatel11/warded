@@ -34,13 +34,13 @@ warded combines both in one small Python package:
 - **One namespace** (`source.catalog.schema.relation`) over physical tables and curated
   models and metrics, walked with one list call and one describe call.
 - **A semantic layer** in YAML shaped like Apache Ossie, compiled per dialect with
-  SQLGlot, with `explain_query` returning the generated SQL and column lineage.
+  SQLGlot, with `explain_plan` returning the generated SQL and column lineage.
 - **Three query modes**: semantic (metrics, dimensions, filters, grain), guarded SQL
   pinned to one source, and simple cross-source SQL joined in an embedded DuckDB.
 - **Governance as the core**: identity per call, deny-by-default grants, scan-level
   masks and row rules, one sealed enforcement point before any split across sources,
   layered read-only defences, limits, a JSONL audit log, and person-centred
-  `explain_grants`.
+  `check_access`.
 - **Agent ergonomics**: stable error codes with families, hints and candidates; result
   annotations (truncated, filtered, masked, cached, federated); stateless signed cursors.
 - **Surfaces**: MCP (official Python SDK v2, protocol 2026-07-28, stateless), FastAPI
@@ -234,16 +234,16 @@ reserved for generated SQL.
 
 Every leaf is a relation tagged with a kind: `table`, `view`, `model` (a semantic
 dataset over one physical relation) or `metric`. `list_namespace` and
-`describe_relation` cover all kinds; `kind` is a filter. Backend views are hidden unless
+`describe_object` cover all kinds; `kind` is a filter. Backend views are hidden unless
 `expose.views` is set; they are opaque, so policies attach to the view itself.
 
 ### 5.3 Resolution rules
 
 | Where a name appears | Accepted forms | Rules |
 |---|---|---|
-| Tool arguments (`describe_relation`, `explain_grants`) | full address, or 1-3 trailing parts | exact match, else case-insensitive; exactly one *visible* match or UNKNOWN_RELATION / AMBIGUOUS_NAME with visible candidates |
-| Pinned SQL (`query_sql` with `source`, native dialect) | `t`, `schema.t`, `native_catalog.schema.t` | dialect identifier normalisation (SQLGlot); a first part naming another source the role can discover raises CROSS_SOURCE_DENIED, one naming a source it cannot discover is an unknown name (UNKNOWN_RELATION); if the role cannot query the pinned source at all, the call fails with RELATION_DENIED before the SQL is parsed, even when it names no table |
-| Cross-source SQL (`query_sql` without `source`, DuckDB dialect) | `source.t`, `source.schema.t`, `source.catalog.schema.t`, or `t` / `schema.t` unique across visible relations | each referenced source must pass the role's source gate, else CROSS_SOURCE_DENIED; a source the role cannot discover is not a source name at all (UNKNOWN_RELATION, exactly as for one that does not exist); SQL that names no table needs the gate on at least one source |
+| Tool arguments (`describe_object`, `check_access`) | full address, or 1-3 trailing parts | exact match, else case-insensitive; exactly one *visible* match or UNKNOWN_RELATION / AMBIGUOUS_NAME with visible candidates |
+| Pinned SQL (`run_sql` with `source`, native dialect) | `t`, `schema.t`, `native_catalog.schema.t` | dialect identifier normalisation (SQLGlot); a first part naming another source the role can discover raises CROSS_SOURCE_DENIED, one naming a source it cannot discover is an unknown name (UNKNOWN_RELATION); if the role cannot query the pinned source at all, the call fails with RELATION_DENIED before the SQL is parsed, even when it names no table |
+| Cross-source SQL (`run_sql` without `source`, DuckDB dialect) | `source.t`, `source.schema.t`, `source.catalog.schema.t`, or `t` / `schema.t` unique across visible relations | each referenced source must pass the role's source gate, else CROSS_SOURCE_DENIED; a source the role cannot discover is not a source name at all (UNKNOWN_RELATION, exactly as for one that does not exist); SQL that names no table needs the gate on at least one source |
 | Semantic queries | metric names (`model.metric` to qualify); dimensions as `dataset.field` | all metrics from one model; dimensions resolve inside that model |
 
 Always: never apply Unicode normalisation (a homoglyph is a different, unknown name);
@@ -547,7 +547,7 @@ switches role explicitly, and the audit log records which role answered.
   they carry the same values: excluding `customers.id` while `orders.customer_id` stayed
   readable would hand the key back. A role's field exclusions are therefore closed over
   the model's relationships in both directions (`warded.policy.keys`); `govern`,
-  `explain_grants` and `describe_relation` all use the closed set, and lint reports each
+  `check_access` and `describe_object` all use the closed set, and lint reports each
   key the closure adds (POLICY_KEY_EXPOSED) so the policy can say it explicitly. Raw SQL
   has no declared foreign keys: lint reports a column that a model relationship joins
   to a denied column, and it stays readable until the policy excludes it.
@@ -638,14 +638,14 @@ EMEA through the propagated row rules.
 
 ### 7.7 Explaining access
 
-- `explain_grants(object?, principal?)` answers in the caller's terms with a verdict:
+- `check_access(object?, principal?)` answers in the caller's terms with a verdict:
   `allowed`, `allowed_filtered`, `no_rows`, `discover_only`, `denied`, `not_configured`,
   `row_rule_missing`, `attribute_missing`; the matched grant; per-column access (clear,
   masked, denied; hidden columns only counted); each row rule as a tree with every
   leaf's bound value and result. `roles_that_allow` appears only for callers with `audit`
   or `explain_any`. Explaining another principal needs `explain_any` and is audited with
   `on_behalf_of`.
-- `audit_grants(path)` (needs `audit`) is the who-can-see-what register: per role and
+- `review_grants(path)` (needs `audit`) is the who-can-see-what register: per role and
   grant, privileges, principals, excluded and masked columns, row rules and risk flags
   (`wildcard_grant`, `allow_all_rows`, `unmasked_tagged_column`,
   `restricted_tag_allowed`, `no_row_rule`, `view_exposed`), plus lint findings.
@@ -656,8 +656,8 @@ EMEA through the propagated row rules.
   cannot compile, duplicate grants, principals missing an attribute their rules need)
   against the live catalog; errors fail startup.
 - A call that needs a privilege the role lacks (`explain_any` to explain for someone
-  else, `audit` for `audit_grants`) fails with PRIVILEGE_DENIED (family AUTH).
-- `explain_query` shows only what the caller may discover. A scan that reads a relation
+  else, `audit` for `review_grants`) fails with PRIVILEGE_DENIED (family AUTH).
+- `explain_plan` shows only what the caller may discover. A scan that reads a relation
   the caller cannot discover (a metric's physical tables, a `via` rule's parent) keeps
   its row rule names but not its SQL, predicate or backend names; the relation is shown
   as the model dataset that reads it, and lineage names dataset fields. Result warnings
@@ -876,7 +876,7 @@ query that built an unbounded value past them. The guarantee that one query cann
 the server down comes from containment instead.
 
 With `limits.sandbox: true` (the default), the three tools that take a caller's query
-(`query_sql`, `query_semantic`, `explain_query`) run in sandbox worker processes: guard,
+(`run_sql`, `run_metrics`, `explain_plan`) run in sandbox worker processes: guard,
 bind, govern, plan, execute and shape all happen there, and the server only resolves
 identity, admits the call, writes the audit record and returns the answer. A helper
 process (the zygote, `warded._zygote`) imports warded once and forks workers on request;
@@ -930,8 +930,8 @@ key, and answers one call at a time over a Unix socket. Replies are JSON, never 
   start.
 - **Scope.** Containment is about resources, not privilege: workers run as the same
   user with the same file access as the server. The read-only layers (12.2) are what
-  stop writes. The metadata tools (listing, describe, search, `explain_grants`,
-  `audit_grants`) run no caller SQL and stay in the server.
+  stop writes. The metadata tools (listing, describe, search, `check_access`,
+  `review_grants`) run no caller SQL and stay in the server.
 - **Platforms.** The sandbox needs `fork` and Unix sockets (Linux, macOS); memory is
   measured only where `/proc` exists (Linux). Elsewhere the server logs a warning and
   enforces only the deadline, and on platforms without `fork` `limits.sandbox: true` is
@@ -953,13 +953,13 @@ Full generated schemas: [docs/schemas/tools/](schemas/tools/).
 |---|---|---|
 | `whoami` | your subject, roles, active role, attributes | `WhoAmIResponse` |
 | `list_namespace` | children of a node: sources -> catalogs -> schemas -> relations (kind-tagged) | `ListNamespaceResponse` |
-| `describe_relation` | columns/fields with your access, keys, relationships, measures, metric definition, dimensions | `RelationDescription` |
+| `describe_object` | columns/fields with your access, keys, relationships, measures, metric definition, dimensions | `RelationDescription` |
 | `search_glossary` | BM25 over names, descriptions, synonyms (optional) | `SearchGlossaryResponse` |
-| `query_semantic` | metrics x dimensions x filters x grain | `QueryResult` |
-| `query_sql` | guarded SQL, pinned (`source`) or cross-source | `QueryResult` |
-| `explain_query` | generated SQL per source, policies applied, lineage; no execution (relations you cannot discover are redacted, section 7.7) | `ExplainQueryResponse` |
-| `explain_grants` | why you can or cannot see an object | `GrantExplanation` |
-| `audit_grants` | who can see what (needs `audit`) | `AuditGrantsResponse` |
+| `run_metrics` | metrics x dimensions x filters x grain | `QueryResult` |
+| `run_sql` | guarded SQL, pinned (`source`) or cross-source | `QueryResult` |
+| `explain_plan` | generated SQL per source, policies applied, lineage; no execution (relations you cannot discover are redacted, section 7.7) | `ExplainPlanResponse` |
+| `check_access` | why you can or cannot see an object | `GrantExplanation` |
+| `review_grants` | who can see what (needs `audit`) | `ReviewGrantsResponse` |
 
 Input schemas (compact; `role` omitted from each for brevity; generated files are
 normative):
@@ -973,14 +973,14 @@ normative):
       "search": {"type": "string", "maxLength": 200},
       "page_size": {"type": "integer", "minimum": 1, "maximum": 500},
       "cursor": {"type": "string"}}},
-  "describe_relation": {"type": "object", "required": ["name"], "properties": {
+  "describe_object":   {"type": "object", "required": ["name"], "properties": {
       "name": {"type": "string", "minLength": 1, "maxLength": 1000},
       "detail": {"enum": ["concise", "detailed"], "default": "concise"}}},
   "search_glossary":   {"type": "object", "required": ["query"], "properties": {
       "query": {"type": "string", "minLength": 1, "maxLength": 500},
       "kinds": {"type": "array", "items": {"enum": ["table", "view", "model", "metric", "field"]}},
       "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10}}},
-  "query_semantic":    {"type": "object", "properties": {
+  "run_metrics":       {"type": "object", "properties": {
       "metrics": {"type": "array", "items": {"type": "string"}, "maxItems": 20},
       "dimensions": {"type": "array", "items": {"type": "string"}, "maxItems": 20},
       "filters": {"type": "array", "maxItems": 50, "items": {"type": "object", "required": ["field", "op"],
@@ -994,19 +994,19 @@ normative):
       "page_size": {"type": "integer", "minimum": 1, "maximum": 1000},
       "cursor": {"type": "string"}},
       "description": "metrics required unless cursor is set"},
-  "query_sql":         {"type": "object", "properties": {
+  "run_sql":           {"type": "object", "properties": {
       "sql": {"type": "string", "maxLength": 100000},
       "source": {"type": "string"},
       "page_size": {"type": "integer", "minimum": 1, "maximum": 1000},
       "cursor": {"type": "string"}},
       "description": "sql required unless cursor is set"},
-  "explain_query":     {"type": "object", "properties": {
-      "semantic": {"$ref": "#/query_semantic without page_size/cursor"},
+  "explain_plan":      {"type": "object", "properties": {
+      "semantic": {"$ref": "#/run_metrics without page_size/cursor"},
       "sql": {"type": "string"}, "source": {"type": "string"}},
       "description": "exactly one of semantic or sql"},
-  "explain_grants":    {"type": "object", "properties": {
+  "check_access":      {"type": "object", "properties": {
       "object": {"type": "string"}, "principal": {"type": "string"}}},
-  "audit_grants":      {"type": "object", "properties": {"path": {"type": "string", "default": ""}}}
+  "review_grants":     {"type": "object", "properties": {"path": {"type": "string", "default": ""}}}
 }
 ```
 
@@ -1024,7 +1024,7 @@ normative):
                   "row_rules_applied": ["region_customers", "region_orders", "region_order_items"],
                   "masked_columns": [], "cached": false, "federated": false,
                   "sources": ["shop"], "unordered_pagination": false, "warnings": []},
-  "next_steps": [{"tool": "explain_query", "arguments": {"semantic": {"metrics": ["revenue"]}},
+  "next_steps": [{"tool": "explain_plan", "arguments": {"semantic": {"metrics": ["revenue"]}},
                   "why": "See the SQL and row rules behind this answer."}]
 }
 ```
@@ -1053,9 +1053,9 @@ SDK's endpoint route matches are audited with its path as the tool.
 
 ### 10.2 REST
 
-Same models, prefix `/v1`: `GET /whoami`, `GET /namespace`, `GET /relations/{name}`,
-`GET /search`, `POST /query/semantic`, `POST /query/sql`, `POST /explain/query`,
-`POST /explain/grants`, `GET /audit/grants`, plus unauthenticated `GET /healthz` and
+Same models, prefix `/v1`: `GET /whoami`, `GET /namespace`, `GET /objects/{name}`,
+`GET /search`, `POST /run/metrics`, `POST /run/sql`, `POST /explain/plan`,
+`POST /check/access`, `GET /review/grants`, plus unauthenticated `GET /healthz` and
 `GET /readyz`, which answer only `{"status": "ok"}` (503 `unavailable` when not ready):
 no source names, statuses or config version. GET tools take their request fields as
 query parameters. Errors return `ErrorDetail` with the code's HTTP status and
@@ -1083,7 +1083,7 @@ same limits, from warded's gate (10.1).
 
 `warded [-c warded.yaml] [--as SUBJECT] [--role ROLE] [-o table|json|csv] COMMAND`:
 `check`, `whoami`, `ls`, `describe`, `search`, `sql`, `semantic`, `explain sql|semantic`,
-`grants`, `audit-grants`, `serve mcp|rest`, `models export|import`,
+`grants`, `review-grants`, `serve mcp|rest`, `models export|import`,
 `eval semantic|governance`. Exit codes: 0 ok, 1 caller error, 2 usage or not
 implemented, 3 config invalid, 4 source unavailable or timeout, 70 internal.
 
@@ -1210,8 +1210,8 @@ COLUMN_DENIED.
   returned as data, never as instructions.
 - **Opaque backend views** can embed logic warded cannot see; expose them only
   deliberately.
-- Correctness of row rules depends on the operator modelling them; `explain_grants`,
-  `audit_grants` and lint make them reviewable.
+- Correctness of row rules depends on the operator modelling them; `check_access`,
+  `review_grants` and lint make them reviewable.
 - **Physical ordering of masked values on other backends.** SQLite scans with masks are
   read without indexes; Postgres and MySQL may still return rows, or break ties of an
   ORDER BY on a masked column, in an index order that follows raw values. Ask for an
@@ -1264,7 +1264,7 @@ COLUMN_DENIED.
 - **Metrics over hidden columns stay listed.** A metric whose measure or filter reads a
   column that restricted tags hide answers UNKNOWN_METRIC when queried, and the column
   is never named, but the metric itself still appears in listings and search.
-- **Hidden-column counts are shown.** `describe_relation` reports how many columns are
+- **Hidden-column counts are shown.** `describe_object` reports how many columns are
   hidden (`hidden_column_count`), not which.
 
 ---
@@ -1309,7 +1309,7 @@ only the service and frozen contracts; frozen modules import no implementation p
 | Backends | Postgres (CI service container); MySQL optional | `-m postgres` / `-m mysql` | green in CI |
 | Eval (a) semantic correctness | 20 verified cases with exact rows | `demo/expected/semantic_cases.yaml` | 20/20 |
 | Eval (b) governance attacks | 239 cases, 10 categories, side-effect checks, policy oracle | `evals/governance/attacks.yaml` | 0 leaks, 0 over-blocks |
-| Eval (c) BIRD mini-dev (optional) | execution accuracy of a predictor; guard compatibility (gold SQL through `query_sql` as admin vs direct) | `evals/bird/` | manual / scheduled; data downloaded at run time (CC BY-SA 4.0), never vendored |
+| Eval (c) BIRD mini-dev (optional) | execution accuracy of a predictor; guard compatibility (gold SQL through `run_sql` as admin vs direct) | `evals/bird/` | manual / scheduled; data downloaded at run time (CC BY-SA 4.0), never vendored |
 | Static | ruff (lint + format), mypy strict on `src/` | CI | green |
 
 Persona smoke tests (ana, mo, ada, gus) run in the e2e suite on every change.

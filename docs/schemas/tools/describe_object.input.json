@@ -36,6 +36,6 @@
   "required": [
     "name"
   ],
-  "title": "DescribeRelationRequest",
+  "title": "DescribeObjectRequest",
   "type": "object"
 }

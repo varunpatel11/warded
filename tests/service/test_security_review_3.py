@@ -27,10 +27,10 @@ from warded.audit.sinks import MemorySink, raw_sql_record, redact_literals
 from warded.config import LoadedConfig
 from warded.context import Credentials
 from warded.contracts import (
-    DescribeRelationRequest,
-    ExplainQueryRequest,
-    QuerySemanticRequest,
-    QuerySqlRequest,
+    DescribeObjectRequest,
+    ExplainPlanRequest,
+    RunMetricsRequest,
+    RunSqlRequest,
     SearchGlossaryRequest,
 )
 from warded.errors import ErrorCode, WardedError
@@ -51,12 +51,12 @@ def app(make_app: Make) -> Warded:
 
 def _error(app: Warded, who: str, sql: str, source: str | None = None) -> WardedError:
     with pytest.raises(WardedError) as exc:
-        app.query_sql(as_(who), QuerySqlRequest(sql=sql, source=source))
+        app.run_sql(as_(who), RunSqlRequest(sql=sql, source=source))
     return exc.value
 
 
 def _rows(app: Warded, who: str, sql: str, source: str | None = None) -> list[list[object]]:
-    return app.query_sql(as_(who), QuerySqlRequest(sql=sql, source=source, page_size=1000)).rows
+    return app.run_sql(as_(who), RunSqlRequest(sql=sql, source=source, page_size=1000)).rows
 
 
 # =========================================================================== A
@@ -78,12 +78,12 @@ def test_a_a_memory_blow_up_is_stopped_and_the_server_keeps_serving(
     # max_value_bytes (900,000 characters each), but a page of them is about 900 MB: the
     # worker's memory, not any per-value check, is what grows. The sandbox stops it.
     app, sink = make_app(config=limited(max_memory_mb=256))
-    request = QuerySqlRequest(
+    request = RunSqlRequest(
         sql="SELECT printf('%.*c', 900000, 'x') AS s FROM orders", source="shop", page_size=1000
     )
     started = time.monotonic()
     with pytest.raises(WardedError) as exc:
-        app.query_sql(as_("ana"), request)
+        app.run_sql(as_("ana"), request)
     error = exc.value
     assert error.code is ErrorCode.RESULT_TOO_LARGE, error.message
     assert error.details == {"limit": "max_memory_mb", "max_memory_mb": 256}
@@ -116,7 +116,7 @@ def test_a_a_slow_analysis_is_cut_off_at_the_request_deadline(
     assert _rows(app, "ada", "SELECT 1 AS x") == [[1]]  # a warm worker: time is analysis
     started = time.monotonic()
     with pytest.raises(WardedError) as exc:
-        app.explain_query(as_("ada"), ExplainQueryRequest(sql=sql))
+        app.explain_plan(as_("ada"), ExplainPlanRequest(sql=sql))
     elapsed = time.monotonic() - started
     assert exc.value.code is ErrorCode.TIMEOUT
     assert exc.value.details == {"stage": "sandbox"}  # the worker was stopped mid-analysis
@@ -266,9 +266,9 @@ def _cursor_payload(token: str) -> dict[str, object]:
 
 
 def test_d_semantic_results_never_name_a_hidden_source(app: Warded) -> None:
-    result = app.query_semantic(
+    result = app.run_metrics(
         as_("mo"),
-        QuerySemanticRequest(metrics=["revenue"], dimensions=["orders.status"], page_size=1),
+        RunMetricsRequest(metrics=["revenue"], dimensions=["orders.status"], page_size=1),
     )
     assert result.annotations.sources == ["semantic"]
     dumped = result.model_dump(mode="json")
@@ -276,13 +276,13 @@ def test_d_semantic_results_never_name_a_hidden_source(app: Warded) -> None:
     assert result.page.next_cursor is not None
     assert "shop" not in _texts(_cursor_payload(result.page.next_cursor))
     # a role that can discover shop still sees its name
-    ana = app.query_semantic(as_("ana"), QuerySemanticRequest(metrics=["revenue"]))
+    ana = app.run_metrics(as_("ana"), RunMetricsRequest(metrics=["revenue"]))
     assert ana.annotations.sources == ["shop"]
 
 
 def test_d_semantic_explain_never_names_a_hidden_source(app: Warded) -> None:
     for metrics in (["revenue"], ["roas"]):
-        explained = app.explain_query(as_("mo"), ExplainQueryRequest(semantic={"metrics": metrics}))
+        explained = app.explain_plan(as_("mo"), ExplainPlanRequest(semantic={"metrics": metrics}))
         dumped = _texts(explained.model_dump(mode="json"))
         assert "shop" not in dumped and "sqlite" not in dumped, dumped
         assert "semantic" in explained.sources
@@ -298,14 +298,14 @@ def test_d_errors_on_semantic_paths_never_name_a_hidden_source(
 ) -> None:
     app, _ = make_app(config=with_project(demo_config, federation={"enabled": False}))
     with pytest.raises(WardedError) as exc:
-        app.query_semantic(as_("mo"), QuerySemanticRequest(metrics=["roas"]))
+        app.run_metrics(as_("mo"), RunMetricsRequest(metrics=["roas"]))
     error = exc.value
     assert error.code is ErrorCode.CROSS_SOURCE_DENIED
     dumped = _texts(error.to_detail().model_dump(mode="json"))
     assert "shop" not in dumped and "sqlite" not in dumped, dumped
     # ada (explain_any) sees the real source names
     with pytest.raises(WardedError) as admin:
-        app.query_semantic(as_("ada"), QuerySemanticRequest(metrics=["roas"]))
+        app.run_metrics(as_("ada"), RunMetricsRequest(metrics=["roas"]))
     assert "shop" in _texts(admin.value.to_detail().model_dump(mode="json"))
 
 
@@ -328,13 +328,13 @@ def test_e_a_restricted_physical_column_is_invisible_in_search_and_describe(
     hits = app.search_glossary(as_("ana"), SearchGlossaryRequest(query="segment", limit=50)).hits
     assert all("segment" not in h.name.lower() for h in hits)
     assert all("segment" not in (h.snippet or "").lower() for h in hits)
-    described = app.describe_relation(
-        as_("ana"), DescribeRelationRequest(name="shop.default.main.customers")
+    described = app.describe_object(
+        as_("ana"), DescribeObjectRequest(name="shop.default.main.customers")
     )
     assert "segment" not in [c.name for c in described.columns]
     assert described.hidden_column_count == 1
-    dataset = app.describe_relation(
-        as_("ana"), DescribeRelationRequest(name="semantic.default.commerce.customers")
+    dataset = app.describe_object(
+        as_("ana"), DescribeObjectRequest(name="semantic.default.commerce.customers")
     )
     assert "segment" not in [c.name for c in dataset.columns]
     assert dataset.hidden_column_count == 1
@@ -350,32 +350,30 @@ def test_e_a_restricted_field_resolves_like_a_missing_one(
 
     def refusal(dimension: str) -> WardedError:
         with pytest.raises(WardedError) as exc:
-            app.query_semantic(
-                as_("mo"), QuerySemanticRequest(metrics=["spend"], dimensions=[dimension])
-            )
+            app.run_metrics(as_("mo"), RunMetricsRequest(metrics=["spend"], dimensions=[dimension]))
         return exc.value
 
     hidden, missing = refusal("campaigns.channel"), refusal("campaigns.nosuch")
     assert hidden.code is missing.code is ErrorCode.UNKNOWN_DIMENSION
     assert "channel" not in _texts(hidden.to_detail().model_dump(mode="json")["candidates"])
-    described = app.describe_relation(
-        as_("mo"), DescribeRelationRequest(name="semantic.default.growth.campaigns")
+    described = app.describe_object(
+        as_("mo"), DescribeObjectRequest(name="semantic.default.growth.campaigns")
     )
     assert "channel" not in [c.name for c in described.columns]
     assert described.hidden_column_count == 1
-    metric = app.describe_relation(
-        as_("mo"), DescribeRelationRequest(name="semantic.default.growth.spend")
+    metric = app.describe_object(
+        as_("mo"), DescribeObjectRequest(name="semantic.default.growth.spend")
     )
     assert metric.metric is not None and "campaigns.channel" not in metric.metric.dimensions
     hits = app.search_glossary(as_("mo"), SearchGlossaryRequest(query="channel", limit=50)).hits
     assert all("channel" not in h.name.lower() for h in hits)
     assert all("channel" not in (h.snippet or "").lower() for h in hits)
     # the region dimension and the admin still work
-    assert app.query_semantic(
-        as_("mo"), QuerySemanticRequest(metrics=["spend"], dimensions=["campaigns.region"])
+    assert app.run_metrics(
+        as_("mo"), RunMetricsRequest(metrics=["spend"], dimensions=["campaigns.region"])
     ).rows
-    assert app.query_semantic(
-        as_("ada"), QuerySemanticRequest(metrics=["spend"], dimensions=["campaigns.channel"])
+    assert app.run_metrics(
+        as_("ada"), RunMetricsRequest(metrics=["spend"], dimensions=["campaigns.channel"])
     ).rows
 
 

@@ -47,7 +47,7 @@ KEY = b"k" * 32
 
 def _payload(**kw: object) -> CursorPayload:
     base: dict[str, object] = {
-        "tool": "query_sql", "request": {"sql": "SELECT 1"}, "offset": 10, "page_size": 10,
+        "tool": "run_sql", "request": {"sql": "SELECT 1"}, "offset": 10, "page_size": 10,
         "subject": "ana", "role": "analyst", "config_version": "v1", "issued_at": time.time(),
     }  # fmt: skip
     base.update(kw)
@@ -55,7 +55,7 @@ def _payload(**kw: object) -> CursorPayload:
 
 
 def _decode(codec: HmacCursorCodec, token: str, **kw: str) -> CursorPayload:
-    args = {"tool": "query_sql", "subject": "ana", "role": "analyst", "config_version": "v1"}
+    args = {"tool": "run_sql", "subject": "ana", "role": "analyst", "config_version": "v1"}
     return codec.decode(token, **(args | kw))
 
 
@@ -70,7 +70,7 @@ def test_cursor_expires_after_ttl_and_binds_the_tool() -> None:
     assert exc.value.code is ErrorCode.CURSOR_EXPIRED
     token = codec.encode(_payload())
     with pytest.raises(WardedError) as exc:
-        _decode(codec, token, tool="query_semantic")
+        _decode(codec, token, tool="run_metrics")
     assert exc.value.code is ErrorCode.INVALID_CURSOR
 
 
@@ -432,7 +432,7 @@ def _shape(
         raw,
         plan,
         ctx,
-        tool="query_sql",
+        tool="run_sql",
         request={"sql": "SELECT x", "cursor": "old", "page_size": 4},
         codec=HmacCursorCodec(KEY, ttl_s=60),
         limits=limits or LimitsConfig(),
@@ -441,7 +441,7 @@ def _shape(
 
 
 def test_page_bytes_shorten_the_page_with_a_cursor(make_ctx: Ctx) -> None:
-    ctx = make_ctx("ana", tool="query_sql")
+    ctx = make_ctx("ana", tool="run_sql")
     plan = _single_plan(PageSpec(0, 100, 1000), ordered=False)
     rows: list[tuple[object, ...]] = [("y" * 3_000,) for _ in range(10)]
     raw = RawResult((RawColumn("x"),), rows, has_more=False, truncated=False)
@@ -451,7 +451,7 @@ def test_page_bytes_shorten_the_page_with_a_cursor(make_ctx: Ctx) -> None:
     assert result.annotations.unordered_pagination
     payload = HmacCursorCodec(KEY, ttl_s=60).decode(
         result.page.next_cursor,
-        tool="query_sql", subject="ana", role="analyst", config_version="v1",
+        tool="run_sql", subject="ana", role="analyst", config_version="v1",
     )  # fmt: skip
     assert payload.offset == result.page.returned
     assert "cursor" not in payload.request and "page_size" not in payload.request

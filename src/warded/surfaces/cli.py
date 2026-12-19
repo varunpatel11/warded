@@ -427,7 +427,7 @@ def describe(
     detailed: Annotated[bool, typer.Option()] = False,
 ) -> None:
     """Describe a table, view, model or metric."""
-    _call(ctx, "describe_relation", {"name": name, "detail": "detailed" if detailed else None})
+    _call(ctx, "describe_object", {"name": name, "detail": "detailed" if detailed else None})
 
 
 @app.command()
@@ -451,7 +451,7 @@ def sql(
     """Run guarded SQL."""
     _call(
         ctx,
-        "query_sql",
+        "run_sql",
         {"sql": query, "source": source, "page_size": page_size, "cursor": cursor},
     )
 
@@ -470,7 +470,7 @@ def semantic(
     limit: Annotated[int | None, typer.Option(min=1)] = None,
 ) -> None:
     """Run a semantic query."""
-    _call(ctx, "query_semantic", _semantic_spec(metric, dim, filter_, grain, order, limit))
+    _call(ctx, "run_metrics", _semantic_spec(metric, dim, filter_, grain, order, limit))
 
 
 @explain_app.command("sql")
@@ -480,7 +480,7 @@ def explain_sql(
     source: Annotated[str | None, typer.Option()] = None,
 ) -> None:
     """Explain guarded SQL: fragments, policies, lineage."""
-    _call(ctx, "explain_query", {"sql": query, "source": source})
+    _call(ctx, "explain_plan", {"sql": query, "source": source})
 
 
 @explain_app.command("semantic")
@@ -492,7 +492,7 @@ def explain_semantic(
 ) -> None:
     """Explain a semantic query: generated SQL per source, policies, lineage."""
     spec = _semantic_spec(metric, dim, None, grain, None, None)
-    _call(ctx, "explain_query", {"semantic": spec})
+    _call(ctx, "explain_plan", {"semantic": spec})
 
 
 @app.command()
@@ -502,13 +502,13 @@ def grants(
     principal: Annotated[str | None, typer.Option(help="Explain for another subject.")] = None,
 ) -> None:
     """Explain why you can or cannot see an object."""
-    _call(ctx, "explain_grants", {"object": obj, "principal": principal})
+    _call(ctx, "check_access", {"object": obj, "principal": principal})
 
 
-@app.command("audit-grants")
-def audit_grants(ctx: typer.Context, path: Annotated[str, typer.Argument()] = "") -> None:
+@app.command("review-grants")
+def review_grants(ctx: typer.Context, path: Annotated[str, typer.Argument()] = "") -> None:
     """Who can see what under a path, with risk flags (needs the audit privilege)."""
-    _call(ctx, "audit_grants", {"path": path})
+    _call(ctx, "review_grants", {"path": path})
 
 
 @serve_app.command("mcp")

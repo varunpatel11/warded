@@ -52,7 +52,7 @@ from warded.config import LoadedConfig
 from warded.config.models import DuckDBSource, FederationConfig, LimitsConfig
 from warded.connectors import create_connector
 from warded.context import CallContext, Credentials
-from warded.contracts import ExplainQueryRequest, QuerySqlRequest
+from warded.contracts import ExplainPlanRequest, RunSqlRequest
 from warded.errors import ErrorCode, WardedError
 from warded.exec.federation import FederationEngine
 from warded.sandbox import _Zygote, exited
@@ -70,7 +70,7 @@ def as_(subject: str) -> Credentials:
 
 def _error(app: Warded, who: str, sql: str, source: str | None = None) -> WardedError:
     with pytest.raises(WardedError) as exc:
-        app.query_sql(as_(who), QuerySqlRequest(sql=sql, source=source))
+        app.run_sql(as_(who), RunSqlRequest(sql=sql, source=source))
     return exc.value
 
 
@@ -88,7 +88,7 @@ def limited(make_app: Make, demo_config: LoadedConfig) -> tuple[Warded, MemorySi
 
 
 def _sql_body(size: int) -> bytes:
-    """A query_sql body of exactly ``size`` bytes: one long SQL comment."""
+    """A run_sql body of exactly ``size`` bytes: one long SQL comment."""
     head, tail = b'{"sql": "SELECT 1 -- ', b'", "source": "shop"}'
     return head + b"x" * (size - len(head) - len(tail)) + tail
 
@@ -128,7 +128,7 @@ def test_m1_a_declared_body_over_the_limit_is_refused_before_it_is_read(
     api = rest.create_app(app)
     headers = {"content-type": "application/json", "content-length": str(8 << 20)}
     headers.update(bearer(who) if who else {})
-    status, out, body, read = asgi_call(api, "/v1/query/sql", _endless(), headers)
+    status, out, body, read = asgi_call(api, "/v1/run/sql", _endless(), headers)
     assert (status, read, parsed) == (413, 0, [])  # not a byte of the body was read
     assert out["connection"] == "close"
     detail = json.loads(body)
@@ -136,7 +136,7 @@ def test_m1_a_declared_body_over_the_limit_is_refused_before_it_is_read(
     assert detail["details"] == {"limit": "max_request_bytes", "max_request_bytes": LIMIT}
     (event,) = sink.events  # audited, with the principal when the token is valid
     assert (event.tool, event.surface, event.error_code) == (
-        "query_sql",
+        "run_sql",
         "rest",
         ErrorCode.INVALID_REQUEST,
     )
@@ -153,7 +153,7 @@ def test_m1_a_chunked_body_is_cut_off_at_the_limit(
     api = rest.create_app(app)
     headers = {"content-type": "application/json", "transfer-encoding": "chunked"}
     headers.update(bearer(who) if who else {})
-    status, out, body, read = asgi_call(api, "/v1/query/sql", _endless(chunk=16 * 1024), headers)
+    status, out, body, read = asgi_call(api, "/v1/run/sql", _endless(chunk=16 * 1024), headers)
     assert status == 413 and out["connection"] == "close"
     assert json.loads(body)["details"]["max_request_bytes"] == LIMIT
     assert read <= LIMIT // (16 * 1024) + 2  # stops at the first chunk past the limit
@@ -178,11 +178,11 @@ def test_m1_a_body_within_the_limit_still_runs(limited: tuple[Warded, MemorySink
     app, sink = limited
     client = TestClient(rest.create_app(app))
     response = client.post(
-        "/v1/query/sql", content=_sql_body(LIMIT), headers={**bearer("ana")}
+        "/v1/run/sql", content=_sql_body(LIMIT), headers={**bearer("ana")}
     )  # exactly at the limit; no content type is read as JSON, as FastAPI does
     assert response.status_code == 200, response.text
     assert response.json()["rows"] == [[1]]
-    over = client.post("/v1/query/sql", content=_sql_body(LIMIT + 1), headers=bearer("ana"))
+    over = client.post("/v1/run/sql", content=_sql_body(LIMIT + 1), headers=bearer("ana"))
     assert over.status_code == 413
     assert sink.events[-1].error_code is ErrorCode.INVALID_REQUEST
 
@@ -193,17 +193,17 @@ def test_m1_credentials_are_checked_before_the_body_is_parsed(
     app, sink = limited
     client = TestClient(rest.create_app(app))
     body = {"sql": "SELECT email FROM customers WHERE name = 'Jane'", "bogus": 1}
-    wrong = client.post("/v1/query/sql", json=body, headers={"Authorization": "Bearer nope"})
+    wrong = client.post("/v1/run/sql", json=body, headers={"Authorization": "Bearer nope"})
     # the arguments are invalid, but an unknown caller learns only that it is unknown
     assert wrong.status_code == 401 and wrong.json()["code"] == "UNAUTHENTICATED"
     (event,) = sink.events
     assert event.principal is None and event.error_code is ErrorCode.UNAUTHENTICATED
     assert event.sql_fingerprint is not None and "Jane" not in (event.sql or "")
     nested = b"[" * 200_000 + b"]" * 200_000  # nested past the JSON parser's own limit
-    deep = client.post("/v1/query/sql", content=nested[: LIMIT - 1] + b"]", headers=bearer("ana"))
+    deep = client.post("/v1/run/sql", content=nested[: LIMIT - 1] + b"]", headers=bearer("ana"))
     assert deep.status_code == 400 and deep.json()["code"] == "INVALID_REQUEST"
     text = client.post(
-        "/v1/query/sql",
+        "/v1/run/sql",
         content=json.dumps({"sql": "SELECT 1"}),
         headers={**bearer("ana"), "Content-Type": "text/plain"},
     )
@@ -318,7 +318,7 @@ def test_f3_a_nested_pivot_statement_is_unsupported(
     assert error.details == {"construct": construct}
     assert sink.events[-1].error_code is ErrorCode.UNSUPPORTED_SQL
     with pytest.raises(WardedError) as explained:
-        app.explain_query(as_(who), ExplainQueryRequest(sql=sql, source=source))
+        app.explain_plan(as_(who), ExplainPlanRequest(sql=sql, source=source))
     assert explained.value.code is ErrorCode.UNSUPPORTED_SQL
     # a PIVOT statement on its own is still refused as a statement that is not a query
     alone = _error(app, "mo", "PIVOT campaigns ON region USING count(*)", "marketing")
@@ -334,11 +334,11 @@ def _sqlglot_assertion() -> AssertionError:
 
 
 def test_f3_an_assertion_inside_sqlglot_is_unsupported_sql_and_ours_stays_internal() -> None:
-    mapped = _unexpected_error("query_sql", "q1", _sqlglot_assertion())
+    mapped = _unexpected_error("run_sql", "q1", _sqlglot_assertion())
     assert mapped.code is ErrorCode.UNSUPPORTED_SQL
     assert mapped.details == {"construct": "analysis"}
     ours = _own_assertion()
-    assert _unexpected_error("query_sql", "q2", ours).code is ErrorCode.INTERNAL_ERROR
+    assert _unexpected_error("run_sql", "q2", ours).code is ErrorCode.INTERNAL_ERROR
 
 
 def _own_assertion() -> AssertionError:
@@ -362,7 +362,7 @@ def test_f3_sqlglot_assertions_map_in_the_server_and_in_workers(make_app: Make) 
     assert sink.events[-1].error_code is ErrorCode.UNSUPPORTED_SQL
     # ... and so does a worker answering the same call (warded.sandbox.worker_main).
     message = {
-        "tool": "query_sql",
+        "tool": "run_sql",
         "request": {"sql": "SELECT id FROM orders", "source": "shop"},
         "query_id": "q3",
         "principal": {
@@ -448,7 +448,7 @@ def _spill_config(demo_config: LoadedConfig, **limits: Any) -> LoadedConfig:
 
 
 def _rows(app: Warded, who: str, sql: str, source: str | None = None) -> list[list[object]]:
-    return app.query_sql(as_(who), QuerySqlRequest(sql=sql, source=source)).rows
+    return app.run_sql(as_(who), RunSqlRequest(sql=sql, source=source)).rows
 
 
 def _wait_until(done: Callable[[], bool], timeout: float = 30.0) -> None:
@@ -552,7 +552,7 @@ def test_f1_a_stopped_or_killed_worker_leaves_no_spill_files(
 _SERVER_DIES = """
 import json, os, signal, sys, threading, time
 from warded.context import Credentials
-from warded.contracts import ExplainQueryRequest
+from warded.contracts import ExplainPlanRequest
 from warded.sandbox import _Zygote
 from warded.service import Warded
 from warded.types import Surface
@@ -560,7 +560,7 @@ from warded.types import Surface
 app = Warded.from_project(sys.argv[1], environ={})
 who = Credentials(surface=Surface.PYTHON, local_subject="ada")
 sql = "SELECT 1 AS x WHERE 1 IN (" + ",".join(["1"] * 45000) + ")"
-call = lambda: app.explain_query(who, ExplainQueryRequest(sql=sql))
+call = lambda: app.explain_plan(who, ExplainPlanRequest(sql=sql))
 threading.Thread(target=call, daemon=True).start()
 sandbox = app._components.sandbox
 while not sandbox._busy:

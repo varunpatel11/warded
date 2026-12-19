@@ -96,7 +96,7 @@ TOOL_ANNOTATIONS = ToolAnnotations(
 
 SERVER_INSTRUCTIONS = (
     "warded is a governed, read-only semantic layer. Start with whoami and list_namespace,"
-    " prefer query_semantic when a metric exists, and use explain_grants when access is"
+    " prefer run_metrics when a metric exists, and use check_access when access is"
     " refused. Errors carry a stable code, a hint and visible candidates."
 )
 

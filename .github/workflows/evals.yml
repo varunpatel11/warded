@@ -2,7 +2,7 @@ name: evals
 
 # Optional BIRD mini-dev run (evals/bird/README.md). Manual only: the dataset is
 # ~801 MB, licensed CC BY-SA 4.0, downloaded at run time and never committed. The semantic
-# suite and the attack corpus run in ci.yml on every change (pytest -m eval).
+# suite and the attack corpus run in ci.yml on every change (the evals job).
 
 on:
   workflow_dispatch:
@@ -41,13 +41,13 @@ jobs:
       ORACLE: ${{ inputs.predictor == 'baseline_predictors:oracle_predict' && '1' || '' }}
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           python-version: "3.12"
       - run: uv sync --locked
       - name: Cache the BIRD download
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: ${{ env.BIRD_CACHE_DIR }}
           key: bird-minidev-7beb6dab11e65f0fde563e644a1ea319
@@ -67,9 +67,9 @@ jobs:
           if [ -n "$LIMIT" ]; then args+=(--limit "$LIMIT"); fi
           uv run python bird_runner.py "${args[@]}"
           cat "$GITHUB_WORKSPACE/reports/bird.md" >> "$GITHUB_STEP_SUMMARY"
-      - name: Upload the report (contains BIRD questions and SQL: CC BY-SA 4.0, attribute BIRD)
+      - name: "Upload the report (contains BIRD questions and SQL: CC BY-SA 4.0, attribute BIRD)"
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: bird-report
           path: reports/

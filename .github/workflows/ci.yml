@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           python-version: "3.12"
@@ -36,13 +36,29 @@ jobs:
         python: ["3.12", "3.13"]
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           python-version: ${{ matrix.python }}
       - run: uv sync --locked
       - name: Unit, contract, end-to-end and eval suites
         run: uv run pytest -q --cov=warded --cov-report=term-missing:skip-covered
+
+  evals:
+    name: eval suites and demo check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          python-version: "3.12"
+      - run: uv sync --locked
+      - name: Build the demo data (never committed)
+        run: uv run python demo/generate.py
+      - run: uv run python -m warded.evals semantic
+      - run: uv run python -m warded.evals governance
+      - run: uv run python demo/verify.py
 
   postgres:
     name: tests against Postgres
@@ -64,7 +80,7 @@ jobs:
       WARDED_TEST_POSTGRES_URL: postgresql+psycopg://warded:warded@localhost:5432/warded
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           python-version: "3.12"

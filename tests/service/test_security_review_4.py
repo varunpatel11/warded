@@ -55,7 +55,7 @@ from warded.context import CallContext, Credentials
 from warded.contracts import ExplainQueryRequest, QuerySqlRequest
 from warded.errors import ErrorCode, WardedError
 from warded.exec.federation import FederationEngine
-from warded.sandbox import _Zygote
+from warded.sandbox import _Zygote, exited
 from warded.service import Warded, _unexpected_error, serve_contained
 from warded.surfaces import rest
 from warded.surfaces.mcp_server import build_http_app
@@ -451,7 +451,8 @@ def _rows(app: Warded, who: str, sql: str, source: str | None = None) -> list[li
     return app.query_sql(as_(who), QuerySqlRequest(sql=sql, source=source)).rows
 
 
-def _wait_until(done: Callable[[], bool], timeout: float = 10.0) -> None:
+def _wait_until(done: Callable[[], bool], timeout: float = 30.0) -> None:
+    """Wait for ``done``: the bound is generous (a slow runner), success returns at once."""
     deadline = time.monotonic() + timeout
     while not done():
         assert time.monotonic() < deadline, "timed out"
@@ -524,18 +525,27 @@ def test_f1_a_stopped_or_killed_worker_leaves_no_spill_files(
     _wait_until(lambda: not worker.alive())
     assert _rows(app, "ada", "SELECT 2 AS x") == [[2]]  # a new worker, not the dead one
     _wait_until(lambda: not spill.exists())
-    # a worker the server stops at the deadline loses its directory as well
+    # A worker the server stops at the deadline loses its directory as well. The worker
+    # is frozen (SIGSTOP), so it is still busy at the deadline however fast the machine.
+    # A slow workload would race the server's own share of the budget instead (it
+    # tokenizes the SQL for the audit record): on a slow runner under coverage that share
+    # alone passed half a second, the call ended at stage "request" before any worker
+    # saw it, and the idle worker rightly kept its directory.
     slow, _ = make_app(config=_spill_config(demo_config, request_timeout_s=0.5))
     assert _rows(slow, "ada", "SELECT 1 AS x") == [[1]]
     slow_sandbox = slow._components.sandbox
     assert slow_sandbox is not None
     (busy,) = slow_sandbox._idle
-    busy_spill = busy.spill
+    busy_spill, started = busy.spill, busy._started
     assert busy_spill is not None
-    sql = "SELECT 1 AS x WHERE 1 IN (" + ",".join(["1"] * 45_000) + ")"
-    with pytest.raises(WardedError) as exc:
-        slow.explain_query(as_("ada"), ExplainQueryRequest(sql=sql))
-    assert exc.value.code is ErrorCode.TIMEOUT
+    unfinished = busy_spill / "source-marketing" / "duckdb_temp_storage-0.tmp"
+    unfinished.parent.mkdir()
+    unfinished.write_bytes(b"x" * 4096)
+    os.kill(busy.pid, signal.SIGSTOP)  # never answers; SIGKILL still ends it
+    error = _error(slow, "ada", "SELECT 2 AS x")
+    assert (error.code, error.details) == (ErrorCode.TIMEOUT, {"stage": "sandbox"})
+    assert busy not in slow_sandbox._idle and busy not in slow_sandbox._busy
+    _wait_until(lambda: exited(busy.pid, started))
     _wait_until(lambda: not busy_spill.exists())
 
 

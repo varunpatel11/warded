@@ -15,6 +15,7 @@ from __future__ import annotations
 import base64
 import dataclasses
 import json
+import math
 import time
 import zlib
 from collections.abc import Callable
@@ -22,7 +23,7 @@ from collections.abc import Callable
 import pytest
 
 from support.project import with_project
-from warded.audit.sinks import MemorySink, redact_literals
+from warded.audit.sinks import MemorySink, raw_sql_record, redact_literals
 from warded.config import LoadedConfig
 from warded.context import Credentials
 from warded.contracts import (
@@ -34,7 +35,7 @@ from warded.contracts import (
 )
 from warded.errors import ErrorCode, WardedError
 from warded.service import Warded
-from warded.types import Surface
+from warded.types import CANONICAL_DIALECT, Surface
 
 Make = Callable[..., tuple[Warded, MemorySink]]
 
@@ -101,18 +102,25 @@ def test_a_a_memory_blow_up_is_stopped_and_the_server_keeps_serving(
 def test_a_a_slow_analysis_is_cut_off_at_the_request_deadline(
     make_app: Make, limited: Callable[..., LoadedConfig]
 ) -> None:
-    # 45,000-item IN list: its analysis takes seconds even now that the audit redaction
-    # is linear (113 s before); the deadline is half a second.
-    app, sink = make_app(config=limited(request_timeout_s=0.5, statement_timeout_s=0.5))
-    assert _rows(app, "ada", "SELECT 1 AS x") == [[1]]  # a warm worker: time is analysis
+    # 45,000-item IN list: its analysis in the worker takes seconds even now that the
+    # audit redaction is linear (113 s before). The deadline counts from the call's entry,
+    # so the server's own share comes out of it too: it tokenizes the SQL for the audit
+    # record (about 0.1 s, but 0.6 s on a slow runner under coverage, which alone ended
+    # the call at stage "request" before any worker saw it). The budget is half a second,
+    # or four times that share as measured here; the analysis takes over ten times it.
     sql = "SELECT 1 AS x WHERE 1 IN (" + ",".join(["1"] * 45_000) + ")"
+    measured = time.monotonic()
+    raw_sql_record(sql, dialect=CANONICAL_DIALECT, redact=True)
+    budget = max(0.5, math.ceil(4 * (time.monotonic() - measured) * 10) / 10)
+    app, sink = make_app(config=limited(request_timeout_s=budget, statement_timeout_s=0.5))
+    assert _rows(app, "ada", "SELECT 1 AS x") == [[1]]  # a warm worker: time is analysis
     started = time.monotonic()
     with pytest.raises(WardedError) as exc:
         app.explain_query(as_("ada"), ExplainQueryRequest(sql=sql))
     elapsed = time.monotonic() - started
     assert exc.value.code is ErrorCode.TIMEOUT
-    assert exc.value.details == {"stage": "sandbox"}
-    assert elapsed < 0.5 + 0.5 + 2.0  # the deadline, the grace, scheduling slack
+    assert exc.value.details == {"stage": "sandbox"}  # the worker was stopped mid-analysis
+    assert elapsed < budget + 0.5 + 2.0  # the deadline, the grace, scheduling slack
     assert sink.events[-1].error_code is ErrorCode.TIMEOUT
     assert _rows(app, "ada", "SELECT 1 AS x") == [[1]]  # a fresh worker answers
 

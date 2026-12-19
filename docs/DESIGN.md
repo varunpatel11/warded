@@ -126,10 +126,11 @@ flowchart LR
   ID --> AU
 ```
 
-Design principles taken from the concept brief and prior art:
+Design principles:
 
-1. **One pipeline for every request.** Several code paths for one request broke
-   security parity in a mature system; here MCP, REST and CLI call `Warded.call`.
+1. **One pipeline for every request.** When each surface has its own code path, a
+   security check added to one can be missing from another; here MCP, REST and CLI all
+   call `Warded.call`.
 2. **Governance is one explicit, sealed step** that later stages cannot skip or alter.
 3. **Fail closed on names.** Unknown or ambiguous names stop the query; nothing passes
    through to a backend unresolved.
@@ -203,9 +204,10 @@ happens after the seal, on fragments whose governed scans are copied verbatim.
 Policy is applied per scan, on the logical query, before the planner decides where each
 part runs. A cross-source fragment is a governed scan (plus pushed-down predicates that
 read the governed output), so the same masks and row rules hold whether a relation is
-read alone, joined on one backend or pulled into the federation engine. The concept
-brief records a real failure where cross-backend fragments skipped column checks; this
-ordering makes that class of bug structural rather than a matter of discipline.
+read alone, joined on one backend or pulled into the federation engine. If column checks
+ran per backend after the split, a cross-backend fragment that skipped them would leak
+masked or denied columns. Governing before the split rules that class of bug out by
+construction rather than by discipline.
 
 ---
 
@@ -1356,9 +1358,6 @@ fixes of the first security review, semantics that had to be reconciled) are rec
 ---
 
 ## 17. References
-
-Concept inputs: a private, concept-level brief of lessons from a mature federated query
-platform (no code, names or identifiers reused) and the public prior-art survey below.
 
 - Apache Ossie core spec 0.3: https://raw.githubusercontent.com/apache/ossie/main/core-spec/spec.md
 - SQLGlot (parser, transpiler, optimizer, lineage): https://github.com/tobymao/sqlglot

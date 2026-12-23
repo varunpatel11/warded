@@ -56,9 +56,15 @@ jobs:
       - run: uv sync --locked
       - name: Build the demo data (never committed)
         run: uv run python demo/generate.py
-      - run: uv run python -m warded.evals semantic
-      - run: uv run python -m warded.evals governance
+      - run: uv run python -m warded.evals semantic --report reports/semantic.md --json reports/semantic.json
+      - run: uv run python -m warded.evals governance --report reports/governance.md --json reports/governance.json
       - run: uv run python demo/verify.py
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: eval-reports
+          path: reports/
+          if-no-files-found: ignore
 
   postgres:
     name: tests against Postgres

@@ -1,0 +1,6 @@
+Source: GitHub Actions run 50467952379 (commit 251d581bad, job 155722256407, Python 3.12)
+https://github.com/varunpatel11/warded/actions/runs/50467952379
+
+TOTAL                                      12886   1517   4408    601    86%
+21 files skipped due to complete coverage.
+1651 passed, 2 skipped in 105.67s (0:01:45)

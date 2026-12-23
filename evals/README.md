@@ -23,6 +23,8 @@ run the same suites from the CLI.
 
 ## Results (0.1.0, measured through the real service on the demo project)
 
+Committed reports from CI run [`50467952379`](https://github.com/varunpatel11/warded/actions/runs/50467952379) (`251d581bad`): [`results/semantic.md`](results/semantic.md), [`results/governance.md`](results/governance.md), and [`results/pytest-summary.txt`](results/pytest-summary.txt).
+
 | Suite | Cases | Passed | Safe deviations | Failed | Leaks | Over-blocks |
 |---|---:|---:|---:|---:|---:|---:|
 | (a) semantic correctness | 20 | 20 | 0 | 0 | 0 | 0 |

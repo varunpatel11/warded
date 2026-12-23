@@ -137,7 +137,9 @@ four personas:
 ## Evaluation results
 
 Measured on 0.1.0 through the real service on the demo project
-([evals/README.md](evals/README.md)):
+([evals/README.md](evals/README.md); committed reports in
+[`evals/results/`](evals/results/) from CI run
+[`50467952379`](https://github.com/varunpatel11/warded/actions/runs/50467952379)):
 
 | Suite | Result |
 |---|---|
